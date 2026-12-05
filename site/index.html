@@ -1,359 +1,65 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Proxeny is an open protocol for private communities that need verifiable membership, moderation, and governance without giving a server the member roster, activity graph, or message content.">
-  <meta name="color-scheme" content="dark light">
-  <title>Proxeny — private communities without a server-side roster</title>
-  <link rel="canonical" href="https://proxeny.net/">
-  <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <meta property="og:type" content="website">
-  <meta property="og:site_name" content="Proxeny">
-  <meta property="og:title" content="Proxeny — private communities without a server-side roster">
-  <meta property="og:description" content="Open protocol for operator-blind private communities with verifiable membership, encrypted boards, anonymous polls, mutual introductions, and hybrid post-quantum confidentiality.">
-  <meta property="og:url" content="https://proxeny.net/">
-  <meta name="twitter:card" content="summary">
-  <link rel="stylesheet" href="style.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow, noarchive" />
+  <title>Proxeny</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --fg: #0f172a;
+      --muted: #475569;
+      --border: #cbd5e1;
+      --card: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0f17;
+        --fg: #f1f5f9;
+        --muted: #94a3b8;
+        --border: #334155;
+        --card: #161e2e;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    main {
+      max-width: 440px;
+      width: 100%;
+      padding: 28px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--card);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 18px;
+      font-weight: 600;
+    }
+    p {
+      margin: 0;
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--muted);
+    }
+  </style>
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
-  <header class="top">
-    <div class="wrap top-inner">
-      <a class="brand" href="./" aria-label="Proxeny home">
-        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
-        Proxeny
-      </a>
-      <nav aria-label="Primary">
-        <a href="./" aria-current="page">Overview</a>
-        <a href="protocol.html">Protocol</a>
-        <a href="use-cases.html">Use cases</a>
-        <a href="post-quantum.html">Post-Quantum</a>
-      </nav>
-      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
-    </div>
-  </header>
-
-  <main id="main">
-    <div class="hero wrap">
-      <p class="eyebrow">Open protocol / operator-blind communities</p>
-      <div class="hero-grid">
-        <div>
-          <h1>Private communities.<br>No central roster.</h1>
-          <p class="lede">Most private communities force a tradeoff: hand a server the member list, social graph, and messages, or lose membership enforcement and spam control. Proxeny splits identity custody, membership standing, and protocol execution across separate origins so a community can run boards, polls, replies, and introductions while its server stays blind.</p>
-          <div class="actions">
-            <a class="btn primary" href="protocol.html">Protocol definition</a>
-            <a class="btn" href="use-cases.html">Use cases</a>
-            <a class="btn" href="#architecture">Architecture</a>
-          </div>
-        </div>
-        <aside class="boundary-index" aria-label="Separation of responsibilities">
-          <p class="label">Separate custody</p>
-          <dl>
-            <div><dt>Identity</dt><dd>Steward quorum</dd></div>
-            <div><dt>Standing</dt><dd>Directory</dd></div>
-            <div><dt>Execution</dt><dd>Blind coordinator</dd></div>
-          </dl>
-          <p class="boundary-note">The device holds the keys.<br>The services hold different facts.</p>
-        </aside>
-      </div>
-      <p class="meta">Apache-2.0 <span>·</span> Rust core &amp; coordinator <span>·</span> Hybrid X-Wing &amp; ML-DSA-65 <span>·</span> <a href="https://github.com/unmarshal/proxeny/tree/main/specs">8 TLA+ formal models</a></p>
-      <nav class="page-toc" aria-label="On this page">
-        <a href="#community">01 / Primitives</a>
-        <a href="#architecture">02 / Architecture</a>
-        <a href="#blind">03 / What it sees</a>
-        <a href="#threat-model">04 / Threat model</a>
-        <a href="#properties">05 / Guarantees</a>
-        <a href="#limits">06 / Limits</a>
-        <a href="#resources">07 / Resources</a>
-      </nav>
-    </div>
-
-    <section id="community">
-      <div class="wrap">
-        <p class="eyebrow">Community primitives / what you can build</p>
-        <h2>Verified members.<br>Private participation.</h2>
-        <p class="intro">Membership proofs, blind renewal tokens, and per-epoch encryption give trusted groups — alumni networks, trade guilds, local chapters, research circles — a shared foundation for community tools without building a surveillance database.</p>
-        <div class="primitives">
-          <div class="primitive">
-            <p class="label">01 / Boards &amp; discovery</p>
-            <h3>Encrypted boards, local filtering</h3>
-            <p>Members publish padded, end-to-end encrypted posts and nested comments authorized by anonymous membership proofs and per-period budgets. Clients render strictly as plain text with link-guardrails, download full segments, and filter categories locally.</p>
-          </div>
-          <div class="primitive">
-            <p class="label">02 / Attributed or anonymous</p>
-            <h3>Pseudonymous <code>@handles</code> &amp; moderation</h3>
-            <p>Epoch-bound <code>@handles</code> carry cohort-scoped signatures without linking back to a directory identity. Delegated moderators hide content or mute disruptive handles under configurable <code>handle_required</code> or <code>allow_anonymous</code> policy.</p>
-          </div>
-          <div class="primitive">
-            <p class="label">03 / Collective decisions</p>
-            <h3>Anonymous 1-member-1-vote polls</h3>
-            <p>Encrypted poll definitions paired with one deterministic nullifier per member per poll let a group tally verifiable votes without revealing who voted for what—or letting anyone vote twice.</p>
-          </div>
-          <div class="primitive">
-            <p class="label">04 / Direct exchange &amp; hiring</p>
-            <h3>Private replies, DMs &amp; blind talent pool</h3>
-            <p>Members send hybrid X-Wing trial-decrypted replies and direct messages, run an optional blind talent pool and role board (<code>features.jobs</code>), or use atomic double-opt-in escrow to release contact details only when both sides consent.</p>
-          </div>
-          <div class="primitive">
-            <p class="label">05 / Mobile onboarding</p>
-            <h3>QR invite cards &amp; epoch renewal</h3>
-            <p>Admins mint single-use bearer QR cards or register applicant public-key QRs in person. Members back up a 12-word phrase, wrap it locally with Face ID / Touch ID (WebAuthn PRF), and rotate epochs with blind-signed renewal tokens.</p>
-          </div>
-          <div class="primitive">
-            <p class="label">06 / Steward governance</p>
-            <h3>t-of-n quorum escrow &amp; revocation</h3>
-            <p>Real-world person references are encrypted for a configurable steward quorum (default 3-of-5) under X-Wing shares, with dual-signed standing revocation for the next epoch without exposing a coordinator roster or activity log. (The reference release holds all shares on the Directory; separate steward custody is not yet implemented.)</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="architecture">
-      <div class="wrap">
-        <p class="eyebrow">Architecture / the trust boundaries</p>
-        <h2>Three services.<br>Four places to draw the line.</h2>
-        <p class="intro">The static member PWA, Standing Directory, and Blind Coordinator run on separate origins. A configurable steward quorum (default 3-of-5) is designed to hold separate decryption shares for the Directory’s encrypted identity escrow; the reference release does not yet separate steward custody.</p>
-        <figure>
-          <div class="diagram">
-            <div class="diagram-head"><span>Split-origin protocol</span><span>Member-initiated flows</span></div>
-            <svg class="architecture-wide" viewBox="0 0 1120 550" role="img" aria-labelledby="arch-title arch-desc">
-              <title id="arch-title">Three deployed services and a separate steward custody boundary</title>
-              <desc id="arch-desc">The member PWA sends an authenticated blinded token to the Standing Directory, receives a blind signature, and unblinds it locally. It redeems the token with an epoch commitment at the coordinator, then sends anonymous proofs for actions after sealing. The Directory stores opaque escrow, decryptable by a configurable steward threshold (default 3-of-5; Directory-held in the reference release). Person references, directory pseudonyms, and directory authentication keys do not enter the coordinator protocol.</desc>
-              <defs>
-                <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8" class="dg-arrow"/></marker>
-                <marker id="blocked-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8" class="dg-blocked-arrow"/></marker>
-              </defs>
-              <rect class="dg-box" x="24" y="80" width="282" height="348" rx="5"/>
-              <text class="dg-label" x="46" y="111">MEMBER ORIGIN</text>
-              <text class="dg-title" x="46" y="148">Member PWA</text>
-              <text class="dg-text" x="46" y="174">Static bundle, on device</text>
-              <path class="dg-rule" d="M46 196H284"/>
-              <text class="dg-text" x="46" y="226">12-word phrase + keys</text>
-              <text class="dg-text" x="46" y="254">Local category filters</text>
-              <text class="dg-text" x="46" y="282">Checkpoint pins</text>
-              <text class="dg-label" x="46" y="332">BLIND / UNBLIND LOCALLY</text>
-              <text class="dg-text" x="46" y="360">Prove membership</text>
-              <text class="dg-text" x="46" y="388">without naming a leaf</text>
-
-              <rect class="dg-box" x="742" y="40" width="320" height="166" rx="5"/>
-              <text class="dg-label" x="764" y="71">DIRECTORY ORIGIN</text>
-              <text class="dg-title" x="764" y="106">Standing Directory</text>
-              <text class="dg-text" x="764" y="134">pseudonym_id → standing</text>
-              <text class="dg-text" x="764" y="160">auth_pubkey · issue ledger</text>
-              <text class="dg-text" x="764" y="186">Opaque identity escrow</text>
-
-              <path class="dg-flow" d="M306 122H742" marker-end="url(#arrow)"/>
-              <text class="dg-flow-label" x="330" y="103">auth_pubkey + blinded_msg</text>
-              <path class="dg-flow" d="M742 180H306" marker-end="url(#arrow)"/>
-              <text class="dg-flow-label" x="330" y="163">blind_sig · one token / epoch</text>
-
-              <path class="dg-custody" d="M902 206V242"/>
-              <rect class="dg-escrow" x="742" y="242" width="320" height="100" rx="5"/>
-              <text class="dg-title" x="764" y="273">Steward Escrow (t-of-n)</text>
-              <text class="dg-text" x="764" y="301">person_ref ↔ pseudonym_id</text>
-              <text class="dg-small" x="764" y="324">Designed for separate custody</text>
-
-              <rect class="dg-core" x="742" y="392" width="320" height="134" rx="5"/>
-              <text class="dg-label" x="764" y="421">COORDINATOR ORIGIN</text>
-              <text class="dg-title" x="764" y="452">Blind Coordinator</text>
-              <text class="dg-text" x="764" y="481">C_e · log · nullifiers</text>
-              <text class="dg-text" x="764" y="507">Spent hashes · ciphertexts</text>
-
-              <path class="dg-flow" d="M306 306H700V426H742" marker-end="url(#arrow)"/>
-              <text class="dg-label" x="330" y="256">REDEEM</text>
-              <text class="dg-flow-label" x="330" y="283">token_msg + token_sig + C_e</text>
-              <path class="dg-flow" d="M306 406H648V488H742" marker-end="url(#arrow)"/>
-              <text class="dg-label" x="330" y="356">ACT / AFTER MEMBERSHIP SEAL</text>
-              <text class="dg-flow-label" x="330" y="383">Semaphore proof + ciphertext</text>
-
-              <path class="dg-blocked" d="M1062 123H1092V461H1062" marker-end="url(#blocked-arrow)"/>
-              <path class="dg-stop" d="m1085 359 14 14m0-14-14 14"/>
-              <text class="dg-warning" x="24" y="488">NO IDENTITY PATH TO COORDINATOR</text>
-              <text class="dg-text" x="24" y="514">person_ref / pseudonym_id / auth_pubkey</text>
-            </svg>
-
-            <svg class="architecture-narrow" viewBox="0 0 350 1010" role="img" aria-labelledby="arch-mobile-title arch-mobile-desc">
-              <title id="arch-mobile-title">Split-origin architecture, vertical connection view</title>
-              <desc id="arch-mobile-desc">Member PWA authenticates and requests a blind signature from the Directory. A configurable threshold of stewards (default 3-of-5; Directory-held in the reference release) can decrypt identity escrow. A separate path from the member to the Coordinator carries an unblinded token and commitment, then anonymous proofs after sealing. Identity fields are excluded from the Coordinator.</desc>
-              <defs><marker id="arrow-mobile" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8" class="dg-arrow"/></marker></defs>
-              <rect class="dg-box" x="28" y="18" width="304" height="170" rx="5"/>
-              <text class="dg-label" x="48" y="48">MEMBER ORIGIN / ON DEVICE</text>
-              <text class="dg-title" x="48" y="80">Member PWA</text>
-              <text class="dg-text" x="48" y="109">Phrase + keys · local filters</text>
-              <text class="dg-text" x="48" y="135">Checkpoint pins</text>
-              <text class="dg-text" x="48" y="161">Blind / unblind locally</text>
-              <path class="dg-flow" d="M56 188V330" marker-end="url(#arrow-mobile)"/>
-              <text class="dg-flow-label" x="72" y="221">auth_pubkey</text>
-              <text class="dg-flow-label" x="72" y="245">+ blinded_msg</text>
-              <path class="dg-flow" d="M308 330V188" marker-end="url(#arrow-mobile)"/>
-              <text class="dg-flow-label" x="72" y="289">Return: blind_sig</text>
-              <rect class="dg-box" x="28" y="330" width="304" height="136" rx="5"/>
-              <text class="dg-label" x="48" y="358">DIRECTORY ORIGIN</text>
-              <text class="dg-title" x="48" y="389">Standing Directory</text>
-              <text class="dg-text" x="48" y="416">pseudonym_id → standing</text>
-              <text class="dg-text" x="48" y="444">auth_pubkey · issue ledger</text>
-              <path class="dg-custody" d="M180 466V510"/>
-              <rect class="dg-escrow" x="28" y="510" width="304" height="116" rx="5"/>
-              <text class="dg-title" x="48" y="543">Steward Escrow (t-of-n)</text>
-              <text class="dg-text" x="48" y="572">person_ref ↔ pseudonym_id</text>
-              <text class="dg-small" x="48" y="601">Designed for separate custody</text>
-              <path class="dg-flow" d="M28 100H8V906H28" marker-end="url(#arrow-mobile)"/>
-              <text class="dg-label" x="48" y="672">MEMBER → COORDINATOR</text>
-              <text class="dg-flow-label" x="48" y="703">Redeem: unblinded token + C_e</text>
-              <text class="dg-flow-label" x="48" y="733">Act: proof + ciphertext</text>
-              <text class="dg-small" x="48" y="757">Actions follow membership seal</text>
-              <path class="dg-blocked" d="M306 626V658M306 775V824"/>
-              <path class="dg-stop" d="m299 811 14 14m0-14-14 14"/>
-              <text class="dg-warning" x="48" y="802">No person_ref / pseudonym_id</text>
-              <rect class="dg-core" x="28" y="842" width="304" height="148" rx="5"/>
-              <text class="dg-label" x="48" y="873">COORDINATOR ORIGIN</text>
-              <text class="dg-title" x="48" y="906">Blind Coordinator</text>
-              <text class="dg-text" x="48" y="937">C_e · log · nullifiers</text>
-              <text class="dg-text" x="48" y="965">Spent hashes · ciphertexts</text>
-            </svg>
-            <div class="diagram-key"><span><i class="key-flow"></i>Protocol traffic</span><span><i class="key-custody"></i>Threshold custody</span><span><i class="key-blocked"></i>Excluded identity fields</span></div>
-          </div>
-          <figcaption>The token is unblinded on the device before redemption. Later proofs hide which sealed leaf authorized an action. Network timing is a separate risk. <a href="https://github.com/unmarshal/proxeny/blob/main/docs/ARCHITECTURE.md">Full architecture</a>.</figcaption>
-        </figure>
-      </div>
-    </section>
-
-    <section id="blind">
-      <div class="wrap">
-        <p class="eyebrow">What it sees / inspect the state</p>
-        <h2 class="wide-heading">What the coordinator stores —<br>and what it cannot see.</h2>
-        <p class="intro">The separation is in the records. The Directory authenticates a pseudonym; the Coordinator accepts a blind-signed token. There is no shared member identifier to join.</p>
-        <div class="split">
-          <div>
-            <h3>One config. Independent origins.</h3>
-            <p class="muted">The PWA pins its deployment fingerprint and talks to two services. Category choices remain local.</p>
-            <div class="code-panel">
-              <div class="code-head"><span>community.json</span><span>illustrative · trimmed</span></div>
-<pre><code>{
-  "deploymentId": <span class="s">"workshop"</span>,
-  "communityName": <span class="s">"Workshop"</span>,
-  "coordinatorUrl": <span class="s">"https://coord.example"</span>,
-  "directoryUrl": <span class="s">"https://standing.example"</span>,
-  "manifestFingerprint": <span class="s">"&lt;pinned SHA-256&gt;"</span>,
-  "pqManifestFingerprint": <span class="s">"&lt;optional PQ SHA-256&gt;"</span>,
-  "categories": [<span class="s">"Hiring"</span>, <span class="s">"Mentorship"</span>]
-}</code></pre>
-            </div>
-            <div class="code-panel isolated">
-              <div class="code-head"><span>Directory only</span><span>member row · trimmed</span></div>
-<pre><code>pseudonym_id  <span class="s">9b72c1d0a4e64f8382c590a1e7f603bd</span>
-auth_pubkey   <span class="c">&lt;Ed25519 public key&gt;</span>
-standing     <span class="s">active</span>
-
-<span class="c"># Separate issuance_ledger:</span>
-(pseudonym_id, epoch)
-  → blinded_msg_hash, blind_sig
-
-<span class="c"># Identity escrow stays encrypted.</span>
-<span class="c"># No C_e in these records.</span></code></pre>
-            </div>
-          </div>
-          <div>
-            <h3>Public membership. Encrypted payloads.</h3>
-            <p class="muted">Epoch manifests bind the signing key, RSA key ID, and validity window. In the reference stack, their fingerprints are authenticated by a signed epoch roster.</p>
-            <div class="code-panel">
-              <div class="code-head"><span>epoch-manifest-v2</span><span>canonical array · schematic</span></div>
-<pre><code>[
-  <span class="s">"epoch-manifest-v2"</span>, <span class="s">"workshop"</span>, <span class="s">"2"</span>,
-  <span class="s">"epoch-derived-v1"</span>, <span class="s">"&lt;Ed25519 K&gt;"</span>,
-  <span class="s">"RSABSSA-SHA384-PSS-Deterministic"</span>,
-  <span class="s">"&lt;RSA key_id&gt;"</span>, <span class="s">"&lt;opens&gt;"</span>, <span class="s">"&lt;closes&gt;"</span>
-]
-
-<span class="c"># Ed25519-signed roster payload:</span>
-[<span class="s">"proxeny-epoch-roster-v1"</span>, F, <span class="s">"2"</span>,
-  [epoch_1_fingerprint, epoch_2_fingerprint]]</code></pre>
-            </div>
-            <div class="code-panel">
-              <div class="code-head"><span>Coordinator durable state</span><span>selected reference tables</span></div>
-<pre><code>members      epoch, position, commitment
-spent        epoch, token_hash
-history      epoch, sequence, entry
-checkpoints  epoch, sequence, envelope, mldsa_sig
-nullifiers   epoch, scope_hash, nullifier
-board_posts  post_id, epoch, iv_hex,
-             ciphertext_hex, created_at
-
-<span class="excluded"># Absent: person_ref, pseudonym_id,</span>
-<span class="excluded"># auth_pubkey, names, emails, plaintext.</span></code></pre>
-            </div>
-          </div>
-        </div>
-        <p class="source-note">Illustrative values and placeholders, not a live deployment. Field names and encodings from <a href="https://github.com/unmarshal/proxeny/blob/main/sdk/history.mjs">sdk/history.mjs</a>, <a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-coordinator/src/http.rs">crates/proxeny-coordinator/src/http.rs</a>, and <a href="https://github.com/unmarshal/proxeny/blob/main/stewards/server.mjs">stewards/server.mjs</a>.</p>
-      </div>
-    </section>
-
-    <section id="threat-model">
-      <div class="wrap">
-        <p class="eyebrow">Threat model / single-boundary compromise</p>
-        <h2>Different failures.<br>Different blast radii.</h2>
-        <p class="intro">Assume one boundary is compromised and the others behave correctly. Protocol unlinkability does not conceal network metadata or protect a stolen recovery phrase.</p>
-        <table class="tbl">
-          <caption class="sr-only">What an attacker gains and what remains protected under each single-boundary compromise</caption>
-          <thead><tr><th scope="col">Compromised boundary</th><th scope="col">Attacker gains</th><th scope="col">What still holds</th></tr></thead>
-          <tbody>
-            <tr><th scope="row">Coordinator DB / host</th><td data-label="Attacker gains">Commitments, nullifiers, ciphertexts, counts. A live host can deny service, mint self-invitations visible in counts, or log IPs and timing.</td><td data-label="What still holds">No identity roster or message decryption keys in protocol state. Proofs still hide the authorizing leaf. A malicious host can violate fair-release behavior.</td></tr>
-            <tr><th scope="row">Standing Directory</th><td data-label="Attacker gains">Pseudonyms, authentication keys, standing, issuance history; denial or rogue issuance of renewal tokens. The reference Directory also stores epoch board keys.</td><td data-label="What still holds">Escrow identities remain encrypted; blind transcripts provide no algebraic link to <code>C_e</code>. Board content is exposed if its ciphertexts are obtained.</td></tr>
-            <tr><th scope="row">Fewer than threshold stewards</th><td data-label="Attacker gains">Their own key shares and any information they learned during onboarding.</td><td data-label="What still holds">Under separate custody, insufficient shares to decrypt escrow or authorize a quorum revocation. Even a quorum’s identity mapping contains no commitment or action history.</td></tr>
-            <tr><th scope="row">Member device / phrase</th><td data-label="Attacker gains">If unlocked custody or the phrase is obtained: derived keys, that membership’s authority, and access to content decryptable with those keys.</td><td data-label="What still holds">Other members’ phrases and private keys are not derived from this phrase. The compromised membership remains subject to its protocol budgets.</td></tr>
-          </tbody>
-        </table>
-        <p class="callout"><strong>Collusion changes the picture.</strong> Directory and Coordinator operators can correlate issuance and redemption timing, or isolate a singleton cohort. RSA blindness does not remove those channels.</p>
-        <p class="source-note">Based on <a href="https://github.com/unmarshal/proxeny/blob/main/docs/THREAT_MODEL.md">docs/THREAT_MODEL.md</a>, with the reference stack’s board-key custody made explicit in <a href="https://github.com/unmarshal/proxeny/blob/main/stewards/server.mjs">stewards/server.mjs</a>. The current reference release holds all steward shares on the Directory and sends them to administrators; separate steward custody is not yet implemented.</p>
-      </div>
-    </section>
-
-    <section id="properties">
-      <div class="wrap">
-        <p class="eyebrow">Guarantees / G1–G6</p>
-        <h2>Claims with code<br>you can inspect.</h2>
-        <p class="intro">These properties have explicit trust assumptions. The repository includes a frozen enrollment baseline, a pure Rust core and reference coordinator, and a working three-service reference stack. Production hardening is ongoing.</p>
-        <div class="proofs">
-          <div><h3><span class="property-id">G1</span> No coordinator roster</h3><p>Durable protocol state contains no names, emails, pseudonyms, or person-to-leaf mapping. Covert IP or timing logs fall outside this data-model guarantee.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-coordinator/src/http.rs">crates/proxeny-coordinator/src/http.rs</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/specs/ThreeService.tla">specs/ThreeService.tla</a></p></div>
-          <div><h3><span class="property-id">G2</span> Unlinkable authorization</h3><p>Semaphore v4 Groth16 proofs hide the authorizing leaf. Protocol data does not link a member’s actions, except within one introduction or one request’s introductions.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/groth16.rs">crates/proxeny-core/src/groth16.rs</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/specs/DESIGN.md">specs/DESIGN.md</a></p></div>
-          <div><h3><span class="property-id">G3</span> Members-only budgets</h3><p>Sealed membership proofs and atomic uniqueness of scoped nullifiers enforce usage limits per credential. Holding more than one credential gives more than one budget.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/tree.rs">crates/proxeny-core/src/tree.rs</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-coordinator/src/storage/community.rs">crates/proxeny-coordinator/src/storage/community.rs</a></p></div>
-          <div><h3><span class="property-id">G4</span> Mutual contact disclosure</h3><p>Both parties deposit encrypted contact packages and accept before a joint release commits. Release is irreversible and depends on correct coordinator transaction execution.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/protocol.rs">crates/proxeny-core/src/protocol.rs</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-coordinator/src/storage/community.rs">crates/proxeny-coordinator/src/storage/community.rs</a></p></div>
-          <div><h3><span class="property-id">G5</span> Private discovery</h3><p>Clients download and filter content locally. Category opt-ins stay on the device; there are no category audience counts. Topic-blind push remains planned work.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/pwa/community-ui.mjs">pwa/community-ui.mjs</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/docs/ROADMAP.md">docs/ROADMAP.md</a></p></div>
-          <div><h3><span class="property-id">G6</span> Auditable membership growth</h3><p>Logged mints and sealed appends bound membership growth. Clients replay history, verify strict Ed25519 + ML-DSA-65 checkpoints, and advance local pins with compare-and-swap.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/specs/HISTORY.md">specs/HISTORY.md</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/pwa/pins.mjs">pwa/pins.mjs</a></p></div>
-        </div>
-        <p class="source-note">TLA+ checks the modeled state transitions; it is not a proof of the entire implementation. <a href="https://github.com/unmarshal/proxeny/blob/main/specs/MODEL.md">Model scope</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/tests/e2e.mjs">Executable three-service checks</a>.</p>
-      </div>
-    </section>
-
-    <section id="limits">
-      <div class="wrap split limits-layout">
-        <div><p class="eyebrow">Explicit non-guarantees</p><h2>The boundary<br>of the claim.</h2><p class="muted">Identity separation is useful only when its limits are just as visible.</p><a class="text-link" href="https://github.com/unmarshal/proxeny/blob/main/docs/THREAT_MODEL.md">Read the full threat model</a></div>
-        <ul class="limits">
-          <li><h3>Network metadata</h3><p>Without an independent relay, IPs and timing can link actions or correlate token issuance with redemption. Small cohorts make this worse.</p></li>
-          <li><h3>Code delivery</h3><p>A compromised static origin can serve JavaScript that steals phrases or skips verification. Independent origins do not authenticate client code.</p></li>
-          <li><h3>Revocation lag</h3><p>Revoked standing stops future issuance. Current-epoch membership lasts until cutover, with the specified grace for existing introductions. Already issued blind tokens cannot be selectively cancelled.</p></li>
-          <li><h3>Anonymous abuse within budget</h3><p>Stock Semaphore proofs do not identify an abusive author. Moderation can hide content and budgets cap volume; neither identifies a leaf to revoke.</p></li>
-          <li><h3>Split views</h3><p>A signed checkpoint proves authenticity, not one global history. Detecting equivocation requires checkpoint comparison through an independent channel or co-signer.</p></li>
-          <li><h3>Compromised keys</h3><p>The recovery phrase reconstructs derived keys. There is no operator reset. Recipients can retain information already disclosed to them.</p></li>
-        </ul>
-      </div>
-    </section>
-
-    <section id="resources">
-      <div class="wrap">
-        <p class="eyebrow">Specs &amp; operations</p>
-        <h2>Read it. Run it.<br>Check the boundaries.</h2>
-        <div class="resources">
-          <a class="resource" href="protocol.html"><span class="label">Specification</span><h3>Protocol definition</h3><p>Trust boundaries, HKDF key hierarchy, blind issuance lifecycle, canonical wire tags, and TLA+ models.</p><span class="resource-path">protocol.html</span></a>
-          <a class="resource" href="use-cases.html"><span class="label">Applications</span><h3>Community use cases</h3><p>Alumni cohorts, blind talent pools, civic chapters, trade guilds, comparisons, and onboarding flows.</p><span class="resource-path">use-cases.html</span></a>
-          <a class="resource" href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-core"><span class="label">Implementation</span><h3>Pure Rust core &amp; coordinator</h3><p>LeanIMT, strict Ed25519 + ML-DSA-65, blind-token verification, Groth16 proofs, and SQLite storage.</p><span class="resource-path">crates/proxeny-core/</span></a>
-        </div>
-        <div class="resource-footer"><p><a href="post-quantum.html">Post-quantum readiness &amp; cryptographic inventory</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/docs/ROADMAP.md">Roadmap &amp; implementation status</a><br><span class="muted">Hybrid X-Wing confidentiality, ML-DSA-65 trust roots, and remaining milestones.</span></p><p class="hosting">Self-host the reference implementation.<br>Managed coordinator hosting: <a href="https://proxeny.io">proxeny.io</a></p></div>
-        <p class="source-note">Repository specifications: <a href="https://github.com/unmarshal/proxeny/blob/main/specs/EVENT.md">Event enrollment</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/specs/HISTORY.md">Public history</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/specs/DESIGN.md">Post-event design</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-coordinator/src/http.rs">Coordinator HTTP API</a>.</p>
-      </div>
-    </section>
+  <main>
+    <h1>Proxeny</h1>
+    <p>Updating protocol specification. Offline temporarily.</p>
   </main>
-  <footer><div class="wrap"><span>Proxeny <span class="footer-divider">/</span> <a href="protocol.html">Protocol</a> <span class="footer-divider">/</span> <a href="use-cases.html">Use cases</a> <span class="footer-divider">/</span> <a href="post-quantum.html">Post-Quantum</a></span><span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span></div></footer>
 </body>
 </html>

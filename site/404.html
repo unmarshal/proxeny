@@ -1,50 +1,65 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
-  <title>Page Not Found — Proxeny</title>
-  <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="style.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow, noarchive" />
+  <title>Proxeny</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --fg: #0f172a;
+      --muted: #475569;
+      --border: #cbd5e1;
+      --card: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0f17;
+        --fg: #f1f5f9;
+        --muted: #94a3b8;
+        --border: #334155;
+        --card: #161e2e;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    main {
+      max-width: 440px;
+      width: 100%;
+      padding: 28px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--card);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 18px;
+      font-weight: 600;
+    }
+    p {
+      margin: 0;
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--muted);
+    }
+  </style>
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
-  <header class="top">
-    <div class="wrap top-inner">
-      <a class="brand" href="./" aria-label="Proxeny home">
-        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
-        Proxeny
-      </a>
-      <nav aria-label="Primary">
-        <a href="./">Overview</a>
-        <a href="protocol.html">Protocol</a>
-        <a href="use-cases.html">Use cases</a>
-        <a href="post-quantum.html">Post-Quantum</a>
-      </nav>
-      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
-    </div>
-  </header>
-
-  <main id="main">
-    <div class="hero wrap">
-      <p class="eyebrow">404 / page not found</p>
-      <h1>Nothing at this path.</h1>
-      <p class="lede">The document you requested does not exist on <code>proxeny.net</code>. Start from the protocol overview, read the full protocol definition, or explore community use cases.</p>
-      <div class="actions">
-        <a class="btn primary" href="./">Protocol overview</a>
-        <a class="btn" href="protocol.html">Protocol definition</a>
-        <a class="btn" href="use-cases.html">Use cases</a>
-        <a class="btn" href="post-quantum.html">Post-quantum readiness</a>
-      </div>
-    </div>
+  <main>
+    <h1>Proxeny</h1>
+    <p>Updating protocol specification. Offline temporarily.</p>
   </main>
-
-  <footer>
-    <div class="wrap">
-      <span>Proxeny <span class="footer-divider">/</span> <a href="./">Overview</a> <span class="footer-divider">/</span> <a href="protocol.html">Protocol</a> <span class="footer-divider">/</span> <a href="use-cases.html">Use cases</a> <span class="footer-divider">/</span> <a href="post-quantum.html">Post-Quantum</a></span>
-      <span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span>
-    </div>
-  </footer>
 </body>
 </html>
