@@ -14,6 +14,7 @@ export const PowScope = Object.freeze({
   WrapsFetch: 'wraps-fetch',
   MigrationWrapsFetch: 'migration-wraps-fetch',
   BlobUpload: 'blob-upload',
+  BlobFetch: 'blob-fetch',
   ReadFetch: 'read-fetch',
 });
 

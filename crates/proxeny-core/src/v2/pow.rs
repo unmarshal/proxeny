@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 use super::{
     crypto::read_token_hash,
@@ -29,6 +29,193 @@ pub const WRAPS_BODY_CAP_BYTES: usize = 1024 * 1024;
 pub const PROOF_BUCKET_SECS: u64 = 3600;
 pub const WRAP_BUCKET_SECS: u64 = 60;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetLane {
+    ReadToken,
+    Pow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetDecision {
+    Allowed {
+        current_pow_bits: u8,
+    },
+    /// A delay of `u64::MAX` means the request cannot fit or the bucket never refills.
+    RateLimited {
+        retry_after_secs: u64,
+        current_pow_bits: u8,
+    },
+}
+
+/// Per-tenant burst capacities and per-second refill rates.
+///
+/// Defaults allow bursts of 32 read-token and 8 proof-of-work verifications,
+/// refilling at 4/s and 1/s. Read-token egress allows 32 MiB at 8 MiB/s,
+/// and proof-of-work egress allows 8 MiB at 1 MiB/s.
+/// Every 8 proof-of-work attempts adds one difficulty bit, up to 24 bits.
+/// The attempt count halves at each minute boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateLimiterConfig {
+    pub read_token_capacity: u64,
+    pub read_token_refill_per_sec: u64,
+    pub pow_capacity: u64,
+    pub pow_refill_per_sec: u64,
+    pub read_token_egress_capacity_bytes: u64,
+    pub read_token_egress_refill_bytes_per_sec: u64,
+    pub pow_egress_capacity_bytes: u64,
+    pub pow_egress_refill_bytes_per_sec: u64,
+    pub pow_escalation_threshold: NonZeroU64,
+}
+
+impl Default for RateLimiterConfig {
+    fn default() -> Self {
+        Self {
+            read_token_capacity: 32,
+            read_token_refill_per_sec: 4,
+            pow_capacity: 8,
+            pow_refill_per_sec: 1,
+            read_token_egress_capacity_bytes: 32 * 1024 * 1024,
+            read_token_egress_refill_bytes_per_sec: 8 * 1024 * 1024,
+            pow_egress_capacity_bytes: 8 * 1024 * 1024,
+            pow_egress_refill_bytes_per_sec: 1024 * 1024,
+            pow_escalation_threshold: NonZeroU64::new(8).expect("nonzero threshold"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TokenBucket {
+    capacity: u64,
+    refill_per_sec: u64,
+    available: u64,
+    last_refill: u64,
+}
+
+impl TokenBucket {
+    const fn new(capacity: u64, refill_per_sec: u64) -> Self {
+        Self {
+            capacity,
+            refill_per_sec,
+            available: capacity,
+            last_refill: 0,
+        }
+    }
+
+    fn admit(&mut self, cost: u64, now_secs: u64, current_pow_bits: u8) -> BudgetDecision {
+        let elapsed = now_secs.saturating_sub(self.last_refill);
+        self.last_refill = self.last_refill.max(now_secs);
+        let refill = elapsed.saturating_mul(self.refill_per_sec);
+        self.available = self.capacity.min(self.available.saturating_add(refill));
+        if let Some(remaining) = self.available.checked_sub(cost) {
+            self.available = remaining;
+            return BudgetDecision::Allowed { current_pow_bits };
+        }
+        let retry_after_secs = if cost > self.capacity || self.refill_per_sec == 0 {
+            u64::MAX
+        } else {
+            (cost - self.available).div_ceil(self.refill_per_sec)
+        };
+        BudgetDecision::RateLimited {
+            retry_after_secs,
+            current_pow_bits,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TenantRateLimiter {
+    read_token: TokenBucket,
+    pow: TokenBucket,
+    read_token_egress: TokenBucket,
+    pow_egress: TokenBucket,
+    threshold: NonZeroU64,
+    pow_load: u64,
+    load_minute: u64,
+}
+
+impl Default for TenantRateLimiter {
+    fn default() -> Self {
+        Self::new(RateLimiterConfig::default())
+    }
+}
+
+impl TenantRateLimiter {
+    #[must_use]
+    pub const fn new(config: RateLimiterConfig) -> Self {
+        Self {
+            read_token: TokenBucket::new(
+                config.read_token_capacity,
+                config.read_token_refill_per_sec,
+            ),
+            pow: TokenBucket::new(config.pow_capacity, config.pow_refill_per_sec),
+            read_token_egress: TokenBucket::new(
+                config.read_token_egress_capacity_bytes,
+                config.read_token_egress_refill_bytes_per_sec,
+            ),
+            pow_egress: TokenBucket::new(
+                config.pow_egress_capacity_bytes,
+                config.pow_egress_refill_bytes_per_sec,
+            ),
+            threshold: config.pow_escalation_threshold,
+            pow_load: 0,
+            load_minute: 0,
+        }
+    }
+
+    const fn decayed_load(&self, now_secs: u64) -> u64 {
+        let periods = (now_secs / 60).saturating_sub(self.load_minute);
+        if periods >= u64::BITS as u64 {
+            0
+        } else {
+            self.pow_load >> periods
+        }
+    }
+
+    #[must_use]
+    pub fn current_pow_bits(&self, now_secs: u64) -> u8 {
+        let extra = self.decayed_load(now_secs) / self.threshold;
+        let extra_bits = u8::try_from(extra).unwrap_or(u8::MAX);
+        MIN_POW_BITS + extra_bits.min(MAX_POW_BITS - MIN_POW_BITS)
+    }
+
+    fn record_pow_attempt(&mut self, now_secs: u64) -> u8 {
+        // Count refused work too, but bound the time to recover from a flood.
+        let max_load = self
+            .threshold
+            .get()
+            .saturating_mul(u64::from(MAX_POW_BITS - MIN_POW_BITS));
+        self.pow_load = self.decayed_load(now_secs).saturating_add(1).min(max_load);
+        self.load_minute = self.load_minute.max(now_secs / 60);
+        self.current_pow_bits(now_secs)
+    }
+
+    pub fn admit_groth16(&mut self, lane: BudgetLane, now_secs: u64) -> BudgetDecision {
+        match lane {
+            BudgetLane::ReadToken => {
+                self.read_token
+                    .admit(1, now_secs, self.current_pow_bits(now_secs))
+            }
+            BudgetLane::Pow => {
+                let bits = self.record_pow_attempt(now_secs);
+                self.pow.admit(1, now_secs, bits)
+            }
+        }
+    }
+
+    pub fn admit_egress(&mut self, lane: BudgetLane, bytes: u64, now_secs: u64) -> BudgetDecision {
+        match lane {
+            BudgetLane::ReadToken => {
+                self.read_token_egress
+                    .admit(bytes, now_secs, self.current_pow_bits(now_secs))
+            }
+            BudgetLane::Pow => {
+                let bits = self.record_pow_attempt(now_secs);
+                self.pow_egress.admit(bytes, now_secs, bits)
+            }
+        }
+    }
+}
+
 /// Each route family has a distinct authenticated work domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -37,6 +224,7 @@ pub enum PowScope {
     WrapsFetch,
     MigrationWrapsFetch,
     BlobUpload,
+    BlobFetch,
     ReadFetch,
 }
 
@@ -45,9 +233,11 @@ impl PowScope {
     pub const fn target_kind(self) -> PowTargetKind {
         match self {
             Self::ProofSubmit => PowTargetKind::ProofGate,
-            Self::WrapsFetch | Self::MigrationWrapsFetch | Self::BlobUpload | Self::ReadFetch => {
-                PowTargetKind::WrapsFetch
-            }
+            Self::WrapsFetch
+            | Self::MigrationWrapsFetch
+            | Self::BlobUpload
+            | Self::BlobFetch
+            | Self::ReadFetch => PowTargetKind::MinuteBucket,
         }
     }
 
@@ -58,6 +248,7 @@ impl PowScope {
             Self::WrapsFetch => "wraps-fetch",
             Self::MigrationWrapsFetch => "migration-wraps-fetch",
             Self::BlobUpload => "blob-upload",
+            Self::BlobFetch => "blob-fetch",
             Self::ReadFetch => "read-fetch",
         }
     }
@@ -83,7 +274,7 @@ impl RouteBodyClass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PowTargetKind {
     ProofGate,
-    WrapsFetch,
+    MinuteBucket,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +297,7 @@ impl PowTarget {
     const fn kind(self) -> PowTargetKind {
         match self {
             Self::ProofGate { .. } => PowTargetKind::ProofGate,
-            Self::WrapsFetch { .. } => PowTargetKind::WrapsFetch,
+            Self::WrapsFetch { .. } => PowTargetKind::MinuteBucket,
         }
     }
 
@@ -405,6 +596,112 @@ pub fn evaluate_pre_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groth16_buckets_exhaust_and_refill_independently() {
+        for (first, second) in [
+            (BudgetLane::ReadToken, BudgetLane::Pow),
+            (BudgetLane::Pow, BudgetLane::ReadToken),
+        ] {
+            let mut limiter = TenantRateLimiter::new(RateLimiterConfig {
+                read_token_capacity: 1,
+                pow_capacity: 1,
+                ..RateLimiterConfig::default()
+            });
+            let allowed = BudgetDecision::Allowed {
+                current_pow_bits: 18,
+            };
+            let denied = BudgetDecision::RateLimited {
+                retry_after_secs: 1,
+                current_pow_bits: 18,
+            };
+            assert_eq!(limiter.admit_groth16(first, 10), allowed);
+            assert_eq!(limiter.admit_groth16(first, 10), denied);
+            assert_eq!(limiter.admit_groth16(second, 10), allowed);
+            assert_eq!(limiter.admit_groth16(first, 11), allowed);
+            assert_eq!(limiter.admit_groth16(first, 10), denied);
+            assert_eq!(limiter.admit_groth16(first, 11), denied);
+        }
+    }
+
+    #[test]
+    fn pow_load_saturates_and_halves_each_minute() {
+        let mut limiter = TenantRateLimiter::default();
+        for _ in 0..100 {
+            limiter.admit_groth16(BudgetLane::ReadToken, 60);
+        }
+        assert_eq!(limiter.current_pow_bits(60), 18);
+        for _ in 0..100 {
+            limiter.admit_groth16(BudgetLane::Pow, 60);
+        }
+        for (now, bits) in [(119, 24), (120, 21), (180, 19), (240, 18), (u64::MAX, 18)] {
+            assert_eq!(limiter.current_pow_bits(now), bits);
+        }
+        assert_eq!(
+            limiter.admit_groth16(BudgetLane::Pow, 240),
+            BudgetDecision::Allowed {
+                current_pow_bits: 18
+            }
+        );
+    }
+
+    #[test]
+    fn pow_fetch_attempts_escalate_even_after_exhaustion_and_leave_read_egress_available() {
+        let config = RateLimiterConfig::default();
+        let mut limiter = TenantRateLimiter::new(config);
+        assert!(matches!(
+            limiter.admit_egress(BudgetLane::Pow, config.pow_egress_capacity_bytes, 0),
+            BudgetDecision::Allowed {
+                current_pow_bits: MIN_POW_BITS
+            }
+        ));
+        for _ in 1..config.pow_escalation_threshold.get() {
+            assert!(matches!(
+                limiter.admit_egress(BudgetLane::Pow, 1, 0),
+                BudgetDecision::RateLimited { .. }
+            ));
+        }
+        assert_eq!(limiter.current_pow_bits(0), MIN_POW_BITS + 1);
+        assert_eq!(
+            limiter.admit_egress(
+                BudgetLane::ReadToken,
+                config.read_token_egress_capacity_bytes,
+                0
+            ),
+            BudgetDecision::Allowed {
+                current_pow_bits: MIN_POW_BITS + 1
+            }
+        );
+    }
+
+    #[test]
+    fn egress_charges_bytes_and_rounds_up_retry_delay() {
+        let mut limiter = TenantRateLimiter::new(RateLimiterConfig {
+            read_token_egress_capacity_bytes: 10,
+            read_token_egress_refill_bytes_per_sec: 3,
+            ..RateLimiterConfig::default()
+        });
+        let allowed = BudgetDecision::Allowed {
+            current_pow_bits: 18,
+        };
+        let denied = |retry_after_secs| BudgetDecision::RateLimited {
+            retry_after_secs,
+            current_pow_bits: 18,
+        };
+        assert_eq!(limiter.admit_egress(BudgetLane::ReadToken, 10, 1), allowed);
+        assert_eq!(limiter.admit_egress(BudgetLane::ReadToken, 4, 1), denied(2));
+        assert_eq!(limiter.admit_egress(BudgetLane::ReadToken, 4, 2), denied(1));
+        assert_eq!(limiter.admit_groth16(BudgetLane::Pow, 2), allowed);
+        assert_eq!(limiter.admit_egress(BudgetLane::ReadToken, 6, 3), allowed);
+        assert_eq!(
+            limiter.admit_egress(BudgetLane::ReadToken, 11, u64::MAX),
+            denied(u64::MAX)
+        );
+        assert_eq!(
+            limiter.admit_egress(BudgetLane::ReadToken, 10, u64::MAX),
+            allowed
+        );
+    }
 
     fn proof() -> PowSubmission {
         PowSubmission {

@@ -488,6 +488,43 @@ pub fn decode_state_leaf(bytes: &[u8]) -> Result<StateLeaf, Rejection> {
     Ok(leaf)
 }
 
+/// # Errors
+/// Rejects unavailable tiles, incorrect widths, and malformed source leaves.
+pub fn build_data_tile(
+    raw_leaves: &[&[u8]],
+    index: u64,
+    partial_width: Option<u16>,
+) -> Result<Vec<u8>, Rejection> {
+    let range = super::tlog::tile_range(raw_leaves.len(), index, partial_width)?;
+    let mut bytes = Vec::new();
+    for &leaf in &raw_leaves[range] {
+        decode_state_leaf(leaf)?;
+        bytes.extend_from_slice(leaf);
+    }
+    Ok(bytes)
+}
+
+/// # Errors
+/// Rejects empty or oversized tiles, malformed leaves, and trailing bytes.
+pub fn parse_data_tile(mut bytes: &[u8]) -> Result<Vec<StateLeaf>, Rejection> {
+    if bytes.is_empty() {
+        return Err(Rejection::bad("Empty data tile"));
+    }
+    let mut leaves = Vec::new();
+    while let Some(&tag) = bytes.first() {
+        if leaves.len() == 256 {
+            return Err(Rejection::bad("Too many leaves in data tile"));
+        }
+        let length = encoded_len(StateLeafClass::try_from(tag)?);
+        let (leaf, rest) = bytes
+            .split_at_checked(length)
+            .ok_or(Rejection::bad("Truncated data tile leaf"))?;
+        leaves.push(decode_state_leaf(leaf)?);
+        bytes = rest;
+    }
+    Ok(leaves)
+}
+
 #[must_use]
 pub fn state_leaf_hash(leaf: &StateLeaf) -> Sha256Digest {
     rfc6962_leaf_hash(&encode_state_leaf(leaf))
@@ -703,6 +740,45 @@ mod tests {
                 [&e[..], &[0x41; 64]].concat(),
             ),
         ]
+    }
+
+    #[test]
+    fn data_tiles_preserve_canonical_leaves_of_different_lengths() {
+        use super::{build_data_tile, parse_data_tile};
+        let leaves = leaf_examples().map(|(leaf, _)| leaf);
+        let encoded = leaves.each_ref().map(encode_state_leaf);
+        let parts = encoded.each_ref().map(Vec::as_slice);
+        let mut log = vec![parts[0]; 256];
+        log.extend(parts);
+        let full = build_data_tile(&log, 0, None).unwrap();
+        assert_eq!(
+            parse_data_tile(&full).unwrap(),
+            vec![leaves[0].clone(); 256]
+        );
+        let mut tail = build_data_tile(&log, 1, Some(10)).unwrap();
+        assert_eq!(tail, parts.concat());
+        assert_eq!(parse_data_tile(&tail).unwrap(), leaves);
+        assert!(parse_data_tile(&[]).is_err());
+        assert!(parse_data_tile(&tail[..tail.len() - 1]).is_err());
+        tail.push(255);
+        assert!(parse_data_tile(&tail).is_err());
+        assert!(parse_data_tile(&[full.as_slice(), parts[0]].concat()).is_err());
+        assert_eq!(
+            build_data_tile(&log, 0, Some(10)).unwrap(),
+            parts[0].repeat(10)
+        );
+        assert_eq!(
+            build_data_tile(&log, 1, Some(5)).unwrap(),
+            parts[..5].concat()
+        );
+        for (index, width) in [(1, None), (1, Some(11)), (2, Some(1)), (u64::MAX, None)] {
+            assert_eq!(
+                build_data_tile(&log, index, width),
+                Err(crate::Rejection::new(404, "Tile outside snapshot"))
+            );
+        }
+        log[257] = &[255];
+        assert!(build_data_tile(&log, 1, Some(10)).is_err());
     }
 
     #[test]

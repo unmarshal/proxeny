@@ -1,7 +1,6 @@
 use std::sync::LazyLock;
 
-use ark_bn254::{Bn254, Fq, Fr};
-use ark_ff::PrimeField as _;
+use ark_bn254::{Bn254, Fr};
 use ark_groth16::PreparedVerifyingKey;
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use ed25519_dalek::SigningKey;
@@ -27,6 +26,25 @@ static FIXTURE: LazyLock<Value> = LazyLock::new(|| {
     )))
     .unwrap()
 });
+
+#[test]
+fn client_invite_derivations() {
+    let v = &FIXTURE["invite"];
+    let code = string(&v["code"]);
+    let d = deployment();
+    let e = epoch();
+    let hash = c::derive_invite_code_hash(&d, code).unwrap();
+    assert_eq!(hash.as_digest().to_hex(), string(&v["hash"]));
+    assert_eq!(
+        c::derive_invite_wrap_key(&d, e, code).unwrap(),
+        bytes(&v["wrapKey"])
+    );
+    assert_eq!(c::invite_wrap_aad(&d, e, hash.as_digest()), raw(&v["aad"]));
+    for invalid in [code.to_uppercase(), code[1..].to_owned()] {
+        assert!(c::derive_invite_code_hash(&d, &invalid).is_err());
+        assert!(c::derive_invite_wrap_key(&d, e, &invalid).is_err());
+    }
+}
 
 fn string(value: &Value) -> &str {
     value.as_str().unwrap()
@@ -940,11 +958,11 @@ fn persona_name_aead_outcomes() {
 
 #[test]
 fn proof_of_work_hashes_routes_and_expiry() {
-    for (name, scope) in [
-        ("proofGate", pow::PowScope::ProofSubmit),
-        ("wrapsFetch", pow::PowScope::WrapsFetch),
+    for (case, scope) in [
+        (&FIXTURE["pow"]["proofGate"], pow::PowScope::ProofSubmit),
+        (&FIXTURE["pow"]["wrapsFetch"], pow::PowScope::WrapsFetch),
+        (&FIXTURE["pow"]["blobFetch"], pow::PowScope::BlobFetch),
     ] {
-        let case = &FIXTURE["pow"][name];
         let s: pow::PowSubmission = serde_json::from_value(case["submission"].clone()).unwrap();
         let (bucket, binding, seconds, window) = match s.target {
             pow::PowTarget::ProofGate {
@@ -1021,16 +1039,8 @@ fn check_membership_proof(
     message: &str,
     scope: &str,
 ) {
-    let bytes = proof.to_bytes();
-    let coords = bytes.as_chunks::<32>().0;
-    let points = [0, 1, 3, 2, 5, 4, 6, 7].map(|i: usize| Fq::from_be_bytes_mod_order(&coords[i]));
-    assert!(semaphore::verify(
-        root.to_fr(),
-        nullifier.to_fr(),
-        message,
-        scope,
-        points
-    ));
+    state::verify_semaphore_proof(root, nullifier, message, scope, proof).unwrap();
+    assert!(state::verify_semaphore_proof(root, nullifier, scope, message, proof).is_err());
 }
 
 #[test]
@@ -1251,4 +1261,28 @@ fn duplicate_claim_keeps_nullifier_and_changes_only_link_tag() {
         .unwrap();
     let vk = g::parse_snarkjs_vkey(&FIXTURE["vkeys"]["ban_chunk_gate"]).unwrap();
     assert!(g::verify_ban_chunk_gate(&vk, &chunks[0].proof, &inputs));
+}
+
+#[test]
+fn recipient_opens_the_mint_epoch_board_key_with_the_invite_code() {
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let code = string(&FIXTURE["invite"]["code"]);
+    let id = deployment();
+    let mint = epoch();
+    let hash = c::derive_invite_code_hash(&id, code).unwrap();
+    let key = c::derive_invite_wrap_key(&id, mint, code).unwrap();
+    let aad = c::invite_wrap_aad(&id, mint, hash.as_digest());
+    let wire: String =
+        serde_json::from_str(include_str!("../fixtures/v2-invite-wrap.json")).unwrap();
+    let mut bytes = hex::decode(wire).unwrap();
+    let (nonce, sealed) = bytes.split_at_mut(12);
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap());
+    let board = key
+        .open_in_place(
+            Nonce::try_assume_unique_for_key(nonce).unwrap(),
+            Aad::from(aad),
+            sealed,
+        )
+        .unwrap();
+    assert_eq!(hex::encode(board), string(&FIXTURE["inputs"]["boardKey"]));
 }

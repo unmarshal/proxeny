@@ -1,0 +1,64 @@
+use super::*;
+
+pub(super) fn membership(
+    state: &V2ProtocolState,
+    epoch: Epoch,
+    root: Bn254Scalar,
+    nullifier: Bn254Scalar,
+    statement: &(String, String),
+    proof: &V2Groth16Proof,
+) -> Result<()> {
+    if state.live_epoch() != Some(epoch) {
+        return Err(invalid("Epoch is not live"));
+    }
+    if !state.epoch(epoch).is_some_and(|e| e.recent_root(root)) {
+        return Err(invalid("Proof outside live enrollment seal window"));
+    }
+    Ok(proxeny_core::v2::state::verify_semaphore_proof(
+        root,
+        nullifier,
+        &statement.0,
+        &statement.1,
+        proof,
+    )?)
+}
+
+pub(super) fn verify_content(
+    state: &V2ProtocolState,
+    kind: ContentKind,
+    s: &ContentSubmission<'_>,
+) -> Result<()> {
+    let claim = state
+        .claim_at(s.claim_seq)
+        .ok_or_else(|| invalid("Unknown author claim"))?;
+    if claim.epoch != s.epoch || state.is_suspended_persona(&claim.persona_pk) {
+        return Err(invalid("Inactive author claim"));
+    }
+    if s.ciphertext.is_empty() {
+        return Err(invalid("Empty content ciphertext"));
+    }
+    match (kind, s.target_hash) {
+        (ContentKind::BoardComment | ContentKind::Mailbox | ContentKind::Response, None) => {
+            return Err(invalid("Missing content target"));
+        }
+        (ContentKind::BoardPost | ContentKind::Poll, Some(_)) => {
+            return Err(invalid("Unexpected content target"));
+        }
+        _ => {}
+    }
+    if !verify_ed25519_strict_value(
+        *claim.persona_pk.as_bytes(),
+        &s.signing_value(state.deployment_id(), kind)?,
+        *s.persona_sig.as_bytes(),
+    ) {
+        return Err(invalid("Invalid content signature"));
+    }
+    membership(
+        state,
+        s.epoch,
+        s.merkle_root,
+        s.nullifier,
+        &s.proof_statement(state.deployment_id(), kind)?,
+        s.proof,
+    )
+}

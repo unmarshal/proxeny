@@ -68,6 +68,17 @@ try {
 }
 assert.equal(await v.verifyEd25519StrictAsync(null, new Uint8Array(), new Uint8Array(64)), false);
 
+{
+  const { code, hash, wrapKey, aad } = f.invite;
+  assert.equal(v.deriveInviteCodeHash(i.deployment, code), hash);
+  eq(v.deriveInviteWrapKey(i.deployment, i.epoch, code), wrapKey);
+  assert.deepEqual(v.inviteWrapAad(i.deployment, i.epoch, hexToBytes(hash)), hexToBytes(aad));
+  for (const invalid of [code.toUpperCase(), code.slice(1)]) {
+    assert.throws(() => v.deriveInviteCodeHash(i.deployment, invalid));
+    assert.throws(() => v.deriveInviteWrapKey(i.deployment, i.epoch, invalid));
+  }
+}
+
 const k = hierarchy(i);
 eq(k, f.keys);
 assert.notEqual(k.joinL, k.claim0L);
@@ -241,7 +252,8 @@ eq(await openName('', v.digest(new Uint8Array())), { status: 'undecryptable' });
 assert.deepEqual([v.MIN_POW_BITS, v.MAX_POW_BITS, v.PROOF_BUCKET_SECS, v.WRAP_BUCKET_SECS,
   v.STANDARD_BODY_CAP_BYTES, v.WRAPS_BODY_CAP_BYTES], [18, 24, 3600, 60, 32768, 1048576]);
 assert.equal(v.countLeadingZeroBits(new Uint8Array(32)), 256);
-assert.deepEqual(Object.keys(f.pow), ['proofGate', 'wrapsFetch']);
+assert.deepEqual(Object.keys(f.pow), ['proofGate', 'wrapsFetch', 'blobFetch']);
+assert.equal(f.pow.blobFetch.submission.scope, v.PowScope.BlobFetch);
 for (const { submission, nowSecs, expiresAtSecs, workHash, powId } of Object.values(f.pow)) {
   const verify = (s, now, bits = 18) => v.verifyPowSubmission(s, i.deployment, i.epoch, submission.scope, bits, now);
   const expiry = BigInt(expiresAtSecs);

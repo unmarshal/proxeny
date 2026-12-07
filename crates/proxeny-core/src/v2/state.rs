@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
 use super::{
@@ -19,7 +20,7 @@ use super::{
     payloads::{
         AdminMember, AdminQuorumCert, AdminSetConfig, AdmissionCertPayload, AuthorityGovPayload,
         AuthorityGovRecord, EnrollmentSealBlob, GatewayConfigPayload, HybridPubKey,
-        HybridSignature, IndexedHybridSig, ModerationActorRole, ModerationPayload,
+        HybridSignature, IndexedHybridSig, JoinProofRecord, ModerationActorRole, ModerationPayload,
         OpenEpochKeyWrap, PendingRecovery, PersonaClaimProofBlob, Policy, PollSealBlob,
         RecoveryCheckpoints, RecoveryClock, TransportMode, VerifiedPollClose, VoteRecord,
         WitnessSetPayload, XWingPublicKey, canonical_json_digest, decode_verified_json_payload,
@@ -27,7 +28,7 @@ use super::{
     },
     pow::{LiveReadTokenWindow, ReadTokenEpochHash},
     state_log::{LeafHeader, StateLeaf, TypeHead, state_leaf_hash, step_type_heads},
-    tlog::{self, CheckpointBody},
+    tlog::{self, CheckpointBody, IncrementalMerkleTree},
     types::{
         AuthSeq, BanEntry, Bn254Scalar, Ed25519PubKeyBytes, Ed25519SigBytes, Epoch, LogSeq,
         PersonaSlot, Sha256Digest,
@@ -379,7 +380,8 @@ pub struct V2ProtocolState {
     gateway_digest: Option<Sha256Digest>,
     recovery_root_pk: Option<HybridPubKey>,
     first_epoch: Epoch,
-    pub(super) leaf_hashes: Vec<Sha256Digest>,
+    tree: IncrementalMerkleTree,
+    leaf_hashes: Arc<Vec<Sha256Digest>>,
     heads_history: Vec<[TypeHead; 10]>,
     type_heads: [TypeHead; 10],
     auth_seq: AuthSeq,
@@ -441,7 +443,8 @@ impl V2ProtocolState {
             gateway_digest: None,
             recovery_root_pk: g.recovery_root_pk,
             first_epoch: g.initial_epoch.unwrap_or(Epoch::new(1)?),
-            leaf_hashes: vec![],
+            tree: IncrementalMerkleTree::new(),
+            leaf_hashes: Arc::default(),
             heads_history: vec![],
             type_heads: TypeHead::genesis_array(),
             auth_seq: AuthSeq::new(0),
@@ -475,9 +478,75 @@ impl V2ProtocolState {
     }
 
     #[must_use]
+    pub const fn deployment_id(&self) -> &DeploymentId {
+        &self.deployment_id
+    }
+
+    #[must_use]
+    pub const fn origin(&self) -> &str {
+        self.origin.as_str()
+    }
+
+    #[must_use]
+    pub const fn coord_checkpoint_pk(&self) -> Ed25519PubKeyBytes {
+        self.coord_checkpoint_pk
+    }
+
+    #[must_use]
+    pub const fn tree_size(&self) -> u64 {
+        self.tree.len()
+    }
+
+    #[must_use]
+    pub const fn root_hash(&self) -> Sha256Digest {
+        self.tree.root()
+    }
+
+    #[must_use]
+    pub const fn type_heads(&self) -> [TypeHead; 10] {
+        self.type_heads
+    }
+
+    #[must_use]
+    pub const fn directory(&self) -> &[Bn254Scalar] {
+        self.directory.as_slice()
+    }
+
+    #[must_use]
+    pub const fn epochs(&self) -> &BTreeMap<Epoch, EpochState> {
+        &self.epochs
+    }
+
+    #[must_use]
+    pub const fn pending_recovery(&self) -> Option<&StoredPendingRecovery> {
+        self.pending_recovery.as_ref()
+    }
+
+    #[must_use]
+    pub fn has_seen_link_tag(&self, tag: Bn254Scalar) -> bool {
+        self.seen_link_tags.contains(&tag)
+    }
+
+    #[must_use]
+    pub fn is_suspended_persona(&self, pk: &Ed25519PubKeyBytes) -> bool {
+        self.ban_personas.values().any(|banned| banned == pk)
+            || self
+                .claims
+                .values()
+                .any(|c| c.persona_pk == *pk && self.global_bans.contains(&c.ban_entry))
+    }
+
+    /// # Errors
+    /// Rejects an unknown epoch.
+    pub fn current_r_root(&self, epoch: Epoch) -> Result<Bn254Scalar, Rejection> {
+        let state = self.epoch(epoch).ok_or(Rejection::bad("Unknown epoch"))?;
+        Ok(state.admissions.root())
+    }
+
+    #[must_use]
     pub const fn next_header(&self) -> LeafHeader {
         LeafHeader {
-            log_seq: LogSeq::new(self.leaf_hashes.len() as u64),
+            log_seq: LogSeq::new(self.tree_size()),
             type_heads_pre: self.type_heads,
         }
     }
@@ -548,6 +617,11 @@ impl V2ProtocolState {
     }
 
     #[must_use]
+    pub fn leaf_hashes_arc(&self) -> Arc<Vec<Sha256Digest>> {
+        Arc::clone(&self.leaf_hashes)
+    }
+
+    #[must_use]
     pub fn slot0_claims(&self, epoch: Epoch) -> &[LogSeq] {
         self.slot0_claims_by_epoch
             .get(&epoch)
@@ -602,6 +676,9 @@ impl V2ProtocolState {
     /// # Errors
     /// Rejects a size beyond the replayed log.
     pub fn prefix_root(&self, size: u64) -> Result<Sha256Digest, Rejection> {
+        if size == self.tree_size() {
+            return Ok(self.root_hash());
+        }
         let n = usize::try_from(size)
             .ok()
             .and_then(|s| self.leaf_hashes.get(..s))
@@ -631,6 +708,9 @@ impl V2ProtocolState {
         if proof_leaf {
             self.check_proof_keys(keys)?;
         }
+        let leaf_hash = state_leaf_hash(leaf);
+        let mut tree = self.tree.clone();
+        tree.push(leaf_hash)?;
         let result = self.transition(leaf, evidence, time, keys);
         if let Err(err) = result {
             let alarm = match leaf {
@@ -666,7 +746,8 @@ impl V2ProtocolState {
         }
         self.heads_history.push(self.type_heads);
         self.type_heads = next;
-        self.leaf_hashes.push(state_leaf_hash(leaf));
+        self.tree = tree;
+        Arc::make_mut(&mut self.leaf_hashes).push(leaf_hash);
         Ok(())
     }
 
@@ -1442,6 +1523,60 @@ impl V2ProtocolState {
         Ok(())
     }
 
+    /// # Errors
+    /// Rejects inactive epochs, key substitution, unknown admission roots, replayed
+    /// links, and proofs that do not bind the opened epoch's frozen ban list.
+    pub fn validate_pending_join(
+        &self,
+        epoch: Epoch,
+        record: &JoinProofRecord,
+        keys: &V2VerifyingKeys<'_>,
+    ) -> Result<(), Rejection> {
+        let state = self.available_epoch(epoch)?;
+        self.check_proof_keys(keys)?;
+        self.check_join_record(epoch, state, record, keys)
+    }
+
+    fn check_join_record(
+        &self,
+        epoch: Epoch,
+        state: &EpochState,
+        record: &JoinProofRecord,
+        keys: &V2VerifyingKeys<'_>,
+    ) -> Result<(), Rejection> {
+        if !state.r_roots.contains(&record.r_root) {
+            return Err(Rejection::bad("Unknown admission prefix"));
+        }
+        if self.has_seen_link_tag(record.link_tag_l) {
+            return Err(Rejection::bad("Repeated enrollment link tag"));
+        }
+        record.verify_proofs(
+            epoch,
+            &self.deployment_id,
+            &state.frozen_bans,
+            keys.join_gate,
+            keys.ban_chunk_gate,
+        )
+    }
+
+    /// # Errors
+    /// Rejects unavailable epochs, empty batches, zero or duplicate leaves, and a full tree.
+    pub fn compute_next_enrollment_root(
+        &self,
+        epoch: Epoch,
+        new_commitments: &[Bn254Scalar],
+    ) -> Result<Bn254Scalar, Rejection> {
+        let state = self.available_epoch(epoch)?;
+        if new_commitments.is_empty() {
+            return Err(Rejection::bad("Empty enrollment batch"));
+        }
+        let mut tree = state.enrollments.clone();
+        for &commitment in new_commitments {
+            tree.append(commitment)?;
+        }
+        Ok(tree.root())
+    }
+
     fn seal(
         &mut self,
         leaf: &StateLeaf,
@@ -1458,19 +1593,7 @@ impl V2ProtocolState {
             if !links.insert(r.link_tag_l) {
                 return Err(Rejection::bad("Repeated enrollment link tag"));
             }
-            if !epoch.r_roots.contains(&r.r_root) {
-                return Err(Rejection::bad("Unknown admission prefix"));
-            }
-            if self.seen_link_tags.contains(&r.link_tag_l) {
-                return Err(Rejection::bad("Repeated enrollment link tag"));
-            }
-            r.verify_proofs(
-                e,
-                &self.deployment_id,
-                &epoch.frozen_bans,
-                keys.join_gate,
-                keys.ban_chunk_gate,
-            )?;
+            self.check_join_record(e, epoch, r, keys)?;
             tree.append(r.commitment_c)?;
         }
         if tree.root() != root {
@@ -1801,7 +1924,7 @@ impl V2ProtocolState {
                 return Err(Rejection::bad("Unknown vote root"));
             }
             let (message, scope) = poll_vote_statement(&self.deployment_id, vote);
-            verify_semaphore(
+            verify_semaphore_proof(
                 vote.merkle_root_e_p,
                 vote.nullifier,
                 &message,
@@ -1891,8 +2014,12 @@ pub fn poll_vote_statement(d: &DeploymentId, vote: &VoteRecord) -> (String, Stri
     (message, scope)
 }
 
-pub(super) fn verify_semaphore(
-    root: Bn254Scalar,
+/// Verify a Semaphore-16 proof against the caller's bound message and scope.
+///
+/// # Errors
+/// Rejects a proof that does not authenticate these public inputs.
+pub fn verify_semaphore_proof(
+    merkle_root_e: Bn254Scalar,
     nullifier: Bn254Scalar,
     message: &str,
     scope: &str,
@@ -1902,7 +2029,13 @@ pub(super) fn verify_semaphore(
     let fields = bytes.as_chunks::<32>().0;
     // The leaf blob is in snarkjs order; Semaphore's Solidity verifier swaps each Fq2 pair.
     let points = [0, 1, 3, 2, 5, 4, 6, 7].map(|i: usize| Fq::from_be_bytes_mod_order(&fields[i]));
-    if !crate::groth16::verify(root.to_fr(), nullifier.to_fr(), message, scope, points) {
+    if !crate::groth16::verify(
+        merkle_root_e.to_fr(),
+        nullifier.to_fr(),
+        message,
+        scope,
+        points,
+    ) {
         return Err(Rejection::bad("Invalid Semaphore membership proof"));
     }
     Ok(())
@@ -1938,4 +2071,93 @@ fn check_origin(origin: &str) -> Result<(), Rejection> {
         root_hash: tlog::EMPTY_TREE_ROOT,
     };
     CheckpointBody::parse_body(&body.format_body()).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_claim_fixture() -> (V2ProtocolState, StoredClaim) {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../../interop/v2/vectors.json")).unwrap();
+        let bytes = hex::decode(fixture["leaves"][4]["wire"].as_str().unwrap()).unwrap();
+        let leaf = super::super::state_log::decode_state_leaf(&bytes).unwrap();
+        let StateLeaf::PersonaClaim {
+            epoch,
+            slot,
+            persona_pk,
+            kem_pub_field,
+            tag_nonce,
+            persona_tag,
+            ..
+        } = leaf
+        else {
+            panic!("expected persona claim fixture");
+        };
+        let claim = StoredClaim {
+            epoch,
+            slot,
+            persona_pk,
+            kem_pub_field,
+            wrap_owner_pk_e: serde_json::from_value(fixture["keys"]["ownerPk"].clone()).unwrap(),
+            kem_pub_e: serde_json::from_value(fixture["keys"]["kemPub"].clone()).unwrap(),
+            leaf,
+            ban_entry: BanEntry {
+                tag_nonce,
+                banned_tag: persona_tag,
+            },
+        };
+        let state = V2ProtocolState::new(GenesisConfig {
+            deployment_id: "test".parse().unwrap(),
+            origin: "test".into(),
+            coord_checkpoint_pk: persona_pk,
+            admin_set: serde_json::from_value(fixture["proposedAdminSet"].clone()).unwrap(),
+            policy: Policy {
+                mod_ban_cap: 0,
+                mod_hide_cap: 0,
+                mod_mute_cap: 0,
+                pow_bits_default: 18,
+                mod_badge_cap: 0,
+                recovery_lock_secs: 1,
+                open_epoch_lead_secs_min: 1,
+                open_epoch_lead_secs_max: 2,
+            },
+            witnesses: WitnessSetPayload::new(vec![], 0).unwrap(),
+            transport_mode: TransportMode::Tor,
+            recovery_root_pk: None,
+            initial_epoch: Some(epoch),
+            directory: vec![],
+            bans: vec![],
+        })
+        .unwrap();
+        (state, claim)
+    }
+
+    #[test]
+    fn suspension_by_persona_does_not_require_a_retained_claim() {
+        let (mut state, claim) = state_with_claim_fixture();
+        let pk = claim.persona_pk;
+        assert!(!state.is_suspended_persona(&pk));
+        state.ban_personas.insert(0, pk);
+        assert!(state.is_suspended_persona(&pk));
+    }
+
+    #[test]
+    fn global_ban_suspends_the_matching_claim_and_disqualifies_its_live_primary() {
+        let (mut state, claim) = state_with_claim_fixture();
+        let (pk, epoch, entry) = (claim.persona_pk, claim.epoch, claim.ban_entry);
+        let hash = pk_hash(&pk);
+        state.claims.insert(claim.leaf.header().log_seq, claim);
+        assert!(!state.live_primary(hash));
+        state.live_epoch = Some(epoch);
+        assert!(state.live_primary(hash));
+        assert!(!state.is_suspended_persona(&pk));
+        state.global_bans.push(entry);
+        assert!(state.is_suspended_persona(&pk));
+        assert!(!state.live_primary(hash));
+        assert_eq!(
+            state.current_r_root(epoch),
+            Err(Rejection::bad("Unknown epoch"))
+        );
+    }
 }

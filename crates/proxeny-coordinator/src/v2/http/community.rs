@@ -1,0 +1,150 @@
+use super::*;
+use proxeny_core::v2::{
+    audit::WrapSlotOutcome,
+    payloads::WrapDeletePayload,
+    tlog,
+    types::{Ed25519PubKeyBytes, Ed25519SigBytes, PersonaSlot},
+};
+use service::content::{ContentKind, ContentSubmission};
+
+pub(super) fn pow(n: &V2Node, c: &Call) -> Result<Response> {
+    let p = n.pow_params(c.epoch()?)?;
+    let mut r = json_reply(&json!({"epoch":p.epoch,"pow_bits":p.pow_bits}));
+    r.headers_mut()
+        .insert("x-proxeny-pow-bits", u16::from(p.pow_bits).into());
+    Ok(r)
+}
+
+pub(super) fn join(n: &V2Node, c: &Call) -> Result<Response> {
+    n.submit_join(c.epoch()?, &c.body, c.credential()?.borrow())?;
+    Ok(ok())
+}
+
+pub(super) fn claim(n: &V2Node, c: &Call) -> Result<Response> {
+    let credential = c.credential()?;
+    let required = |key| {
+        c.header(key)?
+            .ok_or_else(|| fail(400, "Missing persona claim header"))
+    };
+    let slot = match required("x-proxeny-persona-slot")? {
+        "0" => PersonaSlot::Primary,
+        "1" => PersonaSlot::Secondary,
+        _ => return Err(fail(400, "Invalid persona slot")),
+    };
+    let key = Ed25519PubKeyBytes::from_hex(required("x-proxeny-persona-key")?)?;
+    let sig = Ed25519SigBytes::from_hex(required("x-proxeny-persona-sig")?)?;
+    Ok(sequence(n.submit_persona_claim(
+        c.epoch()?,
+        slot,
+        key,
+        sig,
+        &c.body,
+        credential.borrow(),
+    )?))
+}
+
+pub(super) fn name(n: &V2Node, c: &Call) -> Result<Response> {
+    let v = c.json()?;
+    Ok(sequence(n.submit_persona_name(
+        from_value(v["claim_seq"].clone())?,
+        c.epoch()?,
+        from_value(v["persona_pk"].clone())?,
+        &wire::bytes(&v["ciphertext"])?,
+        from_value(v["persona_sig"].clone())?,
+    )?))
+}
+
+pub(super) fn upload(n: &V2Node, c: &Call) -> Result<Response> {
+    let credential = c.credential()?;
+    let outcomes =
+        n.upload_wrap_batch_with(c.epoch()?, &c.body, credential.borrow(), || {
+            match c.header("x-proxeny-checkpoint")? {
+                Some(encoded) => {
+                    let bytes = tlog::decode_base64(encoded)?;
+                    let note = std::str::from_utf8(&bytes)
+                        .map_err(|_| fail(400, "Invalid checkpoint text"))?;
+                    Ok(Some(tlog::parse_signed_note(note)?))
+                }
+                None => Ok(None),
+            }
+        })?;
+    let labels = outcomes
+        .iter()
+        .map(|o| match o {
+            WrapSlotOutcome::Inserted => "inserted",
+            WrapSlotOutcome::AdminOverwroteMember => "admin_overwrote_member",
+            WrapSlotOutcome::AdminUpdated => "admin_updated",
+            WrapSlotOutcome::SkippedExistingForMember => "skipped_existing_for_member",
+        })
+        .collect::<Vec<_>>();
+    Ok(json_reply(&json!({"outcomes":labels})))
+}
+
+pub(super) fn delete(n: &V2Node, c: &Call) -> Result<Response> {
+    let credential = c.credential()?;
+    n.delete_wrap_with(c.epoch()?, &c.body, credential.borrow(), || {
+        wire::payload::<WrapDeletePayload>(&c.json()?)
+    })?;
+    Ok(ok())
+}
+
+pub(super) fn page(n: &V2Node, c: &Call) -> Result<Response> {
+    let page = wire::page_index(c.param("page"))?;
+    let bytes = n.wrap_page(c.epoch()?, page, c.credential()?.borrow())?;
+    Ok(Bytes::from_owner(bytes).into_response())
+}
+
+pub(super) fn bitmap(n: &V2Node, c: &Call) -> Result<Response> {
+    Ok(octets(
+        n.get_wrap_bitmap(c.epoch()?, c.credential()?.borrow())?,
+    ))
+}
+
+fn kind(c: &Call) -> Result<ContentKind> {
+    match c.param("kind") {
+        "board" => Ok(ContentKind::BoardPost),
+        "comments" => Ok(ContentKind::BoardComment),
+        "responses" => Ok(ContentKind::Response),
+        "mailbox" => Ok(ContentKind::Mailbox),
+        "polls" => Ok(ContentKind::Poll),
+        _ => Err(fail(404, "Unknown content kind")),
+    }
+}
+
+pub(super) fn read(n: &V2Node, c: &Call) -> Result<Response> {
+    Ok(Bytes::from_owner(n.content_page(
+        c.epoch()?,
+        kind(c)?,
+        c.query_page()?,
+        c.credential()?.borrow(),
+    )?)
+    .into_response())
+}
+
+pub(super) fn create(n: &V2Node, c: &Call) -> Result<Response> {
+    let kind = kind(c)?;
+    let credential = c.credential()?;
+    let permit = n.reserve_live_content(&c.body, credential.borrow())?;
+    let v = c.json()?;
+    let epoch = from_value(v["epoch"].clone())?;
+    let submission = ContentSubmission {
+        epoch,
+        object_id: from_value(v["object_id"].clone())?,
+        target_hash: from_value(v["target_hash"].clone())?,
+        ciphertext: &wire::bytes(&v["ciphertext"])?,
+        claim_seq: from_value(v["claim_seq"].clone())?,
+        persona_sig: from_value(v["persona_sig"].clone())?,
+        merkle_root: from_value(v["merkle_root"].clone())?,
+        nullifier: from_value(v["nullifier"].clone())?,
+        proof: &from_value(v["proof"].clone())?,
+    };
+    permit.store(kind, &submission)?;
+    Ok(ok())
+}
+
+pub(super) fn vote(n: &V2Node, c: &Call) -> Result<Response> {
+    let credential = c.credential()?;
+    n.reserve_live_content(&c.body, credential.borrow())?
+        .vote(&c.body)?;
+    Ok(ok())
+}

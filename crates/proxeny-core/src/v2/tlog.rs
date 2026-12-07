@@ -132,6 +132,74 @@ pub fn rfc6962_merkle_root(leaf_hashes: &[Sha256Digest]) -> Sha256Digest {
     }
 }
 
+/// Complete subtree roots indexed by height. Occupied heights are the set bits of size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncrementalMerkleTree {
+    peaks: [Option<Sha256Digest>; 64],
+    size: u64,
+    root: Sha256Digest,
+}
+
+impl Default for IncrementalMerkleTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IncrementalMerkleTree {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            peaks: [None; 64],
+            size: 0,
+            root: EMPTY_TREE_ROOT,
+        }
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.size
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    #[must_use]
+    pub const fn root(&self) -> Sha256Digest {
+        self.root
+    }
+
+    /// Append an already domain-separated leaf hash.
+    ///
+    /// # Errors
+    /// Rejects an append beyond the maximum representable tree size.
+    pub fn push(&mut self, leaf_hash: Sha256Digest) -> Result<(), Rejection> {
+        let size = self
+            .size
+            .checked_add(1)
+            .ok_or(Rejection::bad("Merkle tree full"))?;
+        let height = size.trailing_zeros() as usize;
+        let mut root = leaf_hash;
+        for left in &mut self.peaks[..height] {
+            root = rfc6962_node_hash(&left.take().expect("occupied carry peak"), &root);
+        }
+        self.peaks[height] = Some(root);
+
+        // The lowest peak is the rightmost. Fold larger peaks onto its left.
+        let mut remaining = size & (size - 1);
+        while remaining != 0 {
+            let left = self.peaks[remaining.trailing_zeros() as usize].expect("occupied peak");
+            root = rfc6962_node_hash(&left, &root);
+            remaining &= remaining - 1;
+        }
+        self.size = size;
+        self.root = root;
+        Ok(())
+    }
+}
+
 // Largest power of two strictly below a subtree size greater than one.
 const fn split_index(size: usize) -> usize {
     1 << (size - 1).ilog2()
@@ -412,6 +480,28 @@ pub fn format_signed_note(note: &SignedNote) -> String {
     out
 }
 
+/// Decodes one C2SP signature line, without its terminating newline.
+pub fn parse_note_signature_line(line: &str) -> Result<NoteSignatureLine, Rejection> {
+    let invalid = || Rejection::bad("Invalid note signature line");
+    let (name, encoded) = line
+        .strip_prefix("— ")
+        .and_then(|line| line.split_once(' '))
+        .ok_or_else(invalid)?;
+    if !valid_name(name) {
+        return Err(Rejection::bad("Invalid note key name"));
+    }
+    let bytes = decode_base64(encoded)?;
+    let (key_id, signature) = bytes.split_first_chunk().ok_or_else(invalid)?;
+    if signature.is_empty() {
+        return Err(invalid());
+    }
+    Ok(NoteSignatureLine {
+        name: name.to_owned(),
+        key_id: *key_id,
+        signature: signature.to_vec(),
+    })
+}
+
 pub fn parse_signed_note(text: &str) -> Result<SignedNote, Rejection> {
     let invalid = || Rejection::bad("Invalid signed note");
     if text.chars().any(|c| c.is_control() && c != '\n') {
@@ -430,26 +520,11 @@ pub fn parse_signed_note(text: &str) -> Result<SignedNote, Rejection> {
         if signatures.len() >= MAX_NOTE_SIGNATURES {
             return Err(Rejection::bad("Too many signed note signatures"));
         }
-        let (name, encoded) = line
-            .strip_prefix("— ")
-            .and_then(|line| line.split_once(' '))
-            .ok_or_else(invalid)?;
-        if !valid_name(name) {
-            return Err(Rejection::bad("Invalid note key name"));
-        }
-        let bytes = decode_base64(encoded)?;
-        let (key_id, signature) = bytes.split_first_chunk().ok_or_else(invalid)?;
-        if signature.is_empty() {
-            return Err(invalid());
-        }
-        if !seen_signers.insert((name.to_owned(), *key_id)) {
+        let signature = parse_note_signature_line(line)?;
+        if !seen_signers.insert((signature.name.clone(), signature.key_id)) {
             return Err(Rejection::bad("Duplicate signer in signed note"));
         }
-        signatures.push(NoteSignatureLine {
-            name: name.to_owned(),
-            key_id: *key_id,
-            signature: signature.to_vec(),
-        });
+        signatures.push(signature);
     }
     if signatures.is_empty() {
         return Err(invalid());
@@ -633,15 +708,37 @@ pub fn verify_witnessed_checkpoint(
     Ok(VerifiedCheckpoint { body, cosignatures })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileKind {
+    Hash(u8),
+    Data,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileRequest {
+    pub kind: TileKind,
+    pub index: u64,
+    pub partial_width: Option<u16>,
+}
+
 pub fn tile_path(level: u8, index: u64, partial_width: Option<u16>) -> Result<String, Rejection> {
-    if level > 63 {
-        return Err(Rejection::bad("Invalid Merkle tile level"));
-    }
+    format_tile_path(TileKind::Hash(level), index, partial_width)
+}
+
+fn format_tile_path(
+    kind: TileKind,
+    index: u64,
+    partial_width: Option<u16>,
+) -> Result<String, Rejection> {
+    let mut path = match kind {
+        TileKind::Hash(level @ 0..=63) => format!("tile/{level}/"),
+        TileKind::Hash(_) => return Err(Rejection::bad("Invalid Merkle tile level")),
+        TileKind::Data => String::from("tile/data/"),
+    };
     if partial_width.is_some_and(|width| !(1..256).contains(&width)) {
         return Err(Rejection::bad("Invalid partial tile width"));
     }
     let digits = index.to_string();
-    let mut path = format!("tile/{level}/");
     let mut remaining = digits.as_str();
     while remaining.len() > 3 {
         let width = (remaining.len() - 1) % 3 + 1;
@@ -654,6 +751,99 @@ pub fn tile_path(level: u8, index: u64, partial_width: Option<u16>) -> Result<St
         write!(path, ".p/{width}").expect("writing to a String");
     }
     Ok(path)
+}
+
+/// # Errors
+/// Rejects paths outside the canonical tile namespace or the supported index range.
+pub fn parse_tile_path(path: &str) -> Result<TileRequest, Rejection> {
+    const INVALID: Rejection = Rejection::bad("Invalid tile path");
+    let (kind, suffix) = path
+        .strip_prefix("tile/")
+        .and_then(|s| s.split_once('/'))
+        .ok_or(INVALID)?;
+    let kind = match kind {
+        "data" => TileKind::Data,
+        level => TileKind::Hash(level.parse().map_err(|_| INVALID)?),
+    };
+    let (groups, partial_width) = match suffix.split_once(".p/") {
+        Some((groups, width)) => (groups, Some(width.parse().map_err(|_| INVALID)?)),
+        None => (suffix, None),
+    };
+    let mut index = 0_u64;
+    for group in groups.split('/') {
+        let digits = group.strip_prefix('x').unwrap_or(group);
+        if digits.len() != 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(INVALID);
+        }
+        let part: u64 = digits.parse().map_err(|_| INVALID)?;
+        index = index
+            .checked_mul(1000)
+            .and_then(|n| n.checked_add(part))
+            .ok_or(INVALID)?;
+    }
+    if format_tile_path(kind, index, partial_width)? != path {
+        return Err(INVALID);
+    }
+    Ok(TileRequest {
+        kind,
+        index,
+        partial_width,
+    })
+}
+
+const TILE_OUTSIDE_SNAPSHOT: Rejection = Rejection::new(404, "Tile outside snapshot");
+
+/// Serve the requested prefix even if the snapshot has grown past that width.
+pub(super) fn tile_range(
+    count: usize,
+    index: u64,
+    partial_width: Option<u16>,
+) -> Result<std::ops::Range<usize>, Rejection> {
+    if partial_width.is_some_and(|width| !(1..256).contains(&width)) {
+        return Err(Rejection::bad("Invalid partial tile width"));
+    }
+    let width = usize::from(partial_width.unwrap_or(256));
+    let start = index
+        .checked_mul(256)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(TILE_OUTSIDE_SNAPSHOT)?;
+    if width > count.saturating_sub(start) {
+        return Err(TILE_OUTSIDE_SNAPSHOT);
+    }
+    Ok(start..start + width)
+}
+
+/// At C2SP tile level L, one hash commits to a complete subtree of 256^L leaves.
+///
+/// # Errors
+/// Rejects unavailable levels, indices, and widths inconsistent with the snapshot.
+pub fn build_hash_tile(
+    leaf_hashes: &[Sha256Digest],
+    level: u8,
+    index: u64,
+    partial_width: Option<u16>,
+) -> Result<Vec<u8>, Rejection> {
+    let subtree_size = 1_usize
+        .checked_shl(8 * u32::from(level))
+        .ok_or(TILE_OUTSIDE_SNAPSHOT)?;
+    let nodes = tile_range(leaf_hashes.len() / subtree_size, index, partial_width)?;
+    let mut bytes = Vec::with_capacity(nodes.len() * 32);
+    let height = 8 * usize::from(level);
+    let mut roots = vec![Sha256Digest::ZERO; height + 1];
+    for node in nodes {
+        let start = node * subtree_size;
+        for (offset, &leaf) in leaf_hashes[start..start + subtree_size].iter().enumerate() {
+            // Each trailing one marks a completed left sibling at that height.
+            let merges = offset.trailing_ones() as usize;
+            let mut hash = leaf;
+            for left in &roots[..merges] {
+                hash = rfc6962_node_hash(left, &hash);
+            }
+            roots[merges] = hash;
+        }
+        bytes.extend_from_slice(roots[height].as_bytes());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -909,6 +1099,142 @@ mod tests {
             verify_cosignature_v1(witness_name, &public, &body, &wrong_key_id),
             None
         );
+    }
+
+    #[test]
+    fn tile_requests_require_the_canonical_path() {
+        use super::{TileKind, TileRequest, parse_tile_path};
+        for index in [0, 999, 1000, 1_234_067, u64::MAX] {
+            for partial_width in [None, Some(1), Some(255)] {
+                let path = tile_path(63, index, partial_width).unwrap();
+                for (path, kind) in [
+                    (path.replace("/63/", "/data/"), TileKind::Data),
+                    (path, TileKind::Hash(63)),
+                ] {
+                    assert_eq!(
+                        parse_tile_path(&path).unwrap(),
+                        TileRequest {
+                            kind,
+                            index,
+                            partial_width
+                        }
+                    );
+                }
+            }
+        }
+        for path in [
+            "tile/64/000",
+            "tile/01/000",
+            "tile/+0/000",
+            "tile/data/1",
+            "tile/data/0000",
+            "tile/data/x000/001",
+            "tile/data/001/000",
+            "tile/data/x001/x000",
+            "tile/0/0x1",
+            "tile/0/０00",
+            "tile/data/000.p/0",
+            "tile/0/000.p/256",
+            "tile/1/000.p/01",
+            "tile/1/000.p/+1",
+            "tile/1/000.p/",
+            "tile/1/000.p/1/",
+            "tile/0/000/",
+            "tile/0/000?x",
+            "/tile/data/000",
+            "tile/data/x018/x446/x744/x073/x709/x551/616",
+        ] {
+            assert!(parse_tile_path(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn frontier_matches_every_prefix_through_515() {
+        let mut tree = super::IncrementalMerkleTree::default();
+        let mut leaves = Vec::new();
+        for size in 0..=515_u64 {
+            if size > 0 {
+                let leaf = rfc6962_leaf_hash(&size.to_be_bytes());
+                leaves.push(leaf);
+                tree.push(leaf).unwrap();
+            }
+            assert_eq!(tree.len(), size);
+            assert_eq!(tree.root(), rfc6962_merkle_root(&leaves));
+        }
+    }
+
+    #[test]
+    fn frontier_overflow_preserves_peaks_and_root() {
+        let mut tree = super::IncrementalMerkleTree {
+            size: u64::MAX,
+            peaks: [Some(Sha256Digest::ZERO); 64],
+            root: Sha256Digest::ZERO,
+        };
+        let before = tree.clone();
+        assert_eq!(
+            tree.push(Sha256Digest::ZERO),
+            Err(crate::Rejection::bad("Merkle tree full"))
+        );
+        assert_eq!(tree, before);
+    }
+
+    #[test]
+    fn hash_tiles_cover_complete_subtrees_of_the_snapshot() {
+        use super::build_hash_tile;
+        let leaves: Vec<_> = (0..513_u32)
+            .map(|n| rfc6962_leaf_hash(&n.to_be_bytes()))
+            .collect();
+        let full = build_hash_tile(&leaves, 0, 1, None).unwrap();
+        assert_eq!(full.len(), 256 * 32);
+        for (bytes, leaf) in full.chunks_exact(32).zip(&leaves[256..512]) {
+            assert_eq!(bytes, leaf.as_bytes());
+        }
+        assert_eq!(
+            build_hash_tile(&leaves, 0, 2, Some(1)).unwrap(),
+            leaves[512].as_bytes()
+        );
+        let upper = build_hash_tile(&leaves, 1, 0, Some(2)).unwrap();
+        assert_eq!(upper.len(), 64);
+        for (i, bytes) in upper.as_chunks::<32>().0.iter().enumerate() {
+            let subtree = &leaves[i * 256..(i + 1) * 256];
+            assert_eq!(bytes, rfc6962_merkle_root(subtree).as_bytes());
+            let proof = prove_inclusion(subtree, 199).unwrap();
+            verify_inclusion(
+                &subtree[199],
+                199,
+                256,
+                &Sha256Digest::from_bytes(*bytes),
+                &proof,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            build_hash_tile(&leaves, 0, 1, Some(255)).unwrap(),
+            full[..255 * 32]
+        );
+        assert_eq!(
+            build_hash_tile(&leaves, 1, 0, Some(1)).unwrap(),
+            upper[..32]
+        );
+        for width in [0, 256] {
+            assert_eq!(
+                build_hash_tile(&leaves, 0, 0, Some(width)),
+                Err(crate::Rejection::bad("Invalid partial tile width"))
+            );
+        }
+        for (level, index, width) in [
+            (0, 2, Some(2)),
+            (0, 2, None),
+            (1, 1, Some(1)),
+            (2, 0, Some(1)),
+            (63, 0, None),
+            (0, u64::MAX, None),
+        ] {
+            assert_eq!(
+                build_hash_tile(&leaves, level, index, width),
+                Err(super::TILE_OUTSIDE_SNAPSHOT)
+            );
+        }
     }
 
     #[test]

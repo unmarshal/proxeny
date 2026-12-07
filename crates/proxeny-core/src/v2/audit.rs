@@ -8,7 +8,7 @@ use super::{
     },
     state::{
         ApplyError, AuditAlarm, StoredClaim, V2ProtocolState, V2VerifyingKeys, pk_hash,
-        verify_semaphore,
+        verify_semaphore_proof,
     },
     state_log::{StateLeaf, TypeHead, state_leaf_hash, step_type_heads, verify_adjacent_step},
     tlog::{self, CheckpointBody, SignedNote, WitnessKey},
@@ -267,7 +267,7 @@ fn verify_tail(
     let start = usize::try_from(size)
         .map_err(|_| AuditAlarm::ContiguousTileReplayFailed { at_seq: size })?;
     let expected = state
-        .leaf_hashes
+        .leaf_hashes()
         .get(start..)
         .ok_or(AuditAlarm::ContiguousTileReplayFailed { at_seq: size })?;
     if tail.len() != expected.len() {
@@ -568,7 +568,7 @@ fn authenticate_wrap_batch(
                 payloads::wrap_batch_scope_decimal(&state.deployment_id, batch.epoch, *batch_slot)?;
             let message =
                 payloads::wrap_batch_message_decimal(&state.deployment_id, batch.epoch, &digest);
-            verify_semaphore(
+            verify_semaphore_proof(
                 *merkle_root_e,
                 *nullifier,
                 &message,

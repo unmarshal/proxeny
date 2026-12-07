@@ -4,7 +4,11 @@ use ark_ff::{BigInt, BigInteger, PrimeField};
 use ark_groth16::{Groth16, PreparedVerifyingKey, Proof, VerifyingKey, prepare_verifying_key};
 use serde_json::Value;
 
-use super::types::Bn254Scalar;
+use super::{
+    payloads::canonical_json_digest,
+    state::V2VerifyingKeys,
+    types::{Bn254Scalar, Sha256Digest},
+};
 use crate::{Rejection, groth16::coordinate};
 
 fn parse_coordinate(value: &Value) -> Result<Fq, Rejection> {
@@ -71,6 +75,50 @@ fn validate_g2(point: &G2Affine) -> Result<(), Rejection> {
         return Err(Rejection::bad("Groth16 G2 point is outside the subgroup"));
     }
     Ok(())
+}
+
+/// Prepared circuit keys and content addresses in join, claim, ban-chunk order.
+#[derive(Clone)]
+pub struct PreparedV2VerifyingKeys {
+    join_gate: PreparedVerifyingKey<Bn254>,
+    claim_gate: PreparedVerifyingKey<Bn254>,
+    ban_chunk_gate: PreparedVerifyingKey<Bn254>,
+    digests: [Sha256Digest; 3],
+}
+
+impl PreparedV2VerifyingKeys {
+    /// # Errors
+    /// Rejects malformed or degenerate keys and unencodable JSON.
+    pub fn from_snarkjs_values(
+        join: &Value,
+        claim: &Value,
+        ban_chunk: &Value,
+    ) -> Result<Self, Rejection> {
+        Ok(Self {
+            join_gate: parse_snarkjs_vkey(join)?,
+            claim_gate: parse_snarkjs_vkey(claim)?,
+            ban_chunk_gate: parse_snarkjs_vkey(ban_chunk)?,
+            digests: [
+                canonical_json_digest(join)?,
+                canonical_json_digest(claim)?,
+                canonical_json_digest(ban_chunk)?,
+            ],
+        })
+    }
+
+    #[must_use]
+    pub const fn as_v2_keys(&self) -> V2VerifyingKeys<'_> {
+        V2VerifyingKeys {
+            join_gate: &self.join_gate,
+            claim_gate: &self.claim_gate,
+            ban_chunk_gate: &self.ban_chunk_gate,
+        }
+    }
+
+    #[must_use]
+    pub const fn digests(&self) -> [Sha256Digest; 3] {
+        self.digests
+    }
 }
 
 pub fn parse_snarkjs_vkey(value: &Value) -> Result<PreparedVerifyingKey<Bn254>, Rejection> {
@@ -429,6 +477,30 @@ mod tests {
         swapped[64..96].copy_from_slice(&wire[96..128]);
         swapped[96..128].copy_from_slice(&wire[64..96]);
         assert!(V2Groth16Proof::from_bytes(&swapped).is_err());
+    }
+
+    #[test]
+    fn prepared_bundle_binds_each_original_key_and_rejects_degeneracy() {
+        let (join, _) = key_and_proof(&[]);
+        let (claim, _) = key_and_proof(&[Fr::from(1)]);
+        let (chunk, _) = key_and_proof(&[Fr::from(2), Fr::from(3)]);
+        let bundle =
+            super::PreparedV2VerifyingKeys::from_snarkjs_values(&join, &claim, &chunk).unwrap();
+        assert_eq!(
+            bundle.digests(),
+            [&join, &claim, &chunk].map(|k| super::canonical_json_digest(k).unwrap())
+        );
+        let view = bundle.as_v2_keys();
+        for (prepared, source) in [
+            (view.join_gate, &join),
+            (view.claim_gate, &claim),
+            (view.ban_chunk_gate, &chunk),
+        ] {
+            assert_eq!(prepared, &parse_snarkjs_vkey(source).unwrap());
+        }
+        let mut bad = chunk;
+        bad["vk_delta_2"] = bad["vk_gamma_2"].clone();
+        assert!(super::PreparedV2VerifyingKeys::from_snarkjs_values(&join, &claim, &bad).is_err());
     }
 
     #[test]

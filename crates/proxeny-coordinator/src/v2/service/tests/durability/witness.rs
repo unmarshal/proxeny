@@ -1,0 +1,98 @@
+use super::*;
+
+#[test]
+fn historical_cosign_uses_the_witness_set_at_signature_time() {
+    let dir = Dir::new();
+    let g = config();
+    let n = dir.node(&g);
+    let genesis = head(&n);
+    let record = AuthorityGovRecord {
+        nonce: [1; 16],
+        expected_auth_seq: AuthSeq::new(0),
+        payload: AuthorityGovPayload::SetWitnesses {
+            new_witnesses: WitnessSetPayload::new(
+                vec![WitnessEntry {
+                    name: "replacement".into(),
+                    pub_key: pk(4),
+                }],
+                1,
+            )
+            .unwrap(),
+            freeze_tree_size: 0,
+            prev_checkpoint_root: genesis.root_hash,
+        },
+    };
+    n.submit_governance(&record, GovAuthorization::Quorum(&quorum(&n, &record)))
+        .unwrap();
+    let head = head(&n);
+    rejected(
+        n.ingest_witness_cosignature(
+            0,
+            tlog::sign_cosignature_v1("replacement", &key(4), 120, &genesis),
+        ),
+        StatusCode::BAD_REQUEST.as_u16(),
+        "Unknown witness",
+    );
+    n.ingest_witness_cosignature(
+        0,
+        tlog::sign_cosignature_v1("witness", &key(3), 120, &genesis),
+    )
+    .unwrap();
+    assert_eq!(
+        n.latest_witnessed_checkpoint().unwrap(),
+        n.checkpoint_at(0).unwrap()
+    );
+    assert!(n.bootstrap_bundle().unwrap().governance.is_empty());
+    n.ingest_witness_cosignature(
+        1,
+        tlog::sign_cosignature_v1("replacement", &key(4), 120, &head),
+    )
+    .unwrap();
+    assert_eq!(n.bootstrap_bundle().unwrap().governance.len(), 1);
+    assert_eq!(
+        n.latest_witnessed_checkpoint().unwrap(),
+        n.head_checkpoint().unwrap()
+    );
+}
+
+#[test]
+fn zero_threshold_serves_the_latest_signed_head_and_filters_bootstrap() {
+    let dir = Dir::new();
+    let mut g = config();
+    g.witnesses = WitnessSetPayload::new(vec![], 0).unwrap();
+    let n = dir.node(&g);
+    assert_eq!(
+        n.latest_witnessed_checkpoint().unwrap(),
+        n.checkpoint_at(0).unwrap()
+    );
+    let record = AuthorityGovRecord {
+        nonce: [1; 16],
+        expected_auth_seq: AuthSeq::new(0),
+        payload: AuthorityGovPayload::SetPolicy(g.policy),
+    };
+    n.submit_governance(&record, GovAuthorization::Quorum(&quorum(&n, &record)))
+        .unwrap();
+    let bundle = n.bootstrap_bundle().unwrap();
+    assert_eq!(bundle.signed_checkpoint, n.checkpoint_at(1).unwrap());
+    assert!(bundle.governance.is_empty());
+}
+
+#[test]
+fn freeze_authorizes_the_published_checkpoint_while_an_append_is_batched() {
+    let dir = Dir::new();
+    let g = config();
+    let node = dir.node(&g);
+    let published = head(&node);
+    append_admission(&node, 0).unwrap();
+    assert_eq!(head(&node), published);
+    let op = serde_json::json!([
+        "proxeny-operator-control-v2",
+        g.deployment_id,
+        published.tree_size.to_string(),
+        published.root_hash,
+        ["freeze", "witness_transition", "0"]
+    ]);
+    node.operator_control(&OperatorAction::FreezeWitnessTransition, sig(2, &op))
+        .unwrap();
+    assert_eq!(head(&node).tree_size, published.tree_size + 1);
+}

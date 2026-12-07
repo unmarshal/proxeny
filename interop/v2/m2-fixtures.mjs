@@ -43,10 +43,17 @@ export async function personaNameFixture(k) {
     mismatchedDigest: new Uint8Array(32) };
 }
 
+export function inviteFixture() {
+  const code = '000102030405060708090a0b0c0d0e0f';
+  const hash = v.deriveInviteCodeHash(d, code);
+  return { code, hash, wrapKey: v.deriveInviteWrapKey(d, e, code), aad: v.inviteWrapAad(d, e, hexToBytes(hash)) };
+}
+
 export function powFixtures(k) {
   return Object.fromEntries([
     ['proofGate', v.PowScope.ProofSubmit, { hour_bucket: '2', link_tag_l: String(k.claim0L) }, 7200],
     ['wrapsFetch', v.PowScope.WrapsFetch, { minute_bucket: '5', client_nonce: i.adminNonce }, 300],
+    ['blobFetch', v.PowScope.BlobFetch, { minute_bucket: '5', client_nonce: i.adminNonce }, 300],
   ].map(([name, scope, target, nowSecs]) => {
     const submission = v.solvePow({ deployment_id: d, epoch: String(e), scope, target, bits: '18' });
     const verified = v.verifyPowSubmission(submission, d, e, scope, 18, nowSecs);

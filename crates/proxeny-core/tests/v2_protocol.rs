@@ -2096,6 +2096,103 @@ fn enrollment_seal_authenticates_count_and_coordinator_signature() {
 }
 
 #[test]
+fn pending_join_uses_the_open_snapshot_before_and_after_activation() {
+    let epoch = e(42);
+    let mut r = Replay::new(0);
+    let first = extra_join(0);
+    assert!(
+        r.state
+            .validate_pending_join(epoch, &first, &keys())
+            .is_err()
+    );
+    r.open(epoch, EmergencyMode::Normal, 2, Bn254Scalar::ZERO)
+        .unwrap();
+    assert_eq!(
+        r.state.validate_pending_join(epoch, &first, &keys()),
+        Err(Rejection::bad("Unknown admission prefix"))
+    );
+    for id in F["keys"]["directoryMembers"].as_array().unwrap() {
+        r.admission(scalar(id)).unwrap();
+    }
+    r.admission(scalar(&SUPPLEMENT["extra"][4]["id"])).unwrap();
+    let header = r.state.next_header();
+    assert_ne!(first.r_root, r.state.current_r_root(epoch).unwrap());
+    r.state
+        .validate_pending_join(epoch, &first, &keys())
+        .unwrap();
+    let mut bad_chunk = first.clone();
+    bad_chunk.ban_chunks.clear();
+    assert!(
+        r.state
+            .validate_pending_join(epoch, &bad_chunk, &keys())
+            .is_err()
+    );
+    let mut wrong_proof = first.clone();
+    wrong_proof.commitment_c = extra_join(1).commitment_c;
+    assert!(
+        r.state
+            .validate_pending_join(epoch, &wrong_proof, &keys())
+            .is_err()
+    );
+    assert_eq!(r.state.next_header(), header);
+    assert!(!r.state.has_seen_link_tag(first.link_tag_l));
+    r.now = 2;
+    r.activate(epoch).unwrap();
+    r.state
+        .validate_pending_join(epoch, &first, &keys())
+        .unwrap();
+    r.seal(vec![first.clone()], first.commitment_c).unwrap();
+    assert!(r.state.has_seen_link_tag(first.link_tag_l));
+    assert_eq!(
+        r.state.validate_pending_join(epoch, &first, &keys()),
+        Err(Rejection::bad("Repeated enrollment link tag"))
+    );
+    let wrong_keys = V2VerifyingKeys {
+        claim_gate: keys().join_gate,
+        ..keys()
+    };
+    assert_eq!(
+        r.state
+            .validate_pending_join(epoch, &extra_join(1), &wrong_keys),
+        Err(Rejection::bad(
+            "Verifying keys differ from authenticated replay"
+        ))
+    );
+}
+
+#[test]
+fn enrollment_preview_extends_only_a_copy_of_the_current_tree() {
+    let (r, _) = first_seal_with_secondary_claim();
+    let commitments: Vec<_> = joins().iter().map(|record| record.commitment_c).collect();
+    for invalid in [
+        &[][..],
+        &[Bn254Scalar::ZERO],
+        &commitments[..1],
+        &[commitments[1], commitments[1]],
+    ] {
+        assert!(
+            r.state
+                .compute_next_enrollment_root(e(42), invalid)
+                .is_err()
+        );
+    }
+    assert!(
+        r.state
+            .compute_next_enrollment_root(e(43), &commitments[1..])
+            .is_err()
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            r.state
+                .compute_next_enrollment_root(e(42), &commitments[1..])
+                .unwrap(),
+            key_scalar("commitmentRoot")
+        );
+    }
+    assert_eq!(r.state.epoch(e(42)).unwrap().seal_roots, [commitments[0]]);
+}
+
+#[test]
 fn failed_seals_do_not_consume_links_or_change_the_tree() {
     let mut r = Replay::new(0);
     r.open(e(42), EmergencyMode::Normal, 2, Bn254Scalar::ZERO)
@@ -2502,6 +2599,10 @@ fn earlier_live_and_superseded_epochs_reject_seals_and_claims() {
         EpochLifecycle::Superseded
     );
     for mut r in [older, pending] {
+        assert_eq!(
+            r.state.validate_pending_join(e(42), &extra, &keys()),
+            Err(Rejection::bad("Inactive epoch"))
+        );
         rejected(r.claim(&blob, slot, 0x33), "Inactive epoch");
         let seq = r.state.next_header().log_seq;
         assert_eq!(

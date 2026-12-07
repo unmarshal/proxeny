@@ -14,13 +14,13 @@ use sha2::{Digest, Sha256, Sha512};
 use super::{
     tlog::encode_base64,
     types::{
-        AdmitKind, BanEntry, Bn254Scalar, Ed25519PubKeyBytes, Epoch, Handle, LogSeq, PersonaSlot,
-        Sha256Digest,
+        AdmitKind, BanEntry, Bn254Scalar, Ed25519PubKeyBytes, Epoch, Handle, LogSeq, NonZeroSha256,
+        PersonaSlot, Sha256Digest,
     },
 };
 use crate::{
     Rejection,
-    crypto::{DeploymentId, canonical_v2 as canonical},
+    crypto::{DeploymentId, canonical_v2 as canonical, is_hex},
 };
 
 pub const TAG_DIR_ID: u64 = 1;
@@ -102,6 +102,59 @@ fn derive_key(ikm: &[u8], info: &Value) -> Result<[u8; 32], Rejection> {
 
 fn epoch_info(domain: &str, d: &DeploymentId, epoch: Epoch) -> Value {
     json!([domain, d.as_str(), epoch.get().to_string()])
+}
+
+// The textual invite code is the protocol input to both derivations.
+fn invite_code(code: &str) -> Result<&str, Rejection> {
+    if !is_hex(code, 16) {
+        return Err(Rejection::bad("Invalid invite code"));
+    }
+    Ok(code)
+}
+
+/// Compute the public invite identifier on the client.
+///
+/// # Errors
+/// Rejects malformed invite codes and the reserved zero digest.
+pub fn derive_invite_code_hash(
+    deployment: &DeploymentId,
+    code: &str,
+) -> Result<NonZeroSha256, Rejection> {
+    let preimage = canonical(&json!([
+        "proxeny-invite-v2",
+        deployment.as_str(),
+        invite_code(code)?
+    ]));
+    NonZeroSha256::new(Sha256Digest::from_bytes(Sha256::digest(preimage).into()))
+}
+
+/// Derive the client-only AES key for the mint epoch.
+///
+/// # Errors
+/// Rejects malformed invite codes or an HKDF expansion failure.
+pub fn derive_invite_wrap_key(
+    deployment: &DeploymentId,
+    e_mint: Epoch,
+    code: &str,
+) -> Result<[u8; 32], Rejection> {
+    derive_key(
+        invite_code(code)?.as_bytes(),
+        &epoch_info("proxeny-invite-wrap-v2", deployment, e_mint),
+    )
+}
+
+#[must_use]
+pub fn invite_wrap_aad(
+    deployment: &DeploymentId,
+    e_mint: Epoch,
+    code_hash: &Sha256Digest,
+) -> Vec<u8> {
+    canonical(&json!([
+        "proxeny-invite-wrap-aad-v2",
+        deployment.as_str(),
+        e_mint.get().to_string(),
+        code_hash.to_hex()
+    ]))
 }
 
 pub fn derive_epoch_kem_seed(

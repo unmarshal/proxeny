@@ -3669,6 +3669,12 @@
     "wrongKey": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
     "mismatchedDigest": "0000000000000000000000000000000000000000000000000000000000000000"
   },
+  "invite": {
+    "code": "000102030405060708090a0b0c0d0e0f",
+    "hash": "e0bf99b1e88e4321ce34e2c02bd7b7362d96b9464d923307ed5ce800985d1a23",
+    "wrapKey": "7a668ae5068c31e01f7e72b9246053a075392f486fec13bae53dd899e666d7ec",
+    "aad": "5b2270726f78656e792d696e766974652d777261702d6161642d7632222c22696e7465726f702d76322e6578616d706c65222c223432222c2265306266393962316538386534333231636533346532633032626437623733363264393662393436346439323333303765643563653830303938356431613233225d"
+  },
   "pow": {
     "proofGate": {
       "submission": {
@@ -3702,6 +3708,23 @@
       "nowSecs": 300,
       "workHash": "000018e0774a4a5916790e37e6d6e79115dcc1b786faef29b181d77ad1d34d1e",
       "powId": "a04f14f937c026058756eee678883536a50a3dc5dc972af4bae04387dd67104c",
+      "expiresAtSecs": "600"
+    },
+    "blobFetch": {
+      "submission": {
+        "deployment_id": "interop-v2.example",
+        "epoch": "42",
+        "scope": "blob-fetch",
+        "target": {
+          "minute_bucket": "5",
+          "client_nonce": "0123456789abcdeffedcba9876543210"
+        },
+        "bits": "18",
+        "solution_nonce": "213572"
+      },
+      "nowSecs": 300,
+      "workHash": "000026ecf04241ff6471da50a0969d66d871b51bb5dba263a38890bf083c4d90",
+      "powId": "2c733bc6e7283f204de3934d8228a9339b1d3d6140860258c8da15f02a36799f",
       "expiresAtSecs": "600"
     }
   },

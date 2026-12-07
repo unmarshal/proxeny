@@ -1,0 +1,78 @@
+//! Upgrade the pre-sidecar v2 schema under the deployment lock and boot transaction.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::v2) enum SchemaUpgrade {
+    Current,
+    RebuildCheckpointWitnesses,
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
+        [table, column],
+        |r| r.get(0),
+    )?)
+}
+
+pub(in crate::v2) fn upgrade(db: &Connection) -> Result<SchemaUpgrade> {
+    if !has_column(db, "v2_polls", "persona_pk_hash")? {
+        db.execute_batch(
+            "ALTER TABLE v2_polls ADD COLUMN persona_pk_hash TEXT;
+            CREATE INDEX v2_poll_author ON v2_polls(epoch, persona_pk_hash);",
+        )?;
+    }
+    if !has_column(db, "v2_checkpoints", "created_at")? {
+        if !has_column(db, "v2_meta", "last_seal_at")? {
+            db.execute("ALTER TABLE v2_meta ADD COLUMN last_seal_at INTEGER", [])?;
+        }
+        if !has_column(db, "v2_meta", "last_signed_at")? {
+            db.execute("ALTER TABLE v2_meta ADD COLUMN last_signed_at INTEGER", [])?;
+        }
+        if !has_column(db, "v2_meta", "control_seq")? {
+            db.execute_batch("ALTER TABLE v2_meta ADD COLUMN control_seq INTEGER NOT NULL DEFAULT 0 CHECK(control_seq >= 0);
+                UPDATE v2_meta SET last_signed_at=last_signed_at-last_signed_at%60;
+                ALTER TABLE v2_direct_admits RENAME TO prior_direct_admits;")?;
+            db.execute_batch(SCHEMA)?;
+            db.execute_batch(
+                "INSERT INTO v2_direct_admits SELECT handoff_key_hash, epoch, wrapped_board_key,
+                expires_at + (60 - expires_at % 60) % 60 FROM prior_direct_admits;
+                DROP TABLE prior_direct_admits;",
+            )?;
+        }
+        relax_poll_author(db)?;
+        return Ok(SchemaUpgrade::Current);
+    }
+
+    // Only public columns are copied out of the old metadata row.
+    db.execute_batch(include_str!("upgrade_prepare.sql"))?;
+    db.execute_batch(SCHEMA)?;
+    db.execute_batch(include_str!("upgrade_copy.sql"))?;
+    relax_poll_author(db)?;
+    Ok(SchemaUpgrade::RebuildCheckpointWitnesses)
+}
+
+fn relax_poll_author(db: &Connection) -> Result<()> {
+    let required: bool = db.query_row(
+        "SELECT [notnull] FROM pragma_table_info('v2_polls') WHERE name='persona_pk_hash'",
+        [],
+        |row| row.get(0),
+    )?;
+    if required {
+        // Rebuild the dependent table too, keeping foreign-key enforcement on throughout.
+        db.execute_batch(
+            "ALTER TABLE v2_poll_votes RENAME TO prior_poll_votes;
+            ALTER TABLE v2_polls RENAME TO prior_polls;
+            DROP INDEX v2_poll_author;
+            DROP INDEX v2_poll_id;",
+        )?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO v2_polls SELECT * FROM prior_polls;
+            INSERT INTO v2_poll_votes SELECT * FROM prior_poll_votes;
+            DROP TABLE prior_poll_votes;
+            DROP TABLE prior_polls;",
+        )?;
+    }
+    Ok(())
+}

@@ -9,7 +9,10 @@ use std::{collections::BTreeSet, fmt::Display, str::FromStr};
 
 use ark_bn254::{Bn254, Fr};
 use ark_groth16::PreparedVerifyingKey;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{DeserializeOwned, Error as _},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -33,6 +36,16 @@ use crate::{
         canonical_v2 as canonical, mldsa65_verify_bytes, unhex, valid_mldsa65_public_key,
     },
 };
+
+pub const WRAP_PAGE_BYTES: usize = 512 * 1024;
+pub const WRAP_BITMAP_BUCKET_BYTES: usize = 2048;
+const BITMAP_BUCKET_SIZES: [usize; 3] = [WRAP_BITMAP_BUCKET_BYTES, 8192, 32768];
+const MAX_BITMAP_SLOTS: u64 = 1 << 16;
+
+#[must_use]
+pub const fn quantize_timestamp_60s(now_secs: u64) -> u64 {
+    (now_secs / 60) * 60
+}
 
 /// Encodes a payload in its unique JSON representation.
 ///
@@ -2156,6 +2169,340 @@ pub struct WrapRecord {
 }
 }
 
+checked_wire! { "PaddedWrapPage", [deny_unknown_fields], check validate; gate verified;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaddedWrapPage {
+    pub epoch: Epoch,
+    #[serde(with = "decimal")]
+    pub page_index: u32,
+    #[serde(with = "decimal")]
+    pub total_pages: u32,
+    pub records: Vec<WrapRecord>,
+}
+}
+
+impl PaddedWrapPage {
+    fn validate(&self) -> Result<(), Rejection> {
+        if self.page_index >= self.total_pages {
+            return Err(Rejection::bad("Invalid wrap page index"));
+        }
+        if self.records.iter().any(|record| record.epoch != self.epoch) {
+            return Err(Rejection::bad("Wrap page epoch mismatch"));
+        }
+        Ok(())
+    }
+}
+
+fn encode_padded<T: Serialize>(value: &T, size: usize) -> Result<Vec<u8>, Rejection> {
+    let mut bytes = canonical_json_bytes(value)?;
+    if bytes.len() > size {
+        return Err(Rejection::bad("Payload exceeds padded size"));
+    }
+    bytes.resize(size, b' ');
+    Ok(bytes)
+}
+
+fn decode_padded<T: VerifiedJsonPayload>(bytes: &[u8], size: usize) -> Result<T, Rejection> {
+    T::parse_verified_value(padded_json_value(bytes, size)?)
+}
+
+fn padded_json_value(bytes: &[u8], size: usize) -> Result<sealed::CanonicalValue, Rejection> {
+    if bytes.len() != size {
+        return Err(Rejection::bad("Incorrect padded size"));
+    }
+    let end = bytes
+        .iter()
+        .rposition(|&b| b != b' ')
+        .map_or(0, |last| last + 1);
+    parse_canonical_value(&bytes[..end])
+}
+
+/// # Errors
+/// Rejects mixed epochs, unencodable records, and page count overflow.
+pub fn pack_padded_wrap_pages(
+    epoch: Epoch,
+    records: &[WrapRecord],
+) -> Result<Vec<Vec<u8>>, Rejection> {
+    let mut page = PaddedWrapPage {
+        epoch,
+        page_index: u32::MAX - 1,
+        total_pages: u32::MAX,
+        records: Vec::new(),
+    };
+    // Reserve both decimal counters at maximum width so assigning the final count
+    // cannot overflow any page. The records array brackets are already included.
+    let header_len = canonical_json_bytes(&page)?.len();
+    let mut page_len = header_len;
+    let mut pages = Vec::new();
+    let mut start = 0;
+    for (index, record) in records.iter().enumerate() {
+        if record.epoch != epoch {
+            return Err(Rejection::bad("Wrap page epoch mismatch"));
+        }
+        let record_len = canonical_json_bytes(record)?.len();
+        if header_len + record_len > WRAP_PAGE_BYTES {
+            return Err(Rejection::bad("Wrap record exceeds page size"));
+        }
+        let separator = usize::from(index != start);
+        if page_len + separator + record_len > WRAP_PAGE_BYTES {
+            pages.push(&records[start..index]);
+            start = index;
+            page_len = header_len;
+        } else {
+            page_len += separator;
+        }
+        page_len += record_len;
+    }
+    pages.push(&records[start..]);
+    page.total_pages =
+        u32::try_from(pages.len()).map_err(|_| Rejection::bad("Too many wrap pages"))?;
+    pages
+        .into_iter()
+        .zip(0..page.total_pages)
+        .map(|(records, index)| {
+            page.page_index = index;
+            records.clone_into(&mut page.records);
+            encode_padded(&page, WRAP_PAGE_BYTES)
+        })
+        .collect()
+}
+
+/// # Errors
+/// Rejects incorrect padding, noncanonical JSON, and invalid page metadata or records.
+pub fn unpack_padded_wrap_page(page: &[u8]) -> Result<PaddedWrapPage, Rejection> {
+    decode_padded(page, WRAP_PAGE_BYTES)
+}
+
+/// A decoded bulk response page with a zero-based index.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PaddedJsonPage<T> {
+    pub page_index: u32,
+    pub total_pages: u32,
+    pub items: Vec<T>,
+}
+
+// Borrow an item slice when packing and own the decoded items when unpacking.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkPageWire<Items> {
+    #[serde(with = "decimal")]
+    page_index: u32,
+    #[serde(with = "decimal")]
+    total_pages: u32,
+    items: Items,
+}
+
+// Include the empty array brackets and the decimal width of both counters.
+fn json_page_ranges(
+    lengths: &[usize],
+    total_pages: u32,
+) -> Result<Vec<std::ops::Range<usize>>, Rejection> {
+    let header_bytes = |page_index| {
+        canonical_json_bytes(&BulkPageWire {
+            page_index,
+            total_pages,
+            items: [(); 0],
+        })
+        .map(|bytes| bytes.len())
+    };
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut available = WRAP_PAGE_BYTES - header_bytes(0)?;
+    for (index, &length) in lengths.iter().enumerate() {
+        let separator = usize::from(index != start);
+        if length.saturating_add(separator) > available {
+            if index == start {
+                return Err(Rejection::bad("Item exceeds page size"));
+            }
+            ranges.push(start..index);
+            let next = u32::try_from(ranges.len()).map_err(|_| Rejection::bad("Too many pages"))?;
+            available = WRAP_PAGE_BYTES - header_bytes(next)?;
+            start = index;
+        }
+        available = available
+            .checked_sub(length + usize::from(index != start))
+            .ok_or(Rejection::bad("Item exceeds page size"))?;
+    }
+    ranges.push(start..lengths.len());
+    Ok(ranges)
+}
+
+/// Pack ordered items into uniform 512 KiB pages, including one page for an empty list.
+///
+/// # Errors
+/// Rejects encoding failures, an item too large for a page, or a page count overflow.
+pub fn pack_padded_json_pages<T: Serialize>(items: &[T]) -> Result<Vec<Vec<u8>>, Rejection> {
+    let lengths = items
+        .iter()
+        .map(|item| canonical_json_bytes(item).map(|bytes| bytes.len()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ranges = padded_json_page_ranges(&lengths)?;
+    let total_pages = ranges.len();
+    ranges
+        .into_iter()
+        .enumerate()
+        .map(|(page_index, range)| pack_padded_json_page(page_index, total_pages, &items[range]))
+        .collect()
+}
+
+/// Item index ranges for each uniform 512 KiB page.
+///
+/// # Errors
+/// Rejects oversized items and page count overflow.
+pub fn padded_json_page_ranges(
+    lengths: &[usize],
+) -> Result<Vec<std::ops::Range<usize>>, Rejection> {
+    Ok(json_page_layout(lengths)?.1)
+}
+
+/// Pack a single pre-sliced page of items into a uniform 512 KiB padded JSON page.
+///
+/// # Errors
+/// Rejects out-of-range page indices, page count overflow, encoding failures, or oversized slices.
+pub fn pack_padded_json_page<T: Serialize>(
+    page_index: usize,
+    total_pages: usize,
+    items: &[T],
+) -> Result<Vec<u8>, Rejection> {
+    if total_pages == 0 || page_index >= total_pages {
+        return Err(Rejection::bad("Page index out of range"));
+    }
+    let page_index = u32::try_from(page_index).map_err(|_| Rejection::bad("Too many pages"))?;
+    let total_pages = u32::try_from(total_pages).map_err(|_| Rejection::bad("Too many pages"))?;
+    let page = BulkPageWire {
+        page_index,
+        total_pages,
+        items,
+    };
+    encode_padded(&page, WRAP_PAGE_BYTES)
+}
+
+/// Number of padded pages for items of the given canonical JSON byte lengths.
+///
+/// # Errors
+/// Rejects oversized items and page count overflow.
+pub fn padded_json_page_count(lengths: &[usize]) -> Result<usize, Rejection> {
+    Ok(padded_json_page_ranges(lengths)?.len())
+}
+
+fn json_page_layout(lengths: &[usize]) -> Result<(u32, Vec<std::ops::Range<usize>>), Rejection> {
+    let mut estimate = 1_u32;
+    loop {
+        let ranges = json_page_ranges(lengths, estimate)?;
+        let total_pages =
+            u32::try_from(ranges.len()).map_err(|_| Rejection::bad("Too many pages"))?;
+        // Changing the count only affects the split when it gains a decimal digit.
+        if estimate.ilog10() == total_pages.ilog10() {
+            return Ok((total_pages, ranges));
+        }
+        estimate = total_pages;
+    }
+}
+
+/// # Errors
+/// Rejects invalid padding, noncanonical JSON, malformed items or out-of-range page indices.
+pub fn unpack_padded_json_page<T: DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<PaddedJsonPage<T>, Rejection> {
+    let value = padded_json_value(bytes, WRAP_PAGE_BYTES)?.0;
+    if !value.is_object() {
+        return Err(Rejection::bad("Expected bulk page object"));
+    }
+    let page: BulkPageWire<Vec<T>> =
+        serde_json::from_value(value).map_err(|_| Rejection::bad("Invalid bulk page"))?;
+    if page.page_index >= page.total_pages {
+        return Err(Rejection::bad("Invalid bulk page index"));
+    }
+    Ok(PaddedJsonPage {
+        page_index: page.page_index,
+        total_pages: page.total_pages,
+        items: page.items,
+    })
+}
+
+checked_wire! { "PaddedWrapBitmap", [deny_unknown_fields], check validate; gate verified;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaddedWrapBitmap {
+    pub epoch: Epoch,
+    #[serde(with = "decimal")]
+    pub slot_count: u64,
+    pub bitmap_hex: String,
+}
+}
+
+impl PaddedWrapBitmap {
+    fn validate(&self) -> Result<(), Rejection> {
+        self.bitmap_bytes().map(drop)
+    }
+
+    /// # Errors
+    /// Rejects a bitmap exceeding depth 16, malformed hex, or set bits outside the roster.
+    pub fn bitmap_bytes(&self) -> Result<Vec<u8>, Rejection> {
+        if self.slot_count > MAX_BITMAP_SLOTS {
+            return Err(Rejection::bad("Bitmap exceeds slot limit"));
+        }
+        if self.slot_count.div_ceil(8) * 2 != self.bitmap_hex.len() as u64 {
+            return Err(Rejection::bad("Bitmap length differs from slot count"));
+        }
+        if self
+            .bitmap_hex
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase())
+        {
+            return Err(Rejection::bad("Invalid bitmap hex"));
+        }
+        let bytes =
+            hex::decode(&self.bitmap_hex).map_err(|_| Rejection::bad("Invalid bitmap hex"))?;
+        check_spare_bits(self.slot_count, &bytes)?;
+        Ok(bytes)
+    }
+}
+
+fn check_spare_bits(slot_count: u64, bitmap: &[u8]) -> Result<(), Rejection> {
+    let used = slot_count % 8;
+    if used != 0 && bitmap.last().is_some_and(|byte| byte >> used != 0) {
+        return Err(Rejection::bad("Nonzero spare bitmap bits"));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Rejects incorrect bitmap lengths and payloads exceeding the fixed bucket.
+pub fn pack_padded_bitmap_bucket(
+    epoch: Epoch,
+    bitmap: &[u8],
+    slot_count: usize,
+) -> Result<Vec<u8>, Rejection> {
+    if bitmap.len() != slot_count.div_ceil(8) {
+        return Err(Rejection::bad("Bitmap length differs from slot count"));
+    }
+    if slot_count as u64 > MAX_BITMAP_SLOTS {
+        return Err(Rejection::bad("Bitmap exceeds slot limit"));
+    }
+    check_spare_bits(slot_count as u64, bitmap)?;
+    let bucket = PaddedWrapBitmap {
+        epoch,
+        slot_count: slot_count as u64,
+        bitmap_hex: hex::encode(bitmap),
+    };
+    let mut bytes = canonical_json_bytes(&bucket)?;
+    let size = BITMAP_BUCKET_SIZES
+        .into_iter()
+        .find(|&size| bytes.len() <= size)
+        .ok_or(Rejection::bad("Payload exceeds padded size"))?;
+    bytes.resize(size, b' ');
+    Ok(bytes)
+}
+
+/// # Errors
+/// Rejects incorrect padding, noncanonical JSON, and invalid bitmap lengths or hex.
+pub fn unpack_padded_bitmap_bucket(bucket: &[u8]) -> Result<PaddedWrapBitmap, Rejection> {
+    if !BITMAP_BUCKET_SIZES.contains(&bucket.len()) {
+        return Err(Rejection::bad("Incorrect padded size"));
+    }
+    decode_padded(bucket, bucket.len())
+}
+
 pub fn wrap_record_digest(record: &WrapRecord) -> Result<Sha256Digest, Rejection> {
     canonical_json_digest(record)
 }
@@ -2657,6 +3004,267 @@ mod tests {
         types::PersonaSlot,
     };
     use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn quantized_timestamps_floor_at_minute_boundaries() {
+        for (now, expected) in [
+            (0, 0),
+            (59, 0),
+            (60, 60),
+            (121, 120),
+            (u64::MAX, u64::MAX - 15),
+        ] {
+            assert_eq!(quantize_timestamp_60s(now), expected);
+        }
+    }
+
+    #[test]
+    fn wrap_pages_preserve_record_order_and_pad_even_empty_epochs() {
+        let epoch = Epoch::new(7).unwrap();
+        let empty = pack_padded_wrap_pages(epoch, &[]).unwrap();
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].len(), 524_288);
+        let parsed = unpack_padded_wrap_page(&empty[0]).unwrap();
+        assert_eq!(
+            parsed,
+            PaddedWrapPage {
+                epoch,
+                page_index: 0,
+                total_pages: 1,
+                records: vec![]
+            }
+        );
+        let json = canonical_json_bytes(&parsed).unwrap();
+        assert!(empty[0][json.len()..].iter().all(|&b| b == b' '));
+        assert!(unpack_padded_wrap_page(&empty[0][1..]).is_err());
+        let record = WrapRecord {
+            epoch,
+            claim_seq: LogSeq::new(0),
+            kem_pub_field: Bn254Scalar::ZERO,
+            wrapper_role: WrapperRole::Admin,
+            xwing_ct: XWingCiphertext(Box::new([9; 1120])),
+            aead_nonce: [1; 12],
+            wrapped_board_key: [2; 48],
+        };
+        let records: Vec<_> = (0..400)
+            .map(|i| WrapRecord {
+                claim_seq: LogSeq::new(i),
+                ..record.clone()
+            })
+            .collect();
+        let pages = pack_padded_wrap_pages(epoch, &records).unwrap();
+        assert_eq!(pages.len(), 2);
+        let mut decoded = Vec::new();
+        for (index, page) in pages.iter().enumerate() {
+            assert_eq!(page.len(), 524_288);
+            let page = unpack_padded_wrap_page(page).unwrap();
+            assert_eq!(page.epoch, epoch);
+            assert_eq!(page.total_pages, 2);
+            assert_eq!(page.page_index as usize, index);
+            decoded.extend(page.records);
+        }
+        assert_eq!(decoded, records);
+        assert!(pack_padded_wrap_pages(Epoch::new(8).unwrap(), &records).is_err());
+        let mut malformed = empty.into_iter().next().unwrap();
+        *malformed.last_mut().unwrap() = b'\t';
+        assert!(unpack_padded_wrap_page(&malformed).is_err());
+    }
+
+    #[test]
+    fn wrap_page_rejects_wrong_index_and_mixed_epochs() {
+        let epoch = Epoch::new(1).unwrap();
+        let mut page = PaddedWrapPage {
+            epoch,
+            page_index: 1,
+            total_pages: 1,
+            records: vec![],
+        };
+        reject(
+            unpack_padded_wrap_page(&encode_padded(&page, WRAP_PAGE_BYTES).unwrap()),
+            "Invalid wrap page index",
+        );
+        page.page_index = 0;
+        let record = WrapRecord {
+            epoch,
+            claim_seq: LogSeq::new(0),
+            kem_pub_field: Bn254Scalar::ZERO,
+            wrapper_role: WrapperRole::Admin,
+            xwing_ct: XWingCiphertext(Box::new([9; 1120])),
+            aead_nonce: [0; 12],
+            wrapped_board_key: [0; 48],
+        };
+        page.records = vec![
+            record.clone(),
+            WrapRecord {
+                epoch: Epoch::new(2).unwrap(),
+                ..record
+            },
+        ];
+        reject(
+            pack_padded_wrap_pages(epoch, &page.records),
+            "Wrap page epoch mismatch",
+        );
+        reject(
+            unpack_padded_wrap_page(&encode_padded(&page, WRAP_PAGE_BYTES).unwrap()),
+            "Wrap page epoch mismatch",
+        );
+    }
+
+    #[test]
+    fn bulk_pages_round_trip_including_empty_and_exact_fit() {
+        let empty = pack_padded_json_pages::<String>(&[]).unwrap();
+        assert_eq!(empty.len(), 1);
+        let header = unpack_padded_json_page::<String>(&empty[0]).unwrap();
+        assert_eq!(
+            (header.page_index, header.total_pages, header.items.len()),
+            (0, 1, 0)
+        );
+        let envelope = BulkPageWire {
+            page_index: 0,
+            total_pages: 1,
+            items: header.items,
+        };
+        let exact = WRAP_PAGE_BYTES - canonical_json_bytes(&envelope).unwrap().len() - 2;
+        let items = vec!["a".repeat(exact), "second".into(), "third".into()];
+        let pages = pack_padded_json_pages(&items).unwrap();
+        assert_eq!(pages.len(), 2);
+        let mut decoded = Vec::new();
+        for (index, bytes) in pages.iter().enumerate() {
+            assert_eq!(bytes.len(), WRAP_PAGE_BYTES);
+            let page = unpack_padded_json_page::<String>(bytes).unwrap();
+            assert_eq!((page.page_index as usize, page.total_pages), (index, 2));
+            decoded.extend(page.items);
+        }
+        assert_eq!(decoded, items);
+        reject(
+            pack_padded_json_pages(&["a".repeat(exact + 1)]),
+            "Item exceeds page size",
+        );
+        let invalid = BulkPageWire {
+            page_index: 2,
+            total_pages: 2,
+            ..envelope
+        };
+        reject(
+            unpack_padded_json_page::<String>(&encode_padded(&invalid, WRAP_PAGE_BYTES).unwrap()),
+            "Invalid bulk page index",
+        );
+    }
+
+    #[test]
+    fn single_page_encoder_matches_batch_and_rejects_bad_indices() {
+        assert_eq!(padded_json_page_ranges(&[]).unwrap(), vec![0..0]);
+        assert_eq!(
+            pack_padded_json_page::<String>(0, 1, &[]).unwrap(),
+            pack_padded_json_pages::<String>(&[]).unwrap()[0]
+        );
+        let items: Vec<String> = (0..12)
+            .map(|i| format!("{i:02}:{}", "x".repeat(60_000)))
+            .collect();
+        let lengths: Vec<usize> = items
+            .iter()
+            .map(|item| canonical_json_bytes(item).unwrap().len())
+            .collect();
+        let ranges = padded_json_page_ranges(&lengths).unwrap();
+        let expected = pack_padded_json_pages(&items).unwrap();
+        assert_eq!(ranges.len(), expected.len());
+        assert!(ranges.len() >= 2);
+        for (idx, range) in ranges.iter().enumerate() {
+            assert_eq!(
+                pack_padded_json_page(idx, ranges.len(), &items[range.clone()]).unwrap(),
+                expected[idx]
+            );
+        }
+        reject(
+            pack_padded_json_page::<String>(0, 0, &[]),
+            "Page index out of range",
+        );
+        reject(
+            pack_padded_json_page::<String>(ranges.len(), ranges.len(), &[]),
+            "Page index out of range",
+        );
+    }
+
+    #[test]
+    fn expanded_bitmap_bucket_preserves_the_last_slot_and_rejects_spare_bits() {
+        let epoch = Epoch::new(3).unwrap();
+        let slots: usize = 8_001;
+        let mut bitmap = vec![0; slots.div_ceil(8)];
+        *bitmap.last_mut().unwrap() = 1;
+        let packed = pack_padded_bitmap_bucket(epoch, &bitmap, slots).unwrap();
+        assert_eq!(packed.len(), 8192);
+        let mut parsed = unpack_padded_bitmap_bucket(&packed).unwrap();
+        assert_eq!(parsed.bitmap_bytes().unwrap(), bitmap);
+        *bitmap.last_mut().unwrap() = 2;
+        reject(
+            pack_padded_bitmap_bucket(epoch, &bitmap, slots),
+            "Nonzero spare bitmap bits",
+        );
+        parsed.bitmap_hex = hex::encode(bitmap);
+        reject(
+            unpack_padded_bitmap_bucket(&encode_padded(&parsed, 8192).unwrap()),
+            "Nonzero spare bitmap bits",
+        );
+    }
+
+    #[test]
+    fn bitmap_bucket_binds_slot_count_hex_and_padding() {
+        let epoch = Epoch::new(3).unwrap();
+        for (slots, bytes) in [(0, &[][..]), (9, &[0x82, 1][..]), (5000, &[0xab; 625][..])] {
+            let bucket = pack_padded_bitmap_bucket(epoch, bytes, slots).unwrap();
+            assert_eq!(bucket.len(), 2048);
+            let parsed = unpack_padded_bitmap_bucket(&bucket).unwrap();
+            assert_eq!((parsed.epoch, parsed.slot_count), (epoch, slots as u64));
+            assert_eq!(parsed.bitmap_bytes().unwrap(), bytes);
+            let json = canonical_json_bytes(&parsed).unwrap();
+            assert!(bucket[json.len()..].iter().all(|&b| b == b' '));
+            assert!(unpack_padded_bitmap_bucket(&bucket[..2047]).is_err());
+        }
+        for (slots, bitmap) in [
+            ("8", "AA"),
+            ("8", "zz"),
+            ("9", "00"),
+            ("0", "00"),
+            ("08", "00"),
+        ] {
+            let bad = encode_padded(
+                &json!({"epoch":"3", "slot_count":slots, "bitmap_hex":bitmap}),
+                2048,
+            )
+            .unwrap();
+            assert!(unpack_padded_bitmap_bucket(&bad).is_err());
+        }
+        assert!(pack_padded_bitmap_bucket(epoch, &[1], 9).is_err());
+        for (slots, size) in [(10_000, 8192), (65_536, 32768)] {
+            let bitmap = vec![0xff; slots / 8];
+            let packed = pack_padded_bitmap_bucket(epoch, &bitmap, slots).unwrap();
+            assert_eq!(packed.len(), size);
+            assert_eq!(
+                unpack_padded_bitmap_bucket(&packed)
+                    .unwrap()
+                    .bitmap_bytes()
+                    .unwrap(),
+                bitmap
+            );
+        }
+        reject(
+            pack_padded_bitmap_bucket(epoch, &[0; 8193], 65_537),
+            "Bitmap exceeds slot limit",
+        );
+        reject(
+            pack_padded_bitmap_bucket(epoch, &[255, 2], 9),
+            "Nonzero spare bitmap bits",
+        );
+        let bad = encode_padded(
+            &json!({"epoch":"3","slot_count":"9","bitmap_hex":"ff02"}),
+            2048,
+        )
+        .unwrap();
+        reject(
+            unpack_padded_bitmap_bucket(&bad),
+            "Nonzero spare bitmap bits",
+        );
+    }
 
     #[track_caller]
     fn reject<T>(result: Result<T, Rejection>, message: &'static str) {

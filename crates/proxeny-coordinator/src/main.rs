@@ -1,3 +1,5 @@
+mod serve_v2;
+
 use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::Result;
@@ -36,28 +38,33 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
     },
+    ServeV2(serve_v2::ServeV2),
 }
 
 fn main() -> Result<()> {
-    let Command::Serve {
-        data_dir,
-        deployment,
-        client_origin,
-        steward_origin,
-        steward_pubkey,
-        max_leaves,
-        bind,
-    } = Cli::parse().command;
-    let config = Config {
-        deployment,
-        client_origin,
-        steward_origin,
-        steward_pubkey,
-        max_leaves,
-    };
-    let app = App::open(&data_dir, config, storage::now)?;
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(http::serve(app, bind))
+    match Cli::parse().command {
+        Command::ServeV2(args) => args.run(),
+        Command::Serve {
+            data_dir,
+            deployment,
+            client_origin,
+            steward_origin,
+            steward_pubkey,
+            max_leaves,
+            bind,
+        } => {
+            let config = Config {
+                deployment,
+                client_origin,
+                steward_origin,
+                steward_pubkey,
+                max_leaves,
+            };
+            let app = App::open(&data_dir, config, storage::now)?;
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(http::serve(app, bind))
+        }
+    }
 }

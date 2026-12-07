@@ -65,6 +65,27 @@ function reduceFieldOrder(data) {
   return bytesToNumberBE(data) % BN254_R;
 }
 
+function inviteCode(code) {
+  if (typeof code !== 'string' || code.length !== 32 || /[^0-9a-f]/u.test(code)) {
+    throw new RangeError('Invalid invite code');
+  }
+  return code;
+}
+
+export function deriveInviteCodeHash(d, code) {
+  const hash = hashValue(['proxeny-invite-v2', deployment(d), inviteCode(code)]);
+  if (hash === '0'.repeat(64)) throw new RangeError('Zero invite code hash');
+  return hash;
+}
+
+export function deriveInviteWrapKey(d, eMint, code) {
+  return deriveHkdf(utf8ToBytes(inviteCode(code)), epochInfo('proxeny-invite-wrap-v2', d, eMint), 32);
+}
+
+export function inviteWrapAad(d, eMint, codeHash) {
+  return canonical([...epochInfo('proxeny-invite-wrap-aad-v2', d, eMint), digestHex(codeHash)]);
+}
+
 export function deriveRootSecretS(entropy, deploymentId) {
   const okm = deriveHkdf(bytes(entropy, 16), ['proxeny-zk-root-v2', deployment(deploymentId)], 64);
   return reduceFieldOrder(okm);

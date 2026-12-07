@@ -1,0 +1,74 @@
+use super::*;
+
+pub struct ContentSubmission<'a> {
+    pub epoch: Epoch,
+    pub object_id: Sha256Digest,
+    pub target_hash: Option<Sha256Digest>,
+    pub ciphertext: &'a [u8],
+    pub claim_seq: LogSeq,
+    pub persona_sig: Ed25519SigBytes,
+    pub merkle_root: Bn254Scalar,
+    pub nullifier: Bn254Scalar,
+    pub proof: &'a V2Groth16Proof,
+}
+
+impl ContentSubmission<'_> {
+    pub fn signing_value(&self, id: &DeploymentId, kind: ContentKind) -> Result<Value> {
+        Ok(json!([
+            "proxeny-content-v2",
+            id,
+            self.epoch,
+            kind.tag(),
+            self.object_id,
+            self.target_hash,
+            digest(self.ciphertext)?,
+            self.claim_seq,
+            self.merkle_root,
+            self.nullifier
+        ]))
+    }
+
+    pub fn proof_statement(
+        &self,
+        id: &DeploymentId,
+        kind: ContentKind,
+    ) -> Result<(String, String)> {
+        Ok((
+            signal(&self.signing_value(id, kind)?),
+            signal(&json!([
+                "proxeny-content-scope-v2",
+                id,
+                self.epoch,
+                kind.tag(),
+                self.object_id
+            ])),
+        ))
+    }
+}
+
+pub const MAX_POLLS_PER_PERSONA_PER_EPOCH: usize = 8;
+
+pub(super) fn insert_poll(
+    db: &Connection,
+    state: &V2ProtocolState,
+    s: &ContentSubmission<'_>,
+    created_at: u64,
+) -> Result<()> {
+    let claim = state
+        .claim_at(s.claim_seq)
+        .ok_or_else(|| invalid("Unknown poll author"))?;
+    let author = digest(claim.persona_pk.as_bytes())?.to_hex();
+    // Legacy polls retained no author. Count each against the limit until its epoch closes.
+    let count: usize = db.query_row(
+        "SELECT count(*) FROM v2_polls WHERE epoch=? AND
+        (persona_pk_hash=? OR persona_pk_hash IS NULL)",
+        params![s.epoch.get(), author],
+        |row| row.get(0),
+    )?;
+    if count >= MAX_POLLS_PER_PERSONA_PER_EPOCH {
+        return Err(Rejection::new(429, "Poll cap exceeded").into());
+    }
+    db.execute("INSERT INTO v2_polls(epoch,object_id,ciphertext,created_at,persona_pk_hash) VALUES(?,?,?,?,?)",
+        params![s.epoch.get(), s.object_id.to_hex(), s.ciphertext, created_at, author])?;
+    Ok(())
+}

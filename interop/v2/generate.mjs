@@ -10,7 +10,7 @@ import { curves, groth16 } from 'snarkjs';
 import * as v from '../../sdk/v2/index.mjs';
 import { inputs as i, hierarchy, banCases, gateInputs, compactProof, preimages, leafBodies, jsonText } from './fixtures.mjs';
 
-import { canonicalObject, canonicalNonBmpObject, handles, proposedAdminSet, personaNameFixture, powFixtures, pollId,
+import { canonicalObject, canonicalNonBmpObject, handles, proposedAdminSet, personaNameFixture, inviteFixture, powFixtures, pollId,
   wrapRecord, tailChunk, blobFixtures, m2Preimages } from './m2-fixtures.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -205,7 +205,7 @@ const vectors = jsonText({
   reject,
   canonicalObject, canonicalObjectDigest: v.hashValue(canonicalObject),
   canonicalNonBmpObject, canonicalNonBmpDigest: v.hashValue(canonicalNonBmpObject), handles,
-  personaNameAead: await personaNameFixture(keys), pow: powFixtures(keys),
+  personaNameAead: await personaNameFixture(keys), invite: inviteFixture(), pow: powFixtures(keys),
   proposedAdminSet: adminSet,
   m2Preimages: m2Preimages(keys, heads, blobDigests, adminSet),
   blobDigests, extraProofs,
