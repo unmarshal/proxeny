@@ -1,0 +1,97 @@
+{
+  "circomVersion": "2.2.3",
+  "ptau": {
+    "filename": "ppot_0080_14.ptau",
+    "sizeBytes": 18967698,
+    "sha256": "3ca1149e9349b22b0ee0649399cfb787677129b7b1189d1899fc0d615d9583db"
+  },
+  "totalGzipBytes": 29642715,
+  "circuits": {
+    "join_gate": {
+      "constraints": 11048,
+      "publicInputs": 37,
+      "privateInputs": 20,
+      "totalRows": 11085,
+      "margin": 5299,
+      "wasmGzipBytes": 1027079,
+      "zkeyGzipBytes": 7029124,
+      "proveMedianMs": 622.5,
+      "verifyMedianMs": 6.6,
+      "vkeySha256": "f4992dcaabc1a1d6ecfe033de3559e4812391fb2d47f8696cbd83966d18c55ec"
+    },
+    "claim_gate": {
+      "constraints": 11407,
+      "publicInputs": 42,
+      "privateInputs": 20,
+      "totalRows": 11449,
+      "margin": 4935,
+      "wasmGzipBytes": 1035418,
+      "zkeyGzipBytes": 7427231,
+      "proveMedianMs": 650.6,
+      "verifyMedianMs": 6.5,
+      "vkeySha256": "c2fa10e7c52279d733e119c0b69512e9332492601ff6bb4bee2df7c1c03d19b4"
+    },
+    "ban_chunk_gate": {
+      "constraints": 9735,
+      "publicInputs": 66,
+      "privateInputs": 2,
+      "totalRows": 9801,
+      "margin": 6583,
+      "wasmGzipBytes": 990477,
+      "zkeyGzipBytes": 8803889,
+      "proveMedianMs": 629.7,
+      "verifyMedianMs": 6.6,
+      "vkeySha256": "53e157b94a8c28b7e9d5b2039cbfe3bd0f061907c6b31f329ff4e040b4c97b20"
+    }
+  },
+  "headroom": [
+    {
+      "name": "join_gate_b33",
+      "bans": 33,
+      "constraints": 16063,
+      "publicInputs": 71,
+      "totalRows": 16134,
+      "fitsPot14": true
+    },
+    {
+      "name": "join_gate_b20",
+      "bans": 20,
+      "constraints": 12228,
+      "publicInputs": 45,
+      "totalRows": 12273,
+      "fitsPot14": true
+    },
+    {
+      "name": "join_gate_b24",
+      "bans": 24,
+      "constraints": 13408,
+      "publicInputs": 53,
+      "totalRows": 13461,
+      "fitsPot14": true
+    },
+    {
+      "name": "claim_gate_b32",
+      "bans": 32,
+      "constraints": 16127,
+      "publicInputs": 74,
+      "totalRows": 16201,
+      "fitsPot14": true
+    },
+    {
+      "name": "claim_gate_b20",
+      "bans": 20,
+      "constraints": 12587,
+      "publicInputs": 50,
+      "totalRows": 12637,
+      "fitsPot14": true
+    },
+    {
+      "name": "claim_gate_b24",
+      "bans": 24,
+      "constraints": 13767,
+      "publicInputs": 58,
+      "totalRows": 13825,
+      "fitsPot14": true
+    }
+  ]
+}

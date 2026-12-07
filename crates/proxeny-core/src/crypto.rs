@@ -15,12 +15,26 @@ pub const MLDSA65_PUBLIC_KEY_BYTES: usize = ml_dsa_65::PK_LEN;
 pub const MLDSA65_SIGNATURE_BYTES: usize = ml_dsa_65::SIG_LEN;
 
 pub fn canonical(value: &Value) -> Vec<u8> {
+    canonical_with_order(value, ObjectKeyOrder::JavaScript)
+}
+
+pub(crate) fn canonical_v2(value: &Value) -> Vec<u8> {
+    canonical_with_order(value, ObjectKeyOrder::Utf8)
+}
+
+#[derive(Clone, Copy)]
+enum ObjectKeyOrder {
+    JavaScript,
+    Utf8,
+}
+
+fn canonical_with_order(value: &Value, order: ObjectKeyOrder) -> Vec<u8> {
     let mut out = String::new();
-    write_canonical(value, &mut out);
+    write_canonical(value, &mut out, order);
     out.into_bytes()
 }
 
-fn write_canonical(value: &Value, out: &mut String) {
+fn write_canonical(value: &Value, out: &mut String, order: ObjectKeyOrder) {
     match value {
         Value::Number(number) => js_number(number.as_f64().expect("JSON number"), out),
         Value::Array(items) => {
@@ -29,19 +43,21 @@ fn write_canonical(value: &Value, out: &mut String) {
                 if i != 0 {
                     out.push(',');
                 }
-                write_canonical(item, out);
+                write_canonical(item, out, order);
             }
             out.push(']');
         }
         Value::Object(items) => {
-            // Signed protocol values are arrays. This also handles integer property names.
             let mut entries: Vec<_> = items.iter().collect();
-            entries.sort_by_key(|(key, _)| {
-                key.parse::<u32>()
-                    .ok()
-                    .filter(|n| n.to_string() == **key)
-                    .unwrap_or(u32::MAX)
-            });
+            match order {
+                ObjectKeyOrder::Utf8 => entries.sort_unstable_by_key(|&(key, _)| key),
+                ObjectKeyOrder::JavaScript => entries.sort_by_key(|(key, _)| {
+                    key.parse::<u32>()
+                        .ok()
+                        .filter(|n| n.to_string() == **key)
+                        .unwrap_or(u32::MAX)
+                }),
+            }
             out.push('{');
             for (i, (key, item)) in entries.into_iter().enumerate() {
                 if i != 0 {
@@ -49,7 +65,7 @@ fn write_canonical(value: &Value, out: &mut String) {
                 }
                 out.push_str(&serde_json::to_string(key).expect("JSON string"));
                 out.push(':');
-                write_canonical(item, out);
+                write_canonical(item, out, order);
             }
             out.push('}');
         }
@@ -295,6 +311,10 @@ pub fn mldsa65_sign_value(
 }
 
 pub fn mldsa65_verify_value(key: &str, value: &Value, signature: &str) -> bool {
+    mldsa65_verify_bytes(key, &canonical(value), signature)
+}
+
+pub(crate) fn mldsa65_verify_bytes(key: &str, message: &[u8], signature: &str) -> bool {
     let Some(public) = unhex::<MLDSA65_PUBLIC_KEY_BYTES>(key)
         .and_then(|bytes| ml_dsa_65::PublicKey::try_from_bytes(bytes).ok())
     else {
@@ -303,7 +323,7 @@ pub fn mldsa65_verify_value(key: &str, value: &Value, signature: &str) -> bool {
     let Some(signature) = unhex::<MLDSA65_SIGNATURE_BYTES>(signature) else {
         return false;
     };
-    public.verify(&canonical(value), &signature, b"")
+    public.verify(message, &signature, b"")
 }
 
 pub struct EpochKey {

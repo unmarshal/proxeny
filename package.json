@@ -14,5 +14,9 @@
     "jsqr": "1.4.0",
     "poseidon-lite": "0.3.0",
     "qrcode-generator": "2.0.4"
+  },
+  "devDependencies": {
+    "@zk-kit/circuits": "1.0.0-beta",
+    "circomlib": "2.0.5"
   }
 }

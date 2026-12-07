@@ -25,7 +25,8 @@ let
         relative = lib.removePrefix (toString ../. + "/") path;
         fixture =
           lib.hasPrefix "crates/proxeny-core/fixtures/" relative
-          || lib.hasPrefix "crates/proxeny-coordinator/tests/fixtures/" relative;
+          || lib.hasPrefix "crates/proxeny-coordinator/tests/fixtures/" relative
+          || relative == "interop/v2/vectors.json";
         schema = lib.hasPrefix "crates/proxeny-coordinator/src/storage/" relative;
         spec = builtins.elem relative [
           "specs/BoardComments.tla"

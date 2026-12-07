@@ -12,6 +12,7 @@ p.craneLib.devShell {
     just
     jq
     nixfmt
+    circom
     tlaplus
     jdk21_headless # specs/check.sh also records java -version directly.
     python3

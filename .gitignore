@@ -18,3 +18,5 @@ interop/.history-mutants-*/
 /stewards/dist/
 /.demo-data/
 /tests/.e2e-*
+/circuits/.ptau/
+/circuits/build/

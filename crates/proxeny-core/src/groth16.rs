@@ -59,7 +59,7 @@ const IC: [[&str; 2]; 5] = [
 use std::sync::OnceLock;
 
 use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
-use ark_ff::{BigInt, BigInteger, PrimeField};
+use ark_ff::{AdditiveGroup, BigInt, BigInteger, PrimeField};
 use ark_groth16::{Groth16, PreparedVerifyingKey, Proof, VerifyingKey, prepare_verifying_key};
 use tiny_keccak::{Hasher, Keccak};
 
@@ -127,6 +127,9 @@ fn key() -> &'static PreparedVerifyingKey<Bn254> {
 }
 
 pub fn verify(root: Fr, nullifier: Fr, message: &str, scope: &str, points: [Fq; 8]) -> bool {
+    if root == Fr::ZERO {
+        return false;
+    }
     let Some(message) = signal_hash(message) else {
         return false;
     };
@@ -170,6 +173,13 @@ mod tests {
         let stmt = validate_proof_statement(proof, root, scope, message).unwrap();
         assert!(verify(
             stmt.root,
+            stmt.nullifier,
+            message,
+            scope,
+            stmt.points
+        ));
+        assert!(!verify(
+            Fr::ZERO,
             stmt.nullifier,
             message,
             scope,
