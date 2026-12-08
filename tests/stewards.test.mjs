@@ -900,9 +900,9 @@ import { startStewards } from '../stewards/server.mjs';
     ['https://coord.example///', 'https://coord.example/v1'],
     ['https://coord.example/v1', 'https://coord.example/v1'],
     ['https://coord.example/v1///', 'https://coord.example/v1'],
-    ['https://coord.proxeny.io/v1/c/community-poc', 'https://coord.proxeny.io/v1/c/community-poc'],
-    ['https://coord.proxeny.io/v1/c/community-poc///', 'https://coord.proxeny.io/v1/c/community-poc'],
-    ['https://coord.proxeny.io/v1/c/community%2Dpoc/', 'https://coord.proxeny.io/v1/c/community%2Dpoc'],
+    ['https://coord.example/v1/c/community-poc', 'https://coord.example/v1/c/community-poc'],
+    ['https://coord.example/v1/c/community-poc///', 'https://coord.example/v1/c/community-poc'],
+    ['https://coord.example/v1/c/community%2Dpoc/', 'https://coord.example/v1/c/community%2Dpoc'],
   ];
   const seed = new Uint8Array(32).fill(1);
   for (const [base, prefix] of bases) {

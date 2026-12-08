@@ -21,3 +21,9 @@ Follow these engineering standards in all code written or reviewed in this repos
    - Keep content-targeted actions (`Reply`, `Private reply` on posts, `Edit`, `Delete`, `Hide`) on the content object (post, comment, or poll footer).
    - Keep person-targeted actions on the Board (`Direct message`, `Appoint moderator` / `Remove moderator`, `Mute` / `Unmute`) inside the person's `@handle` / author menu; keep contact exchanges inside the `Messages` tab.
    - Never expose self-targeted moderation actions (`Mute`, `Unmute`, `Appoint moderator`, `Remove moderator`) on the viewer's own handle.
+
+5. **Fail-Closed Defaults, Guard Testing & Gate Wiring:**
+   - **Never make security checks opt-in:** Require artifact SHA-256 pins, trusted anchors, persisted sync pins, SAS confirmations, and cryptographic verifications at the API boundary from day one; fail closed if omitted.
+   - **Pair every guard with a negative test in the same slice:** For every rejection guard, hybrid signature half, commitment check, and compromise alarm, add a test that violates it and asserts the exact error/status/alarm type (never bare `.is_err()`, never happy-path-only first passes).
+   - **Zero shared actor state in E2E tests:** Give every actor (Admin, Member, fresh cold-boot client) its own empty store, pin, and transport with no shared in-process maps or shortcuts, and scan all outgoing requests for every client secret.
+   - **Wire tests and verify kills immediately:** Add every new test suite to `justfile` (`just check`/`just e2e`) and `nix/` (`nix flake check`) in the same slice that introduces it, and run a targeted guard-mutation spot-check before handing off for review.

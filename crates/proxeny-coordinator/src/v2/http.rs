@@ -195,6 +195,7 @@ fn routes() -> Router<Tenants> {
         .route("/bootstrap", read(log::bootstrap))
         .route("/tile/{*tile_path}", read(log::tile))
         .route("/blobs/{digest}", read(log::blob))
+        .route("/state-log/evidence/{seq}", read(log::evidence))
         .route("/state-log/cosign", write(log::cosign))
         .route("/state-log/unfreeze", write(governance::unfreeze))
         .route("/state-log/freeze", write(governance::freeze))

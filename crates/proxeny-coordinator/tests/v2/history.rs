@@ -438,3 +438,56 @@ fn migration_import_requires_a_new_origin_and_transition_at_the_witnessed_head()
     app.post("state-log/reseed", &request, &[], StatusCode::OK.as_u16());
     assert_eq!(app.head().origin, "new-log");
 }
+
+#[test]
+fn evidence_serves_only_public_detached_authorizations() {
+    use proxeny_core::v2::types::StateLeafClass as Class;
+
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = config();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    authority::open_epoch(&app, &g, Epoch::new(1).unwrap(), &TIME);
+    let db = dir.db(&g.deployment_id);
+    let open: String = db
+        .query_row(
+            "SELECT aux_json FROM v2_state_log WHERE log_seq=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        app.get("state-log/evidence/0", &[], 200).json(),
+        serde_json::from_str::<Value>(&open).unwrap()
+    );
+
+    // Populate retained rows directly so even a non-null private journal exercises the filter.
+    for (i, (class, status)) in [
+        (Class::AuthorityGov, 200),
+        (Class::Moderation, 200),
+        (Class::ModAccept, 200),
+        (Class::Admission, 404),
+        (Class::EnrollmentSeal, 404),
+        (Class::PollSeal, 404),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = i + 2;
+        let aux = json!(["retained", seq]);
+        db.execute(
+            "INSERT INTO v2_state_log VALUES(?,?, '', x'', ?)",
+            rusqlite::params![seq, class.as_u8(), aux.to_string()],
+        )
+        .unwrap();
+        let response = app
+            .get(&format!("state-log/evidence/{seq}"), &[], status)
+            .json();
+        if status == 200 {
+            assert_eq!(response, aux);
+        } else {
+            assert_eq!(response["error"], "Missing leaf evidence");
+        }
+    }
+    app.get("state-log/evidence/18446744073709551615", &[], 404);
+}

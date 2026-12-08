@@ -410,14 +410,21 @@ export function verifyWitnessedCheckpoint({ note, expectedOrigin, coordPk, witne
 // --- C2SP tlog-tiles Path Formatting ---
 
 export function tilePath(level, index, partialWidth = null) {
-  const validatedLevel = unsigned(level, 63n);
+  return formatTilePath(String(unsigned(level, 63n)), index, partialWidth);
+}
+
+export function dataTilePath(index, partialWidth = null) {
+  return formatTilePath('data', index, partialWidth);
+}
+
+function formatTilePath(level, index, partialWidth) {
   const digits = String(unsigned(index));
   const paddedWidth = Math.ceil(digits.length / 3) * 3;
   const groups = digits.padStart(paddedWidth, '0').match(/.{3}/gu);
   const lastGroup = groups.pop();
   const basePath = [
     'tile',
-    String(validatedLevel),
+    level,
     ...groups.map(group => 'x' + group),
     lastGroup,
   ].join('/');

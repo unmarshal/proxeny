@@ -196,7 +196,9 @@ pub(super) async fn secure(
                 .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
             r.headers_mut().insert(
                 header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                HeaderValue::from_static("Retry-After, X-Proxeny-PoW-Bits, X-Proxeny-Control-Seq"),
+                HeaderValue::from_static(
+                    "Retry-After, X-Proxeny-PoW-Bits, X-Proxeny-Control-Seq, X-Proxeny-Total-Pages",
+                ),
             );
         }
         r

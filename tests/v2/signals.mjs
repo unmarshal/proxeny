@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as semaphore from '@semaphore-protocol/proof';
+import * as v from '../../sdk/v2/index.mjs';
+import { d, e, inputs, keys, vectors } from './fixtures.mjs';
+
+const entropy = v.wireHex(inputs.entropy);
+const options = { entropy, deploymentId: d, epoch: e, enrollmentMembers: keys.commitmentMembers, scope: '7654321', message: '1234567' };
+for (const [field, message] of [['nullifier', 'Unexpected Semaphore nullifier'], ['merkleTreeRoot', 'Unexpected Semaphore membership root']]) {
+  test('proveSemaphoreMember checks the returned ' + field, async t => {
+    t.mock.module('@semaphore-protocol/proof', { exports: { ...semaphore,
+      generateProof: async () => ({ ...vectors.semaphore, [field]: '0' }) } });
+    const prover = await import('../../sdk/v2/prover.mjs?signal=' + field);
+    await assert.rejects(prover.proveSemaphoreMember(options), { message });
+  });
+}
+test('postContent checks each proof signal against the signed statement before posting', async t => {
+  let corrupt;
+  const state = { deploymentId: d, epochRecord: () => ({ enrollmentMembers: keys.commitmentMembers, sealRoots: [BigInt(keys.commitmentRoot)] }) };
+  t.mock.module('../../sdk/v2/prover.mjs', { exports: { proveJoinGate: v.proveJoinGate, proveClaimGate: v.proveClaimGate,
+    async proveSemaphoreMember(options) {
+      const proof = await v.proveSemaphoreMember(options);
+      return corrupt === undefined ? proof : { ...proof, [corrupt]: '0' };
+    } } });
+  const { postContent } = await import('../../sdk/v2/client.mjs?content-signals');
+  try {
+    for (corrupt of ['merkleTreeRoot', 'nullifier']) {
+      await assert.rejects(postContent('board', { state, epoch: e, entropy, claimSeq: 4n, objectId: '11'.repeat(32),
+        personaSeed: v.wireHex(inputs.personaSeed), ciphertext: Uint8Array.of(1),
+        transport: { postContent() { assert.fail('Posted a mismatched proof'); } } }), { message: 'Unexpected content proof signals' });
+    }
+    // A successful post must never use the private signing seed as its public ID.
+    corrupt = undefined;
+    let submitted;
+    const { objectId } = await postContent('board', { state, epoch: e, entropy, claimSeq: 4n,
+      personaSeed: v.wireHex(inputs.personaSeed), ciphertext: Uint8Array.of(1), credential: {},
+      transport: { postContent(_kind, body) { submitted = body; } } });
+    assert.equal(submitted.object_id, objectId);
+    assert.notEqual(objectId, inputs.personaSeed);
+  } finally {
+    await v.terminateProver();
+  }
+});
+test('joinEpoch supplies a fresh proof link nonce for each enrollment', async t => {
+  const nonces = [];
+  t.mock.module('../../sdk/v2/prover.mjs', { exports: { proveSemaphoreMember: v.proveSemaphoreMember, proveClaimGate: v.proveClaimGate,
+    async proveJoinGate({ linkNonce }) { nonces.push(linkNonce); return { link_tag_l: '1' }; } } });
+  const { joinEpoch } = await import('../../sdk/v2/client.mjs?join-nonce');
+  const state = { deploymentId: d, epochRecord: () => ({ admissionTreeLeaves: keys.directoryMembers, frozenBans: [] }) };
+  let draw = 0;
+  t.mock.method(crypto, 'getRandomValues', bytes => bytes.fill(++draw));
+  for (let i = 0; i < 2; i++) await joinEpoch({ state, epoch: e, entropy, credential: {}, transport: { joinEpoch() {} } });
+  assert.deepEqual(nonces, [1, 2].map(n => v.randomLinkNonce(new Uint8Array(32).fill(n))));
+});

@@ -25,6 +25,7 @@ e2e:
     just build
     node tests/stewards.test.mjs
     node tests/e2e.mjs
+    node tests/v2_sdk.test.mjs
 
 models:
     bash specs/check.sh
@@ -50,6 +51,7 @@ check:
     just clippy
     just test
     bash interop/v2/check.sh
+    node tests/v2_sdk_unit.test.mjs
     just lint
 
 check-nix:

@@ -59,6 +59,12 @@ pub(super) fn bootstrap(n: &V2Node, _: &Call) -> Result<Response> {
     })))
 }
 
+pub(super) fn evidence(n: &V2Node, c: &Call) -> Result<Response> {
+    readable(n)?;
+    let seq = LogSeq::new(wire::decimal(c.param("seq"))?);
+    Ok(json_reply(&n.leaf_evidence(seq)?))
+}
+
 pub(super) fn tile(n: &V2Node, c: &Call) -> Result<Response> {
     readable(n)?;
     let req = tlog::parse_tile_path(&format!("tile/{}", c.param("tile_path")))?;

@@ -18,16 +18,7 @@ impl V2Node {
     ) -> Result<Arc<[u8]>> {
         self.lock()
             .pre_gate_read(epoch, PowScope::WrapsFetch, credential, |db, rt, _| {
-                if rt.image.state.epoch(epoch).is_none() {
-                    return Err(Rejection::new(404, "Unknown epoch").into());
-                }
-                let mut cache = rt.wrap_pages.borrow_mut();
-                let pages = match cache.entry(epoch) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(load_pages(db, epoch)?)
-                    }
-                };
+                let pages = cached_pages(db, rt, epoch)?;
                 let bytes = pages
                     .get(page_index)
                     .ok_or(Rejection::new(404, "Missing wrap page"))?;
@@ -40,8 +31,17 @@ impl V2Node {
         epoch: Epoch,
         credential: CallerCredential<'_>,
     ) -> Result<Vec<u8>> {
+        Ok(self.wrap_bitmap_with_page_count(epoch, credential)?.0)
+    }
+
+    pub fn wrap_bitmap_with_page_count(
+        &self,
+        epoch: Epoch,
+        credential: CallerCredential<'_>,
+    ) -> Result<(Vec<u8>, usize)> {
         self.lock()
             .pre_gate_read(epoch, PowScope::WrapsFetch, credential, |db, rt, _| {
+                let page_count = cached_pages(db, rt, epoch)?.len();
                 let state = &rt.image.state;
                 let mut stmt = db.prepare("SELECT claim_seq FROM v2_wraps WHERE epoch=?")?;
                 let slots = stmt
@@ -53,9 +53,27 @@ impl V2Node {
                     state.slot0_claims(epoch).len(),
                 )
                 .map_err(|_| ServiceError::Inconsistent("Bitmap exceeds supported capacity"))?;
-                Ok((bytes.len() as u64, bytes))
+                Ok((bytes.len() as u64, (bytes, page_count)))
             })
     }
+}
+
+fn cached_pages<'a>(
+    db: &Connection,
+    rt: &'a NodeRuntime,
+    epoch: Epoch,
+) -> Result<std::cell::Ref<'a, PackedPages>> {
+    if rt.image.state.epoch(epoch).is_none() {
+        return Err(Rejection::new(404, "Unknown epoch").into());
+    }
+    let mut cache = rt.wrap_pages.borrow_mut();
+    if let std::collections::btree_map::Entry::Vacant(entry) = cache.entry(epoch) {
+        entry.insert(load_pages(db, epoch)?);
+    }
+    drop(cache);
+    Ok(std::cell::Ref::map(rt.wrap_pages.borrow(), |cache| {
+        &cache[&epoch]
+    }))
 }
 
 fn load_pages(db: &Connection, epoch: Epoch) -> Result<PackedPages> {

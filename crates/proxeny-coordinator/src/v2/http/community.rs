@@ -95,9 +95,13 @@ pub(super) fn page(n: &V2Node, c: &Call) -> Result<Response> {
 }
 
 pub(super) fn bitmap(n: &V2Node, c: &Call) -> Result<Response> {
-    Ok(octets(
-        n.get_wrap_bitmap(c.epoch()?, c.credential()?.borrow())?,
-    ))
+    let (bytes, total_pages) =
+        n.wrap_bitmap_with_page_count(c.epoch()?, c.credential()?.borrow())?;
+    let mut response = octets(bytes);
+    response
+        .headers_mut()
+        .insert("x-proxeny-total-pages", total_pages.into());
+    Ok(response)
 }
 
 fn kind(c: &Call) -> Result<ContentKind> {

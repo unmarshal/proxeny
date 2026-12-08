@@ -1,7 +1,32 @@
 use super::*;
-use proxeny_core::v2::pow::{CallerCredential, PowScope};
+use proxeny_core::v2::{
+    pow::{CallerCredential, PowScope},
+    types::StateLeafClass,
+};
+use rusqlite::OptionalExtension;
 
 impl V2Node {
+    pub fn leaf_evidence(&self, seq: LogSeq) -> Result<Value> {
+        let missing = || Rejection::new(404, "Missing leaf evidence");
+        let index = i64::try_from(seq.get()).map_err(|_| missing())?;
+        let (class, aux): (u8, Option<String>) = self
+            .lock()
+            .db
+            .query_row(
+                "SELECT leaf_class, aux_json FROM v2_state_log WHERE log_seq=?",
+                [index],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(missing)?;
+        match StateLeafClass::try_from(class)? {
+            StateLeafClass::AuthorityGov
+            | StateLeafClass::Moderation
+            | StateLeafClass::ModAccept => Ok(serde_json::from_str(&aux.ok_or_else(missing)?)?),
+            _ => Err(missing().into()),
+        }
+    }
+
     pub fn get_tile(&self, path: &str) -> Result<Vec<u8>> {
         Ok(self.tile(tlog::parse_tile_path(path)?)?.to_vec())
     }
