@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v16
+      - name: Install JavaScript dependencies
+        run: nix develop --command npm ci
+      - name: Check formatting, lint, Rust suite, interop, and v2 SDK unit tests
+        env:
+          PROXENY_SKIP_LOCAL_CIRCUITS: "1"
+        run: nix develop --command just check
+      - name: Run JS guard mutation gate
+        env:
+          PROXENY_SKIP_LOCAL_CIRCUITS: "1"
+        run: nix develop --command just mutate
+      - name: Build and run steward & Playwright end-to-end tests
+        # tests/v2_sdk.test.mjs requires local/published v2 circuits (circuits/build).
+        run: |
+          nix develop --command bash -lc '
+            npm --prefix /tmp/proxeny-pw install --no-save playwright-core
+            PW_MOD=$(node -e "console.log(require.resolve(\"playwright-core\", { paths: [\"/tmp/proxeny-pw/node_modules\"] }))")
+            CHROME_BIN=$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)
+            test -n "$CHROME_BIN"
+            PROXENY_PLAYWRIGHT_MODULE="$PW_MOD" PROXENY_CHROMIUM_BIN="$CHROME_BIN" just build
+            PROXENY_PLAYWRIGHT_MODULE="$PW_MOD" PROXENY_CHROMIUM_BIN="$CHROME_BIN" node tests/stewards.test.mjs
+            PROXENY_PLAYWRIGHT_MODULE="$PW_MOD" PROXENY_CHROMIUM_BIN="$CHROME_BIN" node tests/e2e.mjs
+          '
+      - name: Run Nix flake checks
+        run: nix flake check -L

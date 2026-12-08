@@ -45,6 +45,9 @@ lint:
     shellcheck specs/check.sh interop/check.sh interop/v2/check.sh scripts/demo.sh
     python3 -m py_compile specs/check_event.py specs/check_v2.py interop/check_hkdf.py interop/check_history.py
 
+mutate *args:
+    node scripts/mutation-check.mjs "$@"
+
 check:
     cargo fmt --all -- --check
     nix fmt -- --check

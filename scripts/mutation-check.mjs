@@ -1,0 +1,1120 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+
+const MUTANTS = [
+  // --- pwa/sw.js ---
+  {
+    id: 'SW01',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '    const verified = await verifyResponse(response, entry.sha256, entry.contentType);\n    await cache.put(cacheKeyUrl, verified.clone());\n    return verified;',
+    replacement: '    await cache.put(cacheKeyUrl, response.clone());\n    const verified = await verifyResponse(response, entry.sha256, entry.contentType);\n    return verified;',
+    description: 'cache.put before sha256 verification on fetch miss',
+  },
+  {
+    id: 'SW02',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '  if (actual !== expectedSha256) {',
+    replacement: '  if (false) {',
+    description: 'accept network bytes on digest mismatch',
+  },
+  {
+    id: 'SW03',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '      if (await sha256Hex(buffer) === entry.sha256) {',
+    replacement: '      if (true) {',
+    description: 'serve cached entry without re-verifying SHA-256',
+  },
+  {
+    id: 'SW04',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '      entries.filter(req => !zkEntries.has(req.url)).map(req => zkCache.delete(req)),',
+    replacement: '      entries.filter(() => false).map(req => zkCache.delete(req)),',
+    description: 'skip stale ZK artifact cache pruning on activate',
+  },
+  {
+    id: 'SW05',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '      cacheNames.filter(name => !KEEP_CACHES.has(name)).map(name => caches.delete(name)),',
+    replacement: '      cacheNames.filter(() => false).map(name => caches.delete(name)),',
+    description: 'skip stale shell cache deletion on activate',
+  },
+  {
+    id: 'SW06',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '      const verified = await verifyResponse(response, entry.sha256, entry.contentType);\n      await cache.put(url, verified);',
+    replacement: '      await cache.put(url, response);',
+    description: 'install caches shell response without verifyResponse',
+  },
+  {
+    id: 'SW07',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '  } catch {\n    return failClosedResponse();\n  }',
+    replacement: '  } catch {\n    const cached = await caches.match(cacheKeyUrl);\n    if (cached) return cached;\n    return failClosedResponse();\n  }',
+    description: 'fall back to stale cache copy on fetch failure',
+  },
+  {
+    id: 'SW08',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '      await cache.delete(cacheKeyUrl);\n    }\n    const response = await fetch(cacheKeyUrl, fetchOptions);',
+    replacement: '    }\n    const response = await fetch(cacheKeyUrl, fetchOptions);',
+    description: 'keep corrupted cached entry instead of evicting',
+  },
+  {
+    id: 'SW09',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: "  if (!response || !response.ok || response.status !== 200 || response.redirected || response.type === 'opaque') {",
+    replacement: '  if (!response) {',
+    description: 'accept non-200 / redirected / opaque response if body hash matches',
+  },
+  {
+    id: 'SW10',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: "  if (request.mode === 'navigate') {",
+    replacement: '  if (false) {',
+    description: 'navigation requests with fragments/queries/unknown paths bypass pinned shell',
+  },
+  {
+    id: 'SW11',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '  // Deny by default for every unpinned in-scope resource (e.g. ./ARTIFACTS/*, ./%61rtifacts/*, /deep/member.js).\n  event.respondWith(failClosedResponse());',
+    replacement: '  return;',
+    description: 'unpinned in-scope resources bypass deny-by-default 503',
+  },
+  {
+    id: 'SW12',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '  if (shellEntries.has(pathOnlyHref)) {\n    if (cleanUrl.search || hasRangeHeader) {',
+    replacement: '  if (shellEntries.has(pathOnlyHref)) {\n    if (false) {',
+    description: 'allow query string / Range header on shell assets',
+  },
+  {
+    id: 'SW14',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '  if (zkEntries.has(pathOnlyHref)) {\n    if (cleanUrl.search || hasRangeHeader) {',
+    replacement: '  if (zkEntries.has(pathOnlyHref)) {\n    if (false) {',
+    description: 'allow query string / Range header on ZK artifacts (F-SW-artrange)',
+  },
+  {
+    id: 'SW15',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '  if (pathOnlyHref === communityJsonUrl || pathOnlyHref === bootstrapJsonUrl) {\n    if (cleanUrl.search || hasRangeHeader) {',
+    replacement: '  if (pathOnlyHref === communityJsonUrl || pathOnlyHref === bootstrapJsonUrl) {\n    if (false) {',
+    description: 'allow query string / Range header on dynamic community/bootstrap JSON',
+  },
+  {
+    id: 'SW16',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: "    if (request.method !== 'GET') {\n      event.respondWith(\n        new Response('Method Not Allowed', {",
+    replacement: "    if (false) {\n      event.respondWith(\n        new Response('Method Not Allowed', {",
+    description: 'POST navigation bypasses 405 Method Not Allowed',
+  },
+  {
+    id: 'SW17',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: "    if (relativePath.includes('/')) {",
+    replacement: '    if (false) {',
+    description: 'nested navigation path serves 200 instead of 302 redirect to root',
+  },
+  {
+    id: 'SW18',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '  if (reqUrl.origin !== scopeUrl.origin || !reqUrl.pathname.startsWith(scopeUrl.pathname)) {',
+    replacement: '  if (reqUrl.origin !== scopeUrl.origin) {',
+    description: 'drop SW registration scope pathname prefix check (F-SW-scope)',
+  },
+  {
+    id: 'SW19',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: '    event.respondWith(serveVerifiedCacheFirst(ZK_CACHE, pathOnlyHref, zkEntries.get(pathOnlyHref)));',
+    replacement: '    event.respondWith(serveVerifiedCacheFirst(ZK_CACHE, reqUrl.href, zkEntries.get(pathOnlyHref)));',
+    description: 'key ZK artifact cache by raw URL including fragment (F-SW-cachekey)',
+  },
+  {
+    id: 'SW20',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: "  if (!response || !response.ok || response.status !== 200 || response.redirected || response.type === 'opaque') {",
+    replacement: '  if (!response || !response.ok || response.status !== 200 || response.redirected) {',
+    description: 'accept opaque response when ok===true and status===200 (O-SW09o)',
+  },
+  {
+    id: 'SW21',
+    file: 'pwa/index.html',
+    suite: 'tests/v2/sw.mjs',
+    target: "worker-src 'self' blob: data:; ",
+    replacement: '',
+    description: 'drop worker-src directive from pwa/index.html CSP blocking prover workers',
+  },
+  {
+    id: 'SW13',
+    file: 'pwa/sw.js',
+    suite: 'tests/v2/sw.mjs',
+    target: "function pinnedResponse(buffer, contentType) {\n  return new Response(buffer, {\n    status: 200,\n    statusText: 'OK',\n    headers: {\n      'Content-Type': contentType,\n      'X-Content-Type-Options': 'nosniff',\n      'Referrer-Policy': 'no-referrer',\n    },\n  });\n}",
+    replacement: "function pinnedResponse(buffer, contentType) {\n  return new Response(buffer, {\n    status: 200,\n    statusText: 'OK',\n    headers: { 'Content-Type': contentType, Refresh: '0;url=/evil.html' },\n  });\n}",
+    description: 'fail to enforce fixed response headers / strip Refresh',
+  },
+
+  // --- scripts/theme.mjs ---
+  {
+    id: 'TH01',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '  if (!rendered.includes(shellMarker)) {\n    throw new Error(\'Service worker template is missing SHELL_ENTRIES marker\');\n  }',
+    replacement: '  if (false) {}',
+    description: 'silently allow missing SHELL_ENTRIES marker',
+  },
+  {
+    id: 'TH02',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '  if (!rendered.includes(zkMarker)) {\n    throw new Error(\'Service worker template is missing ZK_ENTRIES marker\');\n  }',
+    replacement: '  if (false) {}',
+    description: 'silently allow missing ZK_ENTRIES marker',
+  },
+  {
+    id: 'TH03',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '  if (FORBIDDEN_SHELL_PATHS.has(assetPath)) {',
+    replacement: '  if (false) {',
+    description: 'allow pinning community.json / bootstrap.json / sw.js',
+  },
+  {
+    id: 'TH04',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: "  if (/[\\x00-\\x1f\\x7f'\\\\\"]/u.test(assetPath) || !assetPath.startsWith('./') || assetPath.includes('..')) {",
+    replacement: '  if (false) {',
+    description: 'allow unsafe shell asset paths',
+  },
+  {
+    id: 'TH05',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '  if (!/^\\.\\/artifacts\\/[a-z0-9_.-]+\\.(?:wasm|zkey)$/u.test(assetPath)) {',
+    replacement: '  if (false) {',
+    description: 'allow arbitrary non-artifacts ZK path',
+  },
+  {
+    id: 'TH06',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '    if (!SHA256_RE.test(entry.sha256)) {',
+    replacement: '    if (false) {',
+    description: 'allow invalid SHA-256 digest in SW entry map',
+  },
+  {
+    id: 'TH07',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: "    if (ch === '\\\\') {\n      throw new Error('Theme CSS cannot contain escape sequences');\n    }",
+    replacement: '    if (false) {}',
+    description: 'allow CSS backslash escape bypass in validateThemeCss',
+  },
+  {
+    id: 'TH08',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '  if (/@import\\b/iu.test(uncommented)) {',
+    replacement: '  if (false) {',
+    description: 'allow @import in validateThemeCss',
+  },
+  {
+    id: 'TH09',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: "  if (state !== 'normal') {\n    throw new Error('Theme CSS contains unclosed comment or string');\n  }",
+    replacement: '  if (false) {}',
+    description: 'allow unclosed string/comment in validateThemeCss',
+  },
+  {
+    id: 'TH10',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '  const funcStartPattern = /(?:url|src|-webkit-image-set|image-set)\\(/giu;',
+    replacement: '  const funcStartPattern = /url\\(/giu;',
+    description: 'ignore image-set/-webkit-image-set in validateThemeCss',
+  },
+  {
+    id: 'TH11',
+    file: 'scripts/theme.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '  for (const str of quotedStrings) {',
+    replacement: '  for (const str of []) {',
+    description: 'skip checking quoted CSS strings for external URLs',
+  },
+
+  // --- scripts/build.mjs ---
+  {
+    id: 'BU01',
+    file: 'scripts/build.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: "    if (sha256Hex(bytes) !== expected) throw new Error('Artifact SHA-256 mismatch for ' + legacyFile);",
+    replacement: '',
+    description: 'skip semaphore-16 SHA-256 verification at build time',
+  },
+  {
+    id: 'BU02',
+    file: 'scripts/build.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '        if (required) {\n          throw new Error(`Missing required v2 circuit artifact ${circuit}.${kind} in ${v2CircuitsDir ?? \'unset\'}`);\n        }',
+    replacement: '        if (false) {}',
+    description: 'v2 build silently ignores missing v2 circuits',
+  },
+  {
+    id: 'BU03',
+    file: 'scripts/build.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: "  shellEntries['./'] = shellEntries['./index.html'];",
+    replacement: '',
+    description: 'scope root ./ omitted from SW shellEntries',
+  },
+  {
+    id: 'BU04',
+    file: 'scripts/build.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '    const sha256 = sha256Hex(bytes);',
+    replacement: '    const sha256 = sha256Hex(Buffer.from(relPath));',
+    description: 'shell entry digests computed over filename instead of file bytes',
+  },
+  {
+    id: 'BU05',
+    file: 'scripts/build.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '      if (sha256Hex(bytes) !== expected) {\n        throw new Error(`Artifact SHA-256 mismatch for ${circuit}.${kind}`);\n      }',
+    replacement: '      if (false) {}',
+    description: 'skip v2 circuit SHA-256 verification at build time (O-BU02)',
+  },
+  {
+    id: 'BU06',
+    file: 'scripts/build.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: "      zkEntries['./artifacts/' + legacyFile] = { sha256: expected, contentType };",
+    replacement: '',
+    description: 'ship V1 legacy semaphore-16 without pinning in SW zkEntries (O-BU04)',
+  },
+  {
+    id: 'BU07',
+    file: 'scripts/build.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: '    if (existsSync(destination)) brandingShellFiles.push(file.slice(2));',
+    replacement: '',
+    description: 'ship branding files without pinning in SW shellEntries (O-BU06)',
+  },
+  {
+    id: 'BU08',
+    file: 'scripts/build.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: "  const shellFilePaths = [\n    'index.html',\n    'member.js',",
+    replacement: "  const shellFilePaths = [\n    'index.html',",
+    description: 'omit member.js from SW shellEntries (F-BU-memberjs)',
+  },
+  {
+    id: 'BU09',
+    file: 'scripts/build.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: "    ...themeFiles.map(file => 'theme/' + file.path),",
+    replacement: '',
+    description: 'omit theme files from SW shellEntries (F-BU-themepin)',
+  },
+  {
+    id: 'BU10',
+    file: 'scripts/build.mjs',
+    suite: 'tests/v2/sw.mjs',
+    target: "      validateThemeCss(bytes.toString('utf8'));",
+    replacement: '',
+    description: 'skip theme CSS validation during build (F-BU-css)',
+  },
+
+  // --- sdk/v2/prover.mjs ---
+  {
+    id: 'PR01',
+    file: 'sdk/v2/prover.mjs',
+    suite: 'tests/v2/prover.mjs',
+    target: "  if (typeof pin !== 'string' || !/^[0-9a-f]{64}$/iu.test(pin)) throw new Error('Missing pinned artifact sha256 digest');",
+    replacement: '',
+    description: 'allow artifact loading without valid SHA-256 pin',
+  },
+  {
+    id: 'PR02',
+    file: 'sdk/v2/prover.mjs',
+    suite: 'tests/v2/prover.mjs',
+    target: "  if (sha256 !== expected) {\n    throw new Error('Artifact digest differs from pinned SDK manifest');\n  }",
+    replacement: '  if (false) {}',
+    description: 'allow caller/config SHA-256 digest override of pinned SDK manifest',
+  },
+  {
+    id: 'PR03',
+    file: 'sdk/v2/prover.mjs',
+    suite: 'tests/v2/prover.mjs',
+    target: "  if (cryptoV2.digest(data) !== sha256) throw new Error('Artifact digest mismatch');",
+    replacement: '',
+    description: 'skip artifact byte SHA-256 check on load',
+  },
+
+  // --- sdk/v2/config.mjs ---
+  {
+    id: 'CF01',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: 'export function isParsedV2Config(value) {\n  return Boolean(value && typeof value === \'object\' && parsedV2Configs.has(value));\n}',
+    replacement: 'export function isParsedV2Config(value) {\n  return Boolean(value && typeof value === \'object\' && value.protocolVersion === 2);\n}',
+    description: 'weaken isParsedV2Config brand check to duck typing',
+  },
+  {
+    id: 'CF02',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: "      throw new Error('Unknown ' + label + ' key: ' + key);",
+    replacement: "      if (label === 'v2 community config') throw new Error('Unknown ' + label + ' key: ' + key);",
+    description: 'accept unknown keys inside nested anchor/theme/artifactManifest',
+  },
+  {
+    id: 'CF03',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: '  if (!Array.isArray(rawAnchor.witnesses) || rawAnchor.witnesses.length > 64 || thresholdK > rawAnchor.witnesses.length) {',
+    replacement: '  if (!Array.isArray(rawAnchor.witnesses)) {',
+    description: 'allow threshold_k > witnesses.length',
+  },
+  {
+    id: 'CF04',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: '    if (seenNames.has(entry.name) || seenKeys.has(pubHex)) {',
+    replacement: '    if (false) {',
+    description: 'allow duplicate anchor witness name or pubkey',
+  },
+  {
+    id: 'CF05',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: "    if (!isValidV2Ed25519PubKey(pubBytes)) {\n      throw new Error('Invalid anchor witness public key');",
+    replacement: "    if (false) {\n      throw new Error('Invalid anchor witness public key');",
+    description: 'accept invalid witness public key in config anchor',
+  },
+  {
+    id: 'CF06',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: '  if (!isValidV2Ed25519PubKey(coordPkBytes)) {',
+    replacement: '  if (false) {',
+    description: 'accept invalid coordinator checkpoint key in config anchor',
+  },
+  {
+    id: 'CF07',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: '  if (thresholdK === 0 && rawAnchor.trust_mode !== WitnessTrustMode.UnwitnessedStatic) {',
+    replacement: '  if (false) {',
+    description: 'allow silent k=0 with trust_mode != unwitnessed_static',
+  },
+  {
+    id: 'CF08',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: '  if (thresholdK >= 1 && rawAnchor.trust_mode !== WitnessTrustMode.Witnessed) {',
+    replacement: '  if (false) {',
+    description: 'allow k >= 1 with trust_mode = unwitnessed_static',
+  },
+  {
+    id: 'CF09',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: '  if (relation === AnchorGenesisRelation.Initial && !sameCheckpointIdentity) {',
+    replacement: '  if (false) {',
+    description: 'allow anchor != genesis without relation = migrated',
+  },
+  {
+    id: 'CF10',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: '  if (parsed.username || parsed.password || parsed.search || parsed.hash) {',
+    replacement: '  if (false) {',
+    description: 'accept credentials/query/fragment in coordinatorUrl/bootstrapUrl',
+  },
+  {
+    id: 'CF11',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: "  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {",
+    replacement: '  if (false) {',
+    description: 'accept plaintext non-loopback http URL',
+  },
+  {
+    id: 'CF12',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: '      if (entry.wasm !== DEFAULT_ARTIFACT_MANIFEST[name].wasm || entry.zkey !== DEFAULT_ARTIFACT_MANIFEST[name].zkey) {',
+    replacement: '      if (false) {',
+    description: 'allow community.json artifactManifest to override pinned bundle digests',
+  },
+  {
+    id: 'CF13',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: '  if (raw.genesis.deployment_id !== deploymentId) {',
+    replacement: '  if (false) {',
+    description: 'ignore deploymentId mismatch vs genesis.deployment_id',
+  },
+  {
+    id: 'CF14',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: "  if (raw.protocolVersion === undefined || raw.protocolVersion === 1) {",
+    replacement: "  if (raw.protocolVersion === undefined || raw.protocolVersion === 1 || raw.protocolVersion === '2') {",
+    description: 'downgrade string protocolVersion="2" to V1 parser',
+  },
+  {
+    id: 'CF15',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: "    if (verifyingKeyDigests && JSON.stringify(raw.verifying_key_digests) !== JSON.stringify(verifyingKeyDigests)) {",
+    replacement: '    if (false) {',
+    description: 'skip cross-check of config verifying_key_digests against genesis',
+  },
+  {
+    id: 'CF16',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: '  if (sharesCoordinatorHost(bootstrapUrl, coordinatorUrl)) {',
+    replacement: '  if (false) {',
+    description: 'allow bootstrapUrl to share host/origin with coordinatorUrl',
+  },
+  {
+    id: 'CF17',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: "    if (raw !== './bootstrap.json') {\n      throw new Error('Unsafe relative ' + label + ': only ./bootstrap.json is permitted');\n    }",
+    replacement: '    if (false) {}',
+    description: 'allow relative bootstrapUrl other than ./bootstrap.json that SW blocks with 503',
+  },
+  {
+    id: 'CF18',
+    file: 'sdk/v2/config.mjs',
+    suite: 'tests/v2/config.mjs',
+    target: "  if (stripWww && host.startsWith('www.')) {\n    host = host.slice(4);\n  }\n  if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1' || /^127(?:\\.\\d{1,3}){3}$/u.test(host)) {\n    return '__loopback__';\n  }",
+    replacement: '',
+    description: 'skip www/loopback host canonicalization between bootstrapUrl and coordinatorUrl',
+  },
+
+  // --- sdk/v2/sync.mjs (4A carry-overs) ---
+  {
+    id: 'CO01',
+    file: 'sdk/v2/sync.mjs',
+    suite: 'tests/v2/sync.mjs',
+    target: '  } else if (base > state.treeSize || !equalBytes(state.prefixRoot(base), pin.rootHash)) {',
+    replacement: '  } else if (false) {',
+    description: 'skip pinned prefix consistency check',
+  },
+  {
+    id: 'CO02',
+    file: 'sdk/v2/sync.mjs',
+    suite: 'tests/v2/sync.mjs',
+    target: '  const checkpoint = verifyNote(parseSignedNote(rawCheckpoint), next);',
+    replacement: '  const checkpoint = CheckpointBody.parseBody(parseSignedNote(rawCheckpoint).body);',
+    description: 'skip verifyClientSync checkpoint signature verification',
+  },
+
+  // --- pwa/v2/alarm.mjs ---
+  {
+    id: 'AL01',
+    file: 'pwa/v2/alarm.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '  if (pinStatus === PinPersistenceStatus.Unavailable || pinStatus === PinPersistenceStatus.Retry) {',
+    replacement: '  if (false) {',
+    description: 'ignore strict pin Unavailable/Retry status',
+  },
+  {
+    id: 'AL02',
+    file: 'pwa/v2/alarm.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: "  const isUnwitnessed = config?.anchor?.thresholdK === 0\n    || config?.anchor?.trustMode === WitnessTrustMode.UnwitnessedStatic;",
+    replacement: '  const isUnwitnessed = false;',
+    description: 'suppress k=0 unwitnessed disclosure banner',
+  },
+  {
+    id: 'AL03',
+    file: 'pwa/v2/alarm.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '  if (transportMismatch) {\n    gate = SessionGate.HaltedTransportPolicy;',
+    replacement: '  if (false) {\n    gate = SessionGate.HaltedTransportPolicy;',
+    description: 'ignore transport mismatch instead of halting',
+  },
+  {
+    id: 'AL04',
+    file: 'pwa/v2/alarm.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      gate = SessionGate.HaltedTrustFailure;\n      banners.unshift({\n        kind: UiBannerKind.TrustFailure,',
+    replacement: '      gate = SessionGate.Ready;\n      banners.unshift({\n        kind: UiBannerKind.ServerRefused,',
+    description: 'misclassify trust failure as Ready + ServerRefused warning',
+  },
+  {
+    id: 'AL05',
+    file: 'pwa/v2/alarm.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '  return error instanceof V2HttpError && (error.status === 0 || error.status >= 500);',
+    replacement: '  return error instanceof V2HttpError;',
+    description: 'misclassify 4xx V2HttpError as NetworkOffline instead of ServerRefused (O-S-http5xx)',
+  },
+
+  // --- pwa/v2/rollover.mjs ---
+  {
+    id: 'RL01',
+    file: 'pwa/v2/rollover.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '        if (p.joinedEpoch === epochStr && p.joinSessionId === sessionId) {',
+    replacement: '        if (false) {',
+    description: 'allow join_gate and claim_gate in same session',
+  },
+  {
+    id: 'RL02',
+    file: 'pwa/v2/rollover.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '        if (p.sealObservedEpoch === epochStr && p.sealObservedSessionId === sessionId) {',
+    replacement: '        if (false) {',
+    description: 'allow claim_gate in same open where EnrollmentSeal was observed',
+  },
+  {
+    id: 'RL03',
+    file: 'pwa/v2/rollover.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      if (sameOpenOtherSlot) {\n        throw new Error(\'Multi-Handle Separation: slot 0 and slot 1 claims require separate app-opens\');\n      }',
+    replacement: '      if (false) {}',
+    description: 'bypass Multi-Handle Separation between slot 0 and slot 1',
+  },
+  {
+    id: 'RL04',
+    file: 'pwa/v2/rollover.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      const emergencyOverride = mode === RolloverMode.EmergencyZeroLead && isZeroLeadEpoch;',
+    replacement: '      const emergencyOverride = mode === RolloverMode.EmergencyZeroLead;',
+    description: 'allow EmergencyZeroLead override on non-zero-lead epoch',
+  },
+  {
+    id: 'RL05',
+    file: 'pwa/v2/rollover.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    if (!tick || p.completedTicks.includes(tick.tickId)) {',
+    replacement: '    if (!tick) {',
+    description: 're-fetch wraps even when tick already completed',
+  },
+  {
+    id: 'RL06',
+    file: 'pwa/v2/rollover.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      if (current + peerWrapCount > MAX_WRAPS_PER_OPEN) {',
+    replacement: '      if (false) {',
+    description: 'bypass MAX_WRAPS_PER_OPEN peer wrap cap',
+  },
+  {
+    id: 'RL07',
+    file: 'pwa/v2/rollover.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: "      if (p.joinedEpoch === epochStr) {\n        throw new Error('Rollover join already recorded for target epoch');\n      }",
+    replacement: '      if (false) {}',
+    description: 'allow re-joining the same epoch (O-PW02a)',
+  },
+  {
+    id: 'RL08',
+    file: 'pwa/v2/rollover.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '  if (enrollmentStatus === EnrollmentStatus.NotEnrolled) {\n    if (p.joinedEpoch === epochStr) {',
+    replacement: '  if (enrollmentStatus === EnrollmentStatus.NotEnrolled) {\n    if (false) {',
+    description: 'planner re-joins while NotEnrolled after join recorded (O-PW02b)',
+  },
+  {
+    id: 'RL09',
+    file: 'pwa/v2/rollover.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      if (p.claimedSlots[`${epochStr}:${slotStr}`]) {',
+    replacement: '      if (false) {',
+    description: 'allow duplicate claim of the same epoch/slot (O-S-claimedslot)',
+  },
+
+  // --- pwa/v2/storage.mjs ---
+  {
+    id: 'ST01',
+    file: 'pwa/v2/storage.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '  if (current !== previous) return PinPersistenceStatus.Retry;',
+    replacement: '',
+    description: 'memory CAS update overwrites without comparing previous value',
+  },
+  {
+    id: 'ST02',
+    file: 'pwa/v2/storage.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: "    if (tx.durability !== 'strict') {",
+    replacement: '    if (false) {',
+    description: 'IndexedDB store accepts non-strict durability',
+  },
+  {
+    id: 'ST03',
+    file: 'pwa/v2/storage.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      if ((request.result ?? null) !== previous) {',
+    replacement: '      if (false) {',
+    description: 'IDB CAS overwrites without checking previous value (F-ST-idbcas)',
+  },
+  {
+    id: 'ST04',
+    file: 'pwa/v2/storage.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    tx.onabort = () => resolve(PinPersistenceStatus.Unavailable);',
+    replacement: '    tx.onabort = () => resolve(PinPersistenceStatus.Saved);',
+    description: 'IDB aborted transaction reports Saved (F-ST-idbabort)',
+  },
+
+  // --- pwa/v2/session.mjs ---
+  {
+    id: 'SE01',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '  const config = isParsedV2Config(rawConfig) ? rawConfig : parseV2CommunityConfig(rawConfig);',
+    replacement: '  const config = rawConfig;',
+    description: 'skip config validation on unbranded rawConfig',
+  },
+  {
+    id: 'SE02',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    } else if (rawBinding !== expectedBinding && !allowReonboard) {',
+    replacement: '    } else if (false) {',
+    description: 'allow switching deploymentId/genesis/origin on same origin without alarm',
+  },
+  {
+    id: 'SE03',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '  const needsStaticCheck = config.anchor.thresholdK === 0 || pin === null || fOrOriginChanged;',
+    replacement: '  const needsStaticCheck = false;',
+    description: 'skip static bootstrap.json fetch at k=0 / pinless boot',
+  },
+  {
+    id: 'SE04',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    await store.saveAlarm(ORIGIN_ALARM_KEY, prevRaw, encoded);',
+    replacement: '',
+    description: 'drop origin-wide alarm persistence across reloads',
+  },
+  {
+    id: 'SE05',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '  } else if (!storedAlarm && !transportMismatch && pinStatus === PinPersistenceStatus.Saved) {',
+    replacement: '  } else if (!transportMismatch && pinStatus === PinPersistenceStatus.Saved) {',
+    description: 'continue syncing at boot even when persisted alarm exists',
+  },
+  {
+    id: 'SE06',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      if (res.state.transportMode !== V2TransportMode.Direct) {\n        transportMismatch = { required: res.state.transportMode, actual: V2TransportMode.Direct };\n      }\n      const saved = await persistMonotonicPin({',
+    replacement: '      if (false) {}\n      const saved = await persistMonotonicPin({',
+    description: 'ignore Ohttp/Tor transport policy mismatch after boot sync',
+  },
+  {
+    id: 'SE07',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    if (concurrentPin.treeSize > workingPin.treeSize) {',
+    replacement: '    if (false) {',
+    description: 'raise false compromise alarm on benign concurrent pin advance',
+  },
+  {
+    id: 'SE08',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      await this.recordClaim(targetEpoch, slot, { modeOverride, isZeroLeadEpoch, nowSec: options.nowSec });',
+    replacement: '',
+    description: 'claimPersona skips recordClaim separation & serialization gate',
+  },
+  {
+    id: 'SE09',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '  const preflightRequiredTransport = config.transport !== V2TransportMode.Direct\n    ? config.transport\n    : config.genesis.transport_mode;',
+    replacement: '  const preflightRequiredTransport = V2TransportMode.Direct;',
+    description: 'skip pre-flight Ohttp/Tor transport check before network requests',
+  },
+  {
+    id: 'SE10',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '  const effectiveOpenId = lease.openId;',
+    replacement: '  const effectiveOpenId = sessionId;',
+    description: 'ignore shared cross-tab appOpenLeases openId',
+  },
+  {
+    id: 'SE11',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      const count = Array.isArray(options.claimSeqs)\n        ? options.claimSeqs.length',
+    replacement: '      const count = Array.isArray(options.claimSeqs)\n        ? 1',
+    description: 'uploadMemberWrapBatch undercounts peer wraps as 1 instead of claimSeqs.length',
+  },
+  {
+    id: 'SE12',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '        const sameTick = current.wrapProgress\n          && current.wrapProgress.tickId === tickId\n          && current.wrapProgress.totalPages === totalPages;',
+    replacement: '        const sameTick = Boolean(current.wrapProgress);',
+    description: 'recordWrapPageProgress carries pages across ticks (O-PW03a)',
+  },
+  {
+    id: 'SE13',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      const resumed = progress.wrapProgress && progress.wrapProgress.tickId === tickId\n        ? structuredClone(progress.wrapProgress)\n        : options.progress;',
+    replacement: '      const resumed = progress.wrapProgress\n        ? structuredClone(progress.wrapProgress)\n        : options.progress;',
+    description: 'fetchWrapForClaim resumes progress from a different tickId (O-PW03b)',
+  },
+  {
+    id: 'SE14',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      } catch (err) {\n        syncError = err;\n        if (err instanceof V2AuditAlarm) {\n          await recordAuditAlarm(err);\n        }\n      }',
+    replacement: '      } catch (err) {\n        syncError = err;\n      }',
+    description: 'mid-session sync() swallows V2AuditAlarm without persisting (O-PW07)',
+  },
+  {
+    id: 'SE15',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    } else {\n      workingPin = verifyClientSync(concurrentPin, {\n        state: workingResult.state,\n        rawCheckpoint: workingResult.rawCheckpoint,\n        anchor,\n        nowSecs: nowSec,\n        bootstrapSth,\n      });\n      expectedPrev = concurrentText;\n    }',
+    replacement: '    } else {\n      expectedPrev = concurrentText;\n    }',
+    description: 'older concurrent pin accepted without verifyClientSync (O-PW09)',
+  },
+  {
+    id: 'SE16',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '            persistedAlarm: storedAlarm,\n            pinStatus: PinPersistenceStatus.Unavailable,',
+    replacement: '            persistedAlarm: storedAlarm,\n            pinStatus,',
+    description: 'progress save Unavailable status ignored (O-PW10)',
+  },
+  {
+    id: 'SE17',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    async recordWrapPageProgress({ tickId, pageIndex, totalPages, records = [], nowSec: actionNowSec }) {\n      requireReady();',
+    replacement: '    async recordWrapPageProgress({ tickId, pageIndex, totalPages, records = [], nowSec: actionNowSec }) {',
+    description: 'recordWrapPageProgress missing requireReady() gate (O-S-wrapready)',
+  },
+  {
+    id: 'SE18',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    postContent(kind, options) {\n      requireReady();',
+    replacement: '    postContent(kind, options) {',
+    description: 'postContent missing requireReady() gate (O-S-postready)',
+  },
+  {
+    id: 'SE19',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '        const baseCount = current.peerWrapEpoch === epochStr && current.peerWrapSessionId === effectiveOpenId\n          ? current.peerWrapsInSession\n          : 0;',
+    replacement: '        const baseCount = 0;',
+    description: 'peer wrap counter does not accumulate in session (O-S-peerepoch)',
+  },
+  {
+    id: 'SE20',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    storedPinText = await store.readPin(config.deploymentId);\n    pin = loadStrictPin(storedPinText);\n    const fOrOriginChanged = pin !== null && (\n      pin.origin !== anchor.origin\n      || !equalBytes(pin.coordPk, anchor.coordPk)\n    );',
+    replacement: '    storedPinText = await store.readPin(config.deploymentId);\n    pin = loadStrictPin(storedPinText);\n    const fOrOriginChanged = false;',
+    description: 'F/origin rotation does not force static bootstrap.json refetch (F-SE-fchange)',
+  },
+  {
+    id: 'SE21',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: "  if (!bundle || typeof bundle.signed_checkpoint !== 'string') {\n    throw new Error('Static bootstrap.json missing signed_checkpoint');\n  }",
+    replacement: '  if (false) {}',
+    description: 'malformed static bootstrap.json accepted (F-SE-bundle)',
+  },
+  {
+    id: 'SE22',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: "      if (status !== PinPersistenceStatus.Saved) {\n        throw new Error('Could not clear persisted alarm');\n      }",
+    replacement: '      if (false) {}',
+    description: 'alarm reset proceeds when clearAlarm fails (F-SE-ackclear)',
+  },
+  {
+    id: 'SE23',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      if (!equalBytes(concurrentPin.rootHash, workingPin.rootHash)) {',
+    replacement: '      if (false) {',
+    description: 'same-size divergent concurrent pin silently accepted (F-SE-samesize)',
+  },
+  {
+    id: 'SE24',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    publishPersonaName(options) {\n      requireReady();',
+    replacement: '    publishPersonaName(options) {',
+    description: 'publishPersonaName missing requireReady() gate',
+  },
+  {
+    id: 'SE25',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      if (currentBinding !== null && currentBinding !== expectedBinding) {',
+    replacement: '      if (false) {',
+    description: 'sync() skips origin binding re-check after alarm acknowledgment',
+  },
+  {
+    id: 'SE26',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '    && nowSec + maxBackwardSkewSecs >= existing.lastActiveAtSec',
+    replacement: '    && true',
+    description: 'allow unbounded backward clock skew to extend stale open lease',
+  },
+  {
+    id: 'SE27',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '          lastActiveAtSec: Math.max(existing?.lastActiveAtSec ?? 0, atSec),',
+    replacement: '          lastActiveAtSec: existing?.lastActiveAtSec ?? 0,',
+    description: 'heartbeatOpenLease fails to advance lastActiveAtSec across active tabs',
+  },
+  {
+    id: 'SE28',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '          delete nextSlots[claimKey];',
+    replacement: '',
+    description: 'failed claimPersona leaves slot reservation burned for the epoch',
+  },
+  {
+    id: 'SE29',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '      await this.recordJoin(targetEpoch, { nowSec: options.nowSec });',
+    replacement: '',
+    description: 'joinEpoch skips recording rollover join progress',
+  },
+  {
+    id: 'SE30',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '          return { ...current, joinedEpoch: null, joinSessionId: null };',
+    replacement: '          return current;',
+    description: 'failed joinEpoch leaves join progress burned',
+  },
+  {
+    id: 'SE31',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '        if (res.state.transportMode !== V2TransportMode.Direct) {\n          transportMismatch = { required: res.state.transportMode, actual: V2TransportMode.Direct };\n        }\n        const saved = await persistMonotonicPin({',
+    replacement: '        if (false) {}\n        const saved = await persistMonotonicPin({',
+    description: 'mid-session sync() ignores SetTransport(Ohttp) policy transition',
+  },
+  {
+    id: 'SE32',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: '        if (current.sealObservedEpoch === epochStr) return current;',
+    replacement: '        if (false) return current;',
+    description: 'recordSealObserved overwrites original observation open across reloads',
+  },
+  {
+    id: 'SE33',
+    file: 'pwa/v2/session.mjs',
+    suite: 'tests/v2/pwa_session.mjs',
+    target: "      if (count < 1) {\n        throw new Error('Member batch must contain one to three wraps');\n      }",
+    replacement: '      if (false) {}',
+    description: 'uploadMemberWrapBatch skips <1 wrap check before recording peer wraps',
+  },
+];
+
+function createWorkspace() {
+  const dir = mkdtempSync(join(os.tmpdir(), 'proxeny-mut-'));
+  for (const rel of ['package.json', 'sdk', 'scripts', 'tests', 'interop', 'stewards', 'pwa']) {
+    cpSync(join(root, rel), join(dir, rel), {
+      recursive: true,
+      filter: src => {
+        const sub = src.slice(root.length).replaceAll('\\', '/');
+        if (sub.startsWith('pwa/dist') || sub.startsWith('pwa/artifacts') || sub.startsWith('stewards/dist') || sub.startsWith('tests/.e2e-')) {
+          return false;
+        }
+        return true;
+      },
+    });
+  }
+  symlinkSync(join(root, 'node_modules'), join(dir, 'node_modules'), 'dir');
+  if (existsSync(join(root, 'pwa/artifacts'))) {
+    symlinkSync(join(root, 'pwa/artifacts'), join(dir, 'pwa/artifacts'), 'dir');
+  }
+  if (existsSync(join(root, 'circuits'))) {
+    symlinkSync(join(root, 'circuits'), join(dir, 'circuits'), 'dir');
+  }
+  return dir;
+}
+
+function checkSyntax(filePath) {
+  if (!filePath.endsWith('.js') && !filePath.endsWith('.mjs')) return { ok: true, error: '' };
+  if (filePath.endsWith('/pwa/sw.js') || filePath.endsWith('\\pwa\\sw.js')) {
+    try {
+      const rendered = readFileSync(filePath, 'utf8')
+        .replace('/* SHELL_ENTRIES */', '{}')
+        .replace('/* ZK_ENTRIES */', '{}');
+      new vm.Script(rendered, { filename: filePath });
+      return { ok: true, error: '' };
+    } catch (err) {
+      return { ok: false, error: err?.stack || String(err) };
+    }
+  }
+  const res = spawnSync(process.execPath, ['--check', filePath], { encoding: 'utf8' });
+  return { ok: res.status === 0, error: (res.stderr || res.stdout || '').trim() };
+}
+
+function isAssertionKill(code, output) {
+  if (code === 0) return false;
+  const hasPass = /\bpass [1-9]\d*/iu.test(output) || /^\s*✔ /mu.test(output);
+  const hasFail = /\bfail [1-9]\d*/iu.test(output) || /^\s*✖ /mu.test(output)
+    || /AssertionError|ERR_ASSERTION/u.test(output) || /^not ok \d+/mu.test(output);
+  const loadCrash = /ERR_MODULE_NOT_FOUND|SyntaxError|Cannot find package/u.test(output) && !hasPass && !hasFail;
+  return hasFail && !loadCrash;
+}
+
+function runSuite(cwd, suite, extraEnv = {}) {
+  return new Promise(resolveRun => {
+    const child = spawn(process.execPath, ['--experimental-test-module-mocks', '--test', suite], {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...extraEnv },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolveRun({ code: 124, stdout, stderr: stderr + '\nTimeout' });
+    }, 120_000);
+    child.on('exit', code => {
+      clearTimeout(timer);
+      resolveRun({ code: code ?? 1, stdout, stderr });
+    });
+  });
+}
+
+async function main() {
+  const filter = new Set(process.argv.slice(2));
+  const selected = filter.size > 0 ? MUTANTS.filter(m => filter.has(m.id)) : MUTANTS;
+  if (selected.length === 0) {
+    console.error('No mutants matched filter:', [...filter].join(', '));
+    process.exitCode = 1;
+    return;
+  }
+
+  // Group by file/suite order and run across worker temp copies so real repo files are never touched.
+  const workerCount = Math.min(4, Math.max(1, Math.min(os.cpus().length, Math.ceil(selected.length / 4))));
+  const workspaces = Array.from({ length: workerCount }, () => createWorkspace());
+  let cursor = 0;
+  const results = new Array(selected.length);
+
+  try {
+    // Baseline verification: fail loudly if any suite fails unmutated or executes zero tests.
+    const uniqueSuites = [...new Set(selected.map(m => m.suite))];
+    for (const suite of uniqueSuites) {
+      const base = await runSuite(workspaces[0], suite);
+      const output = base.stdout + '\n' + base.stderr;
+      const passedTests = /\bpass [1-9]\d*/iu.test(output) || /^\s*✔ /mu.test(output);
+      if (base.code !== 0 || !passedTests) {
+        console.error(`Baseline verification failed for ${suite} (code=${base.code}):\n${output}`);
+        process.exitCode = 1;
+        return;
+      }
+    }
+
+    async function worker(workDir) {
+      while (true) {
+        const index = cursor++;
+        if (index >= selected.length) return;
+        const mutant = selected[index];
+        const filePath = resolve(workDir, mutant.file);
+        const orig = readFileSync(filePath, 'utf8');
+        const parts = orig.split(mutant.target);
+        if (parts.length !== 2) {
+          results[index] = { ...mutant, status: 'NOAPPLY', count: parts.length - 1 };
+          console.log(`${mutant.id} NOAPPLY (${parts.length - 1} matches) -- ${mutant.description}`);
+          continue;
+        }
+        writeFileSync(filePath, parts[0] + mutant.replacement + parts[1]);
+        let status = 'SURVIVED';
+        let detail = '';
+        try {
+          const syntax = checkSyntax(filePath);
+          if (!syntax.ok) {
+            status = 'SYNTAX_ERROR';
+            detail = syntax.error;
+          } else {
+            const extraEnv = mutant.file === 'pwa/index.html' ? {} : { PROXENY_SKIP_CHROME_PROBE: '1' };
+            const run = await runSuite(workDir, mutant.suite, extraEnv);
+            const output = run.stdout + '\n' + run.stderr;
+            if (isAssertionKill(run.code, output)) {
+              status = 'KILLED';
+            } else if (run.code !== 0) {
+              status = 'ERROR';
+              detail = output.slice(0, 400);
+            }
+          }
+        } finally {
+          writeFileSync(filePath, orig);
+        }
+        results[index] = { ...mutant, status, detail };
+        console.log(`${mutant.id} ${status} -- ${mutant.description}`);
+      }
+    }
+
+    await Promise.all(workspaces.map(workDir => worker(workDir)));
+  } finally {
+    for (const workDir of workspaces) {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+
+  const badStatuses = results.filter(r => r.status !== 'KILLED');
+  const countOf = status => results.filter(r => r.status === status).length;
+  console.log(`\nMutation summary: ${results.length} run, ${countOf('KILLED')} KILLED, ${countOf('SURVIVED')} SURVIVED, ${countOf('NOAPPLY')} NOAPPLY, ${countOf('SYNTAX_ERROR')} SYNTAX_ERROR, ${countOf('ERROR')} ERROR`);
+  if (badStatuses.length > 0) {
+    for (const bad of badStatuses) {
+      console.error(`  FAIL ${bad.id} (${bad.status}): ${bad.file} -- ${bad.description}`);
+      if (bad.detail) console.error('   ', bad.detail);
+    }
+    process.exitCode = 1;
+  }
+}
+
+await main();

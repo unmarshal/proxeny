@@ -1,6 +1,8 @@
 use super::*;
 use proxeny_core::v2::{
-    crypto::verify_ed25519_strict_value, payloads::GatewayConfigPayload, tlog::CheckpointBody,
+    crypto::verify_ed25519_strict_value,
+    payloads::{GatewayConfigPayload, operator_control_statement},
+    tlog::CheckpointBody,
     types::AuthSeq,
 };
 use serde_json::json;
@@ -26,13 +28,7 @@ impl OperatorAction {
             Self::Activate(epoch) => json!(["activate", epoch]),
             Self::Seal(epoch) => json!(["seal", epoch]),
         };
-        json!([
-            "proxeny-operator-control-v2",
-            id,
-            head.tree_size.to_string(),
-            head.root_hash,
-            operation
-        ])
+        operator_control_statement(id, head.tree_size, head.root_hash, &operation)
     }
 }
 

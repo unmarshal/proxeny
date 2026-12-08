@@ -2994,6 +2994,23 @@ pub fn verify_mod_accept(
     Ok(keys)
 }
 
+/// Canonical preimage value signed for v2 Coordinator operator controls.
+#[must_use]
+pub fn operator_control_statement(
+    deployment_id: &DeploymentId,
+    tree_size: u64,
+    root_hash: Sha256Digest,
+    operation: &Value,
+) -> Value {
+    json!([
+        "proxeny-operator-control-v2",
+        deployment_id.as_str(),
+        tree_size.to_string(),
+        root_hash,
+        operation
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

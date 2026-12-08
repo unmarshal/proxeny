@@ -19,6 +19,15 @@ const prove = overrides => v.proveSemaphoreMember({ ...semaphore, artifacts: { [
 test('custom artifact source requires a digest before proving', async () => {
   await assert.rejects(prove({ zkey: { source: new Uint8Array() } }), { message: 'Missing pinned artifact sha256 digest' });
 });
+test('non-default artifact digest is rejected even when matching substitute bytes', async () => {
+  const dummy = Uint8Array.from([1, 2, 3, 4]);
+  const dummyDigest = v.digest(dummy);
+  assert.notEqual(dummyDigest, pins.zkey);
+  await assert.rejects(
+    prove({ zkey: { source: dummy, sha256: dummyDigest } }),
+    { message: 'Artifact digest differs from pinned SDK manifest' },
+  );
+});
 test('a different zkey byte stream with the same exported verification key fails its pin', async () => {
   const original = await readFile(join(process.env.PROXENY_ZK_ARTIFACTS ?? 'pwa/artifacts', name + '.zkey'));
   // Trailing bytes leave all the verification-key sections intact. Both streams stay in memory.

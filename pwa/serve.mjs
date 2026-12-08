@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { announce, demand, listen, sendFile } from '../sdk/http.mjs';
-import { parseCommunityConfig } from '../sdk/config.mjs';
+import { parseAnyCommunityConfig } from '../sdk/v2/config.mjs';
 import { validateThemeAssetPath } from '../scripts/theme.mjs';
 
 const staticTypes = new Map([
@@ -10,8 +10,19 @@ const staticTypes = new Map([
   ['member.js', 'text/javascript; charset=utf-8'], ['community.json', 'application/json; charset=utf-8'],
   ['sw.js', 'text/javascript; charset=utf-8'], ['manifest.webmanifest', 'application/manifest+json'],
   ['icon-192.png', 'image/png'], ['icon-512.png', 'image/png'],
-  ['artifacts/semaphore-16.wasm', 'application/wasm'], ['artifacts/semaphore-16.zkey', 'application/octet-stream'],
 ]);
+
+function registerArtifactTypes(types, artifactDir) {
+  if (!existsSync(artifactDir)) return;
+  for (const entry of readdirSync(artifactDir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    if (!/^[a-z0-9_-]+(?:-[0-9a-f]{16})?\.(?:wasm|zkey)$/u.test(entry.name)) continue;
+    types.set(
+      'artifacts/' + entry.name,
+      entry.name.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream',
+    );
+  }
+}
 
 function registerThemeTypes(types, themeDir, relativeDir = '') {
   if (!existsSync(themeDir)) return;
@@ -33,8 +44,12 @@ export async function startPwa({
 } = {}) {
   demand(existsSync(join(dist, 'index.html')), 'Build the PWA with node scripts/build.mjs');
   const types = new Map(staticTypes);
+  registerArtifactTypes(types, join(dist, 'artifacts'));
   registerThemeTypes(types, join(dist, 'theme'));
-  const { branding } = parseCommunityConfig(JSON.parse(readFileSync(join(dist, 'community.json'), 'utf8')));
+  if (existsSync(join(dist, 'bootstrap.json'))) {
+    types.set('bootstrap.json', 'application/json; charset=utf-8');
+  }
+  const { config: { branding } } = parseAnyCommunityConfig(JSON.parse(readFileSync(join(dist, 'community.json'), 'utf8')));
   const imageTypes = { svg: 'image/svg+xml', png: 'image/png', ico: 'image/x-icon', webp: 'image/webp', jpg: 'image/jpeg', jpeg: 'image/jpeg' };
   for (const path of [branding.favicon, branding.image].filter(Boolean)) {
     types.set(path.slice(2), imageTypes[path.split('.').at(-1).toLowerCase()]);

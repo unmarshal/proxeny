@@ -27,7 +27,8 @@ let
           lib.hasPrefix "crates/proxeny-core/fixtures/" relative
           || lib.hasPrefix "crates/proxeny-coordinator/tests/fixtures/" relative
           || relative == "crates/proxeny-coordinator/src/v2/service/tests/proofs.json"
-          || relative == "interop/v2/vectors.json";
+          || relative == "interop/v2/vectors.json"
+          || relative == "interop/v2/wire-vectors.json";
         schema =
           lib.hasPrefix "crates/proxeny-coordinator/src/storage/" relative
           || lib.hasPrefix "crates/proxeny-coordinator/src/v2/storage/" relative;

@@ -292,6 +292,10 @@ impl Mldsa65SigningKey {
     pub fn sign_value(&self, value: &Value, rnd: &[u8; 32]) -> Result<String, Rejection> {
         mldsa65_sign_value(&self.secret, value, rnd)
     }
+
+    pub fn sign_v2_value(&self, value: &Value, rnd: &[u8; 32]) -> Result<String, Rejection> {
+        mldsa65_sign_v2_value(&self.secret, value, rnd)
+    }
 }
 
 pub fn valid_mldsa65_public_key(key: &str) -> bool {
@@ -306,6 +310,17 @@ pub fn mldsa65_sign_value(
 ) -> Result<String, Rejection> {
     let sig = key
         .try_sign_with_seed(rnd, &canonical(value), b"")
+        .map_err(|_| Rejection::new(500, "ML-DSA-65 signing failed"))?;
+    Ok(hex::encode(sig))
+}
+
+pub fn mldsa65_sign_v2_value(
+    key: &ml_dsa_65::PrivateKey,
+    value: &Value,
+    rnd: &[u8; 32],
+) -> Result<String, Rejection> {
+    let sig = key
+        .try_sign_with_seed(rnd, &canonical_v2(value), b"")
         .map_err(|_| Rejection::new(500, "ML-DSA-65 signing failed"))?;
     Ok(hex::encode(sig))
 }

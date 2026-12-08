@@ -384,4 +384,5 @@ try {
 } finally {
   await curve.terminate();
 }
+await import('./check-wire.mjs');
 console.log('v2 interop passed');

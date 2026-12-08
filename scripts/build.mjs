@@ -3,15 +3,114 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseCommunityConfig } from '../sdk/config.mjs';
+import { ArtifactKind, contentAddressedArtifactPath, parseAnyCommunityConfig, ProtocolVersion } from '../sdk/v2/config.mjs';
+import { DEFAULT_ARTIFACT_MANIFEST } from '../sdk/v2/prover.mjs';
 import { renderServiceWorker, validateThemeAssetPath, validateThemeCss } from './theme.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const staticFiles = ['index.html', 'style.css', 'community.json', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
-const artifacts = {
-  'semaphore-16.wasm': '06df31461d17db86897fc234f0e6e5f5e2f6add1b8c821b5c6ae75030b3e0d7c',
-  'semaphore-16.zkey': '948763c7315a337b7722c0344a28af4be66fbbc618474d6dbe9036e799d1a3b5',
-};
+const sha256Hex = bytes => createHash('sha256').update(bytes).digest('hex');
+
+const SHELL_CONTENT_TYPES = new Map([
+  ['index.html', 'text/html; charset=utf-8'],
+  ['style.css', 'text/css; charset=utf-8'],
+  ['member.js', 'text/javascript; charset=utf-8'],
+  ['manifest.webmanifest', 'application/manifest+json'],
+  ['icon-192.png', 'image/png'],
+  ['icon-512.png', 'image/png'],
+  ['.svg', 'image/svg+xml'],
+  ['.png', 'image/png'],
+  ['.ico', 'image/x-icon'],
+  ['.webp', 'image/webp'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+]);
+
+function shellContentType(relPath, themeMimeByPath) {
+  if (themeMimeByPath.has(relPath)) return themeMimeByPath.get(relPath);
+  if (SHELL_CONTENT_TYPES.has(relPath)) return SHELL_CONTENT_TYPES.get(relPath);
+  const dot = relPath.lastIndexOf('.');
+  if (dot >= 0 && SHELL_CONTENT_TYPES.has(relPath.slice(dot).toLowerCase())) {
+    return SHELL_CONTENT_TYPES.get(relPath.slice(dot).toLowerCase());
+  }
+  throw new Error('Unknown Content-Type for shell asset: ' + relPath);
+}
+
+function findV2CircuitFile(dir, circuit, kind) {
+  const candidates = kind === 'wasm'
+    ? [resolve(dir, circuit + '_js', circuit + '.wasm'), resolve(dir, circuit + '.wasm')]
+    : [resolve(dir, circuit + '.zkey')];
+  return candidates.find(candidate => existsSync(candidate));
+}
+
+async function resolveSemaphoreArtifacts({ artifactDirectory, pwaDir, includeLegacyPath, zkEntries }) {
+  for (const kind of ['wasm', 'zkey']) {
+    const legacyFile = `semaphore-16.${kind}`;
+    // Always verify against the immutable SDK-pinned DEFAULT_ARTIFACT_MANIFEST.
+    const expected = DEFAULT_ARTIFACT_MANIFEST['semaphore-16'][kind];
+    const cached = resolve(artifactDirectory ?? resolve(root, 'pwa/artifacts'), legacyFile);
+    let bytes;
+    if (artifactDirectory !== undefined || existsSync(cached)) {
+      bytes = readFileSync(cached);
+    } else {
+      const response = await fetch('https://snark-artifacts.pse.dev/semaphore/4.13.0/' + legacyFile);
+      if (!response.ok) throw new Error('Artifact download failed for ' + legacyFile);
+      bytes = new Uint8Array(await response.arrayBuffer());
+    }
+    if (sha256Hex(bytes) !== expected) throw new Error('Artifact SHA-256 mismatch for ' + legacyFile);
+    if (artifactDirectory === undefined && !existsSync(cached)) {
+      mkdirSync(resolve(root, 'pwa/artifacts'), { recursive: true });
+      writeFileSync(cached, bytes);
+    }
+    const contentType = kind === 'wasm' ? 'application/wasm' : 'application/octet-stream';
+    if (includeLegacyPath) {
+      writeFileSync(resolve(pwaDir, 'artifacts', legacyFile), bytes);
+      zkEntries['./artifacts/' + legacyFile] = { sha256: expected, contentType };
+    }
+
+    const pinnedRel = contentAddressedArtifactPath(
+      'semaphore-16',
+      kind === 'wasm' ? ArtifactKind.Wasm : ArtifactKind.Zkey,
+      expected,
+    );
+    const pinnedDest = resolve(pwaDir, pinnedRel.slice(2));
+    mkdirSync(dirname(pinnedDest), { recursive: true });
+    writeFileSync(pinnedDest, bytes);
+    zkEntries[pinnedRel] = { sha256: expected, contentType };
+  }
+}
+
+function stageV2Circuits({ v2CircuitsDir, pwaDir, required, zkEntries }) {
+  for (const circuit of ['join_gate', 'claim_gate', 'ban_chunk_gate']) {
+    for (const kind of ['wasm', 'zkey']) {
+      // Always verify against the immutable SDK-pinned DEFAULT_ARTIFACT_MANIFEST.
+      const expected = DEFAULT_ARTIFACT_MANIFEST[circuit][kind];
+      const source = v2CircuitsDir ? findV2CircuitFile(v2CircuitsDir, circuit, kind) : undefined;
+      if (!source) {
+        if (required) {
+          throw new Error(`Missing required v2 circuit artifact ${circuit}.${kind} in ${v2CircuitsDir ?? 'unset'}`);
+        }
+        continue;
+      }
+      const bytes = readFileSync(source);
+      if (sha256Hex(bytes) !== expected) {
+        throw new Error(`Artifact SHA-256 mismatch for ${circuit}.${kind}`);
+      }
+      const pinnedRel = contentAddressedArtifactPath(
+        circuit,
+        kind === 'wasm' ? ArtifactKind.Wasm : ArtifactKind.Zkey,
+        expected,
+      );
+      const dest = resolve(pwaDir, pinnedRel.slice(2));
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, bytes);
+      zkEntries[pinnedRel] = {
+        sha256: expected,
+        contentType: kind === 'wasm' ? 'application/wasm' : 'application/octet-stream',
+      };
+    }
+  }
+}
 
 function escapeHtml(value) {
   return String(value)
@@ -109,27 +208,11 @@ export async function build({
   pwaDir = resolve(root, 'pwa/dist'),
   themeDir = process.env.PROXENY_THEME_DIR ?? resolve(root, 'pwa/theme'),
   communityJsonPath = process.env.PROXENY_COMMUNITY_JSON,
+  v2CircuitsDir = process.env.PROXENY_V2_CIRCUITS ?? resolve(root, 'circuits/build'),
 } = {}) {
   mkdirSync(pwaDir, { recursive: true });
   mkdirSync(resolve(pwaDir, 'artifacts'), { recursive: true });
   const artifactDirectory = process.env.PROXENY_ZK_ARTIFACTS;
-  for (const [file, expected] of Object.entries(artifacts)) {
-    const cached = resolve(artifactDirectory ?? resolve(root, 'pwa/artifacts'), file);
-    let bytes;
-    if (artifactDirectory !== undefined || existsSync(cached)) {
-      bytes = readFileSync(cached);
-    } else {
-      const response = await fetch('https://snark-artifacts.pse.dev/semaphore/4.13.0/' + file);
-      if (!response.ok) throw new Error('Artifact download failed for ' + file);
-      bytes = new Uint8Array(await response.arrayBuffer());
-    }
-    if (createHash('sha256').update(bytes).digest('hex') !== expected) throw new Error('Artifact SHA-256 mismatch for ' + file);
-    if (artifactDirectory === undefined && !existsSync(cached)) {
-      mkdirSync(resolve(root, 'pwa/artifacts'), { recursive: true });
-      writeFileSync(cached, bytes);
-    }
-    writeFileSync(resolve(pwaDir, 'artifacts', file), bytes);
-  }
   for (const file of staticFiles) {
     const destination = resolve(pwaDir, file);
     if (file === 'community.json' && communityJsonPath) {
@@ -139,7 +222,21 @@ export async function build({
       writeFileSync(destination, readFileSync(resolve(root, 'pwa', file)));
     }
   }
-  const { communityName, branding } = parseCommunityConfig(JSON.parse(readFileSync(resolve(pwaDir, 'community.json'), 'utf8')));
+  const { version, config } = parseAnyCommunityConfig(JSON.parse(readFileSync(resolve(pwaDir, 'community.json'), 'utf8')));
+  const { communityName, branding } = config;
+  const zkEntries = {};
+  await resolveSemaphoreArtifacts({
+    artifactDirectory,
+    pwaDir,
+    includeLegacyPath: version === ProtocolVersion.V1,
+    zkEntries,
+  });
+  stageV2Circuits({
+    v2CircuitsDir,
+    pwaDir,
+    required: version === ProtocolVersion.V2,
+    zkEntries,
+  });
   const indexPath = resolve(pwaDir, 'index.html');
   const manifestPath = resolve(pwaDir, 'manifest.webmanifest');
   const brandedChrome = applyBrandingToChrome({
@@ -151,24 +248,31 @@ export async function build({
   writeFileSync(manifestPath, brandedChrome.manifestText);
 
   const brandingRoot = communityJsonPath ? dirname(communityJsonPath) : resolve(root, 'pwa');
+  const brandingShellFiles = [];
   for (const file of new Set([branding.favicon, branding.image].filter(Boolean))) {
     const candidate = resolve(brandingRoot, file);
     const source = existsSync(candidate) ? candidate : resolve(root, 'pwa', file);
     const destination = resolve(pwaDir, file);
     // Operators may supply branding directly in an existing deployment directory.
-    if (!existsSync(source) && existsSync(destination)) continue;
-    mkdirSync(dirname(destination), { recursive: true });
-    writeFileSync(destination, readFileSync(source));
+    if (!existsSync(source) && !existsSync(destination)) continue;
+    if (existsSync(source)) {
+      mkdirSync(dirname(destination), { recursive: true });
+      writeFileSync(destination, readFileSync(source));
+    }
+    if (existsSync(destination)) brandingShellFiles.push(file.slice(2));
   }
 
   const themeOutputDir = resolve(pwaDir, 'theme');
   rmSync(themeOutputDir, { recursive: true, force: true });
   const themeFiles = collectThemeFiles(themeDir);
+  const themeMimeByPath = new Map();
   for (const file of themeFiles) {
     const bytes = readFileSync(file.fullPath);
     if (file.path.endsWith('.css')) {
       validateThemeCss(bytes.toString('utf8'));
     }
+    const rel = 'theme/' + file.path;
+    themeMimeByPath.set(rel, file.mimeType);
     const destination = resolve(themeOutputDir, file.path);
     mkdirSync(dirname(destination), { recursive: true });
     writeFileSync(destination, bytes);
@@ -176,7 +280,7 @@ export async function build({
 
   bundle(['pwa/browser.mjs', '--platform', 'browser', '--format', 'esm', '--minify', '--no-codeSplitting', '--file', resolve(pwaDir, 'member.js')]);
 
-  // Derive the service worker cache name from the built shell + theme bytes so upgrades purge old caches.
+  // Derive the service worker cache name and verified asset map from the built bytes.
   const shellHash = createHash('sha256');
   const shellFilePaths = [
     'index.html',
@@ -185,21 +289,33 @@ export async function build({
     'manifest.webmanifest',
     'icon-192.png',
     'icon-512.png',
+    ...brandingShellFiles,
     ...themeFiles.map(file => 'theme/' + file.path),
   ].sort();
+  const shellEntries = {};
+  const shellDigests = {};
   for (const relPath of shellFilePaths) {
+    const bytes = readFileSync(resolve(pwaDir, relPath));
+    const sha256 = sha256Hex(bytes);
+    const contentType = shellContentType(relPath, themeMimeByPath);
     shellHash.update(relPath + '\0');
-    shellHash.update(readFileSync(resolve(pwaDir, relPath)));
+    shellHash.update(bytes);
+    shellEntries['./' + relPath] = { sha256, contentType };
+    shellDigests['./' + relPath] = sha256;
   }
+  shellEntries['./'] = shellEntries['./index.html'];
+  shellDigests['./'] = shellDigests['./index.html'];
+  const zkDigests = Object.fromEntries(Object.entries(zkEntries).map(([k, v]) => [k, v.sha256]));
   const shellName = 'proxeny-shell-' + shellHash.digest('hex').slice(0, 8);
   const swTemplate = readFileSync(resolve(root, 'pwa/sw.js'), 'utf8');
   const swRendered = renderServiceWorker(swTemplate, {
     shellName,
-    extraShellAssets: themeFiles.map(file => './theme/' + file.path),
+    shellEntries,
+    zkEntries,
   });
   writeFileSync(resolve(pwaDir, 'sw.js'), swRendered);
 
-  return { pwaDir };
+  return { pwaDir, shellName, shellEntries, zkEntries, shellDigests, zkDigests };
 }
 export function communityConfig(manifest, coordinatorUrl, directoryUrl) {
   const source = JSON.parse(readFileSync(resolve(root, 'pwa/community.json'), 'utf8'));

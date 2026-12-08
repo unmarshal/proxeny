@@ -118,9 +118,13 @@ async function readArtifact(circuit, kind, source, artifacts, sha256) {
 
 async function artifact(circuit, kind, artifacts) {
   const entry = artifacts?.[circuit]?.[kind];
-  const pin = entry === undefined ? DEFAULT_ARTIFACT_MANIFEST[circuit][kind] : entry?.sha256;
+  const expected = DEFAULT_ARTIFACT_MANIFEST[circuit][kind];
+  const pin = entry === undefined ? expected : entry?.sha256;
   if (typeof pin !== 'string' || !/^[0-9a-f]{64}$/iu.test(pin)) throw new Error('Missing pinned artifact sha256 digest');
   const sha256 = pin.toLowerCase();
+  if (sha256 !== expected) {
+    throw new Error('Artifact digest differs from pinned SDK manifest');
+  }
   if (!verifiedArtifacts.has(sha256)) {
     const source = entry?.source ?? defaultSource(circuit, kind);
     const pending = readArtifact(circuit, kind, source, artifacts, sha256).catch(error => {

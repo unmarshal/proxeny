@@ -155,12 +155,21 @@ in
       node interop/v2/check.mjs
       touch "$out"
     '';
-    v2-sdk-unit = pkgs.runCommand "proxeny-v2-sdk-unit" webInputs ''
-      ${prepareWeb}
-      export PROXENY_REPLAY_FIXTURE=${../crates/proxeny-coordinator/src/v2/service/tests/proofs.json}
-      PROXENY_SKIP_LOCAL_CIRCUITS=1 node tests/v2_sdk_unit.test.mjs
-      touch "$out"
-    '';
+    v2-sdk-unit =
+      pkgs.runCommand "proxeny-v2-sdk-unit"
+        (
+          webInputs
+          // {
+            # tests/v2/sw.mjs binds a loopback listener via pwa/serve.mjs.
+            __darwinAllowLocalNetworking = true;
+          }
+        )
+        ''
+          ${prepareWeb}
+          export PROXENY_REPLAY_FIXTURE=${../crates/proxeny-coordinator/src/v2/service/tests/proofs.json}
+          PROXENY_SKIP_LOCAL_CIRCUITS=1 node tests/v2_sdk_unit.test.mjs
+          touch "$out"
+        '';
     stewards-test =
       pkgs.runCommand "proxeny-stewards-test"
         (

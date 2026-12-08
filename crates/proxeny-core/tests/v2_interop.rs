@@ -1286,3 +1286,647 @@ fn recipient_opens_the_mint_epoch_board_key_with_the_invite_code() {
         .unwrap();
     assert_eq!(hex::encode(board), string(&FIXTURE["inputs"]["boardKey"]));
 }
+
+mod wire_vectors {
+    use super::*;
+    use ed25519_dalek::Signer as _;
+    use serde::Deserialize;
+
+    static WIRE: LazyLock<Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../interop/v2/wire-vectors.json"
+        )))
+        .unwrap()
+    });
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn materialize_spec(spec: &Value) -> Vec<u8> {
+        let prefix = raw(&spec["prefixHex"]);
+        let suffix = raw(&spec["suffixHex"]);
+        let fill_byte = u8::try_from(uint(&spec["fillByte"])).unwrap();
+        let fill_count = usize::try_from(uint(&spec["fillCount"])).unwrap();
+        let mut out = Vec::with_capacity(prefix.len() + fill_count + suffix.len());
+        out.extend_from_slice(&prefix);
+        out.extend(std::iter::repeat_n(fill_byte, fill_count));
+        out.extend_from_slice(&suffix);
+        out
+    }
+
+    static TEST_VKEYS: LazyLock<[PreparedVerifyingKey<Bn254>; 3]> = LazyLock::new(|| {
+        ["join_gate", "claim_gate", "ban_chunk_gate"]
+            .map(|name| g::parse_snarkjs_vkey(&FIXTURE["vkeys"][name]).unwrap())
+    });
+
+    fn verifying_keys() -> state::V2VerifyingKeys<'static> {
+        state::V2VerifyingKeys {
+            join_gate: &TEST_VKEYS[0],
+            claim_gate: &TEST_VKEYS[1],
+            ban_chunk_gate: &TEST_VKEYS[2],
+        }
+    }
+
+    #[test]
+    fn wire_padded_json_pages_and_multi_split_match_js() {
+        let sec = &WIRE["jsonPages"];
+        let items: Vec<String> = serde_json::from_value(sec["items"].clone()).unwrap();
+        let packed = p::pack_padded_json_pages(&items).unwrap();
+        let expected_pages = list(&sec["pages"]);
+        assert_eq!(packed.len(), expected_pages.len());
+        for (i, entry) in expected_pages.iter().enumerate() {
+            assert_eq!(packed[i].len(), p::WRAP_PAGE_BYTES);
+            assert_eq!(sha256_hex(&packed[i]), string(&entry["sha256"]));
+            let unpacked = p::unpack_padded_json_page::<String>(&packed[i]).unwrap();
+            assert_eq!(unpacked.page_index as usize, i);
+            assert_eq!(unpacked.total_pages as usize, expected_pages.len());
+            assert_eq!(unpacked.items, items);
+        }
+        let empty = p::pack_padded_json_pages::<String>(&[]).unwrap();
+        assert_eq!(empty.len(), 1);
+        assert_eq!(sha256_hex(&empty[0]), string(&sec["emptySha256"]));
+
+        // Multi-page split: 10 pages (width transition 9 -> 10) + exact separator boundary.
+        let multi = &WIRE["multiJsonPages"];
+        let spec = &multi["tenPageSpec"];
+        let ten_count = usize::try_from(uint(&spec["itemCount"])).unwrap();
+        let ten_len = usize::try_from(uint(&spec["length"])).unwrap();
+        let ten_char = string(&spec["char"]);
+        let ten_items: Vec<String> = (0..ten_count).map(|_| ten_char.repeat(ten_len)).collect();
+        let ten_packed = p::pack_padded_json_pages(&ten_items).unwrap();
+        let expected_ten = list(&multi["tenPageSha256s"]);
+        assert_eq!(ten_packed.len(), expected_ten.len());
+        for (i, (page, exp)) in ten_packed.iter().zip(expected_ten).enumerate() {
+            assert_eq!(sha256_hex(page), string(exp));
+            let dec = p::unpack_padded_json_page::<String>(page).unwrap();
+            assert_eq!(dec.page_index as usize, i);
+            assert_eq!(dec.total_pages as usize, 10);
+        }
+        let bound = &multi["boundary"];
+        let half_a = usize::try_from(uint(&bound["halfA"])).unwrap();
+        let exact_b = usize::try_from(uint(&bound["exactB"])).unwrap();
+        let split_b = usize::try_from(uint(&bound["splitB"])).unwrap();
+        let fit_packed =
+            p::pack_padded_json_pages(&["a".repeat(half_a), "b".repeat(exact_b)]).unwrap();
+        assert_eq!(
+            fit_packed.len(),
+            usize::try_from(uint(&bound["fitPageCount"])).unwrap()
+        );
+        assert_eq!(sha256_hex(&fit_packed[0]), string(&bound["fitSha256"]));
+        let split_packed =
+            p::pack_padded_json_pages(&["a".repeat(half_a), "b".repeat(split_b)]).unwrap();
+        let exp_split = list(&bound["splitSha256s"]);
+        assert_eq!(split_packed.len(), exp_split.len());
+        for (page, exp) in split_packed.iter().zip(exp_split) {
+            assert_eq!(sha256_hex(page), string(exp));
+        }
+
+        for item in list(&WIRE["reject"]["jsonPages"]) {
+            let name = string(&item["name"]);
+            let bytes = materialize_spec(&item["bytesSpec"]);
+            assert!(
+                p::unpack_padded_json_page::<Value>(&bytes).is_err(),
+                "reject.jsonPages.{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_padded_wrap_pages_and_multi_split_match_js() {
+        let sec = &WIRE["wrapPages"];
+        let ep = Epoch::new(string(&sec["epoch"]).parse().unwrap()).unwrap();
+        let records: Vec<p::WrapRecord> = serde_json::from_value(sec["records"].clone()).unwrap();
+        let packed = p::pack_padded_wrap_pages(ep, &records).unwrap();
+        let expected_pages = list(&sec["pages"]);
+        assert_eq!(packed.len(), expected_pages.len());
+        for (i, entry) in expected_pages.iter().enumerate() {
+            assert_eq!(packed[i].len(), p::WRAP_PAGE_BYTES);
+            assert_eq!(sha256_hex(&packed[i]), string(&entry["sha256"]));
+            let unpacked = p::unpack_padded_wrap_page(&packed[i]).unwrap();
+            assert_eq!(unpacked.epoch, ep);
+            assert_eq!(unpacked.records, records);
+        }
+        let empty = p::pack_padded_wrap_pages(ep, &[]).unwrap();
+        assert_eq!(sha256_hex(&empty[0]), string(&sec["emptySha256"]));
+
+        // Multi-page wrap split (700 records -> 3 pages).
+        let multi = &sec["multi"];
+        let base_rec: p::WrapRecord = serde_json::from_value(multi["baseRecord"].clone()).unwrap();
+        let start_seq = uint(&multi["startSeq"]);
+        let count = uint(&multi["count"]);
+        let multi_records: Vec<p::WrapRecord> = (0..count)
+            .map(|i| p::WrapRecord {
+                claim_seq: LogSeq::new(start_seq + i),
+                ..base_rec.clone()
+            })
+            .collect();
+        let multi_ep = Epoch::new(string(&multi["epoch"]).parse().unwrap()).unwrap();
+        let multi_packed = p::pack_padded_wrap_pages(multi_ep, &multi_records).unwrap();
+        let exp_multi = list(&multi["pageSha256s"]);
+        assert_eq!(multi_packed.len(), exp_multi.len());
+        for (page, exp) in multi_packed.iter().zip(exp_multi) {
+            assert_eq!(sha256_hex(page), string(exp));
+            assert!(p::unpack_padded_wrap_page(page).is_ok());
+        }
+
+        for item in list(&WIRE["reject"]["wrapPages"]) {
+            let name = string(&item["name"]);
+            let bytes = materialize_spec(&item["bytesSpec"]);
+            assert!(
+                p::unpack_padded_wrap_page(&bytes).is_err(),
+                "reject.wrapPages.{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_wrap_bitmaps_match_js() {
+        for entry in list(&WIRE["bitmaps"]) {
+            let ep = Epoch::new(string(&entry["epoch"]).parse().unwrap()).unwrap();
+            let slots = usize::try_from(uint(&entry["slotCount"])).unwrap();
+            let raw_bitmap = raw(&entry["bitmapHex"]);
+            let packed = p::pack_padded_bitmap_bucket(ep, &raw_bitmap, slots).unwrap();
+            assert_eq!(
+                packed.len(),
+                usize::try_from(uint(&entry["expectedSize"])).unwrap()
+            );
+            assert_eq!(sha256_hex(&packed), string(&entry["sha256"]));
+            let unpacked = p::unpack_padded_bitmap_bucket(&packed).unwrap();
+            assert_eq!(unpacked.epoch, ep);
+            assert_eq!(usize::try_from(unpacked.slot_count).unwrap(), slots);
+            assert_eq!(unpacked.bitmap_hex, string(&entry["bitmapHex"]));
+        }
+        for item in list(&WIRE["reject"]["bitmaps"]) {
+            let name = string(&item["name"]);
+            let bytes = materialize_spec(&item["bytesSpec"]);
+            assert!(
+                p::unpack_padded_bitmap_bucket(&bytes).is_err(),
+                "reject.bitmaps.{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_tiles_hybrid_and_operator_control_match_js() {
+        let tiles = &WIRE["tiles"];
+        let hashes = hashes(&tiles["hashTile"]["hashesHex"]);
+        let built_hash =
+            tlog::build_hash_tile(&hashes, 0, 0, Some(u16::try_from(hashes.len()).unwrap()))
+                .unwrap();
+        assert_eq!(built_hash, raw(&tiles["hashTile"]["tileHex"]));
+        assert_eq!(
+            sha256_hex(&built_hash),
+            string(&tiles["hashTile"]["sha256"])
+        );
+
+        let raw_leaves: Vec<Vec<u8>> = list(&tiles["dataTile"]["leavesHex"])
+            .iter()
+            .map(raw)
+            .collect();
+        let raw_slices: Vec<&[u8]> = raw_leaves.iter().map(Vec::as_slice).collect();
+        let leaves: Vec<_> = raw_leaves
+            .iter()
+            .map(|bytes| log::decode_state_leaf(bytes).unwrap())
+            .collect();
+        let built_data = log::build_data_tile(
+            &raw_slices,
+            0,
+            Some(u16::try_from(raw_slices.len()).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(built_data, raw(&tiles["dataTile"]["tileHex"]));
+        assert_eq!(
+            sha256_hex(&built_data),
+            string(&tiles["dataTile"]["sha256"])
+        );
+        assert_eq!(log::parse_data_tile(&built_data).unwrap(), leaves);
+
+        // Exact 256-leaf boundary positive + shared reject corpus.
+        let leaf0 = raw(&tiles["dataTile"]["leaf0Hex"]);
+        let full_slices: Vec<&[u8]> = vec![leaf0.as_slice(); 256];
+        let built_256 = log::build_data_tile(&full_slices, 0, None).unwrap();
+        assert_eq!(
+            sha256_hex(&built_256),
+            string(&tiles["dataTile"]["full256Sha256"])
+        );
+        assert_eq!(log::parse_data_tile(&built_256).unwrap().len(), 256);
+
+        for item in list(&WIRE["reject"]["dataTiles"]) {
+            let name = string(&item["name"]);
+            let bytes = if let Some(h) = item.get("rawHex") {
+                raw(h)
+            } else {
+                let unit = raw(&item["repeatHex"]);
+                let count = usize::try_from(uint(&item["repeatCount"])).unwrap();
+                unit.repeat(count)
+            };
+            assert!(
+                log::parse_data_tile(&bytes).is_err(),
+                "reject.dataTiles.{name}"
+            );
+        }
+
+        // Bidirectional hybrid signature check: JS-signed verified by Rust, and Rust-signed verified identically.
+        let hyb = &WIRE["hybridSig"];
+        let signer_seed: [u8; 32] = bytes(&hyb["signerSeed"]);
+        let pub_key: p::HybridPubKey = serde_json::from_value(hyb["publicKeys"].clone()).unwrap();
+        let sig: p::HybridSignature = serde_json::from_value(hyb["signature"].clone()).unwrap();
+        assert!(sig.verify(&pub_key, &hyb["value"]).is_ok());
+
+        let mut bad_ed = sig.clone();
+        bad_ed.ed25519 = Ed25519SigBytes::from_bytes({
+            let mut b = *sig.ed25519.as_bytes();
+            b[0] ^= 1;
+            b
+        });
+        assert!(bad_ed.verify(&pub_key, &hyb["value"]).is_err());
+
+        let mut bad_pq = sig.clone();
+        let pq_hex = sig.mldsa65.to_hex();
+        let flipped_pq = if let Some(rest) = pq_hex.strip_prefix("00") {
+            format!("01{rest}")
+        } else {
+            format!("00{}", &pq_hex[2..])
+        };
+        bad_pq.mldsa65 = p::Mldsa65Signature::from_hex(&flipped_pq).unwrap();
+        assert!(bad_pq.verify(&pub_key, &hyb["value"]).is_err());
+
+        let ed_sk = SigningKey::from_bytes(&signer_seed);
+        let pq_sk = proxeny_core::crypto::Mldsa65SigningKey::from_seed(&signer_seed);
+        let rust_ed_sig = Ed25519SigBytes::from_bytes(
+            ed_sk
+                .sign(&p::canonical_json_bytes(&hyb["value"]).unwrap())
+                .to_bytes(),
+        );
+        let rust_pq_hex = pq_sk.sign_v2_value(&hyb["value"], &[0u8; 32]).unwrap();
+        let rust_pq_sig = p::Mldsa65Signature::from_hex(&rust_pq_hex).unwrap();
+        assert_eq!(rust_ed_sig, sig.ed25519);
+        assert_eq!(rust_pq_sig, sig.mldsa65);
+        let rust_sig = p::HybridSignature {
+            ed25519: rust_ed_sig,
+            mldsa65: rust_pq_sig,
+        };
+        assert!(rust_sig.verify(&pub_key, &hyb["value"]).is_ok());
+        assert!(
+            sig.verify(
+                &pub_key,
+                &json!({"kind":"interop-hybrid","seq":"42","ok":false})
+            )
+            .is_err()
+        );
+
+        // Production `p::operator_control_statement` builder across all 5 actions.
+        let ctrl = &WIRE["operatorControl"];
+        let dep: DeploymentId = string(&ctrl["deployment"]).parse().unwrap();
+        let tree_size: u64 = string(&ctrl["treeSize"]).parse().unwrap();
+        let root_hash = hash(&ctrl["rootHash"]);
+        let coord_pk: Ed25519PubKeyBytes = serde_json::from_value(ctrl["coordPk"].clone()).unwrap();
+        for case in list(&ctrl["cases"]) {
+            let statement =
+                p::operator_control_statement(&dep, tree_size, root_hash, &case["action"]);
+            assert_eq!(
+                digest(&p::canonical_json_bytes(&statement).unwrap()),
+                string(&case["statementHash"])
+            );
+            let sig_bytes: Ed25519SigBytes =
+                serde_json::from_value(case["signature"].clone()).unwrap();
+            assert!(c::verify_ed25519_strict_value(
+                *coord_pk.as_bytes(),
+                &statement,
+                *sig_bytes.as_bytes(),
+            ));
+            let stale_stmt =
+                p::operator_control_statement(&dep, tree_size + 1, root_hash, &case["action"]);
+            assert!(!c::verify_ed25519_strict_value(
+                *coord_pk.as_bytes(),
+                &stale_stmt,
+                *sig_bytes.as_bytes(),
+            ));
+        }
+    }
+
+    #[test]
+    fn wire_canonical_json_depth_limit_matches_js() {
+        let accepted = usize::try_from(uint(&WIRE["canonicalDepth"]["maxAcceptedDepth"])).unwrap();
+        let rejected = usize::try_from(uint(&WIRE["canonicalDepth"]["rejectedDepth"])).unwrap();
+        // Pack envelope adds object + items array (2 nesting levels).
+        let nested = |d: usize| -> Value {
+            serde_json::from_str(&format!("{}0{}", "[".repeat(d), "]".repeat(d))).unwrap()
+        };
+        let ok_page = p::pack_padded_json_page(0, 1, &[nested(accepted - 2)]).unwrap();
+        assert!(p::unpack_padded_json_page::<Value>(&ok_page).is_ok());
+
+        let deep_bytes = format!(
+            "{{\"items\":[{}0{}],\"page_index\":\"0\",\"total_pages\":\"1\"}}",
+            "[".repeat(rejected - 2),
+            "]".repeat(rejected - 2)
+        );
+        let mut padded = vec![b' '; p::WRAP_PAGE_BYTES];
+        padded[..deep_bytes.len()].copy_from_slice(deep_bytes.as_bytes());
+        assert!(p::unpack_padded_json_page::<Value>(&padded).is_err());
+    }
+
+    #[derive(Deserialize)]
+    struct ReplayStep {
+        name: String,
+        #[serde(rename = "leafClass")]
+        leaf_class: u8,
+        #[serde(rename = "leafWireHex")]
+        leaf_wire_hex: String,
+        companions: ReplayCompanions,
+    }
+
+    #[derive(Deserialize)]
+    struct ReplayCompanions {
+        blobs: std::collections::BTreeMap<String, String>,
+        aux_json: Option<Value>,
+    }
+
+    fn build_genesis(g: &Value) -> state::GenesisConfig {
+        state::GenesisConfig {
+            deployment_id: string(&g["deployment_id"]).parse().unwrap(),
+            origin: string(&g["origin"]).to_owned(),
+            coord_checkpoint_pk: serde_json::from_value(g["coord_checkpoint_pk"].clone()).unwrap(),
+            admin_set: serde_json::from_value(g["admin_set"].clone()).unwrap(),
+            policy: serde_json::from_value(g["policy"].clone()).unwrap(),
+            witnesses: serde_json::from_value(g["witnesses"].clone()).unwrap(),
+            transport_mode: serde_json::from_value(g["transport_mode"].clone()).unwrap(),
+            recovery_root_pk: serde_json::from_value(g["recovery_root_pk"].clone()).unwrap(),
+            initial_epoch: Some(Epoch::new(string(&g["initial_epoch"]).parse().unwrap()).unwrap()),
+            directory: serde_json::from_value(g["directory"].clone()).unwrap(),
+            bans: serde_json::from_value(g["bans"].clone()).unwrap(),
+        }
+    }
+
+    struct OwnedGovAux {
+        cert: p::AdminQuorumCert,
+        note: Option<state::EpochAuditNote>,
+        origin: Option<String>,
+        origin_cert: Option<p::AdminQuorumCert>,
+    }
+
+    fn apply_step(
+        proto: &mut state::V2ProtocolState,
+        leaf: &log::StateLeaf,
+        comp: &ReplayCompanions,
+    ) -> Result<(), state::ApplyError> {
+        let vk = verifying_keys();
+        match leaf {
+            log::StateLeaf::AuthorityGov { payload_digest, .. } => {
+                let raw_blob = hex::decode(&comp.blobs[&payload_digest.to_hex()]).unwrap();
+                let aux = comp.aux_json.as_ref().unwrap().as_array().unwrap();
+                let parsed = match aux[0].as_str().unwrap() {
+                    "quorum" => OwnedGovAux {
+                        cert: serde_json::from_value(aux[1].clone()).unwrap(),
+                        note: None,
+                        origin: None,
+                        origin_cert: None,
+                    },
+                    "open" => {
+                        let heads_arr: Vec<Vec<String>> =
+                            serde_json::from_value(aux[2].clone()).unwrap();
+                        let type_heads = std::array::from_fn(|i| log::TypeHead {
+                            count: heads_arr[i][0].parse().unwrap(),
+                            last_seq: heads_arr[i][1].parse().unwrap(),
+                            chain_hash: Sha256Digest::from_hex(&heads_arr[i][2]).unwrap(),
+                        });
+                        let mode = match aux[5].as_str().unwrap() {
+                            "normal" => state::EmergencyMode::Normal,
+                            "emergency" => state::EmergencyMode::Emergency,
+                            other => panic!("unexpected mode {other}"),
+                        };
+                        OwnedGovAux {
+                            cert: serde_json::from_value(aux[1].clone()).unwrap(),
+                            note: Some(state::EpochAuditNote {
+                                type_heads,
+                                r_base_root: serde_json::from_value(aux[3].clone()).unwrap(),
+                                next_open_deadline_secs: aux[4].as_str().unwrap().parse().unwrap(),
+                                mode,
+                            }),
+                            origin: None,
+                            origin_cert: None,
+                        }
+                    }
+                    "migration" => OwnedGovAux {
+                        cert: serde_json::from_value(aux[1].clone()).unwrap(),
+                        note: None,
+                        origin: Some(aux[2].as_str().unwrap().to_owned()),
+                        origin_cert: Some(serde_json::from_value(aux[3].clone()).unwrap()),
+                    },
+                    other => panic!("unexpected gov aux mode {other}"),
+                };
+                let auth = match (&parsed.note, &parsed.origin, &parsed.origin_cert) {
+                    (Some(note), _, _) => state::GovAuthorization::OpenEpoch(&parsed.cert, note),
+                    (None, Some(origin), Some(origin_cert)) => state::GovAuthorization::Migration {
+                        cert: &parsed.cert,
+                        origin,
+                        origin_cert,
+                    },
+                    _ => state::GovAuthorization::Quorum(&parsed.cert),
+                };
+                proto.apply(
+                    leaf,
+                    state::LeafEvidence::Governance(&raw_blob, auth),
+                    state::TimeCheck::HistoricalReplay,
+                    &vk,
+                )
+            }
+            log::StateLeaf::Moderation { payload_digest, .. } => {
+                let raw_blob = hex::decode(&comp.blobs[&payload_digest.to_hex()]).unwrap();
+                let aux = comp.aux_json.as_ref().unwrap().as_array().unwrap();
+                assert_eq!(aux[0], "admin");
+                let sig: p::IndexedHybridSig = serde_json::from_value(aux[1].clone()).unwrap();
+                proto.apply(
+                    leaf,
+                    state::LeafEvidence::Moderation(
+                        &raw_blob,
+                        state::ModerationAuthorization::Admin(&sig),
+                    ),
+                    state::TimeCheck::HistoricalReplay,
+                    &vk,
+                )
+            }
+            log::StateLeaf::Admission { cert_digest, .. } => {
+                let raw_blob = hex::decode(&comp.blobs[&cert_digest.to_hex()]).unwrap();
+                proto.apply(
+                    leaf,
+                    state::LeafEvidence::Admission(&raw_blob),
+                    state::TimeCheck::HistoricalReplay,
+                    &vk,
+                )
+            }
+            log::StateLeaf::EnrollmentSeal { batch_digest, .. } => {
+                let raw_blob = hex::decode(&comp.blobs[&batch_digest.to_hex()]).unwrap();
+                proto.apply(
+                    leaf,
+                    state::LeafEvidence::Enrollment(&raw_blob),
+                    state::TimeCheck::HistoricalReplay,
+                    &vk,
+                )
+            }
+            log::StateLeaf::PersonaClaim {
+                claim_proof_digest, ..
+            } => {
+                let raw_blob = hex::decode(&comp.blobs[&claim_proof_digest.to_hex()]).unwrap();
+                proto.apply(
+                    leaf,
+                    state::LeafEvidence::Claim(&raw_blob),
+                    state::TimeCheck::HistoricalReplay,
+                    &vk,
+                )
+            }
+            log::StateLeaf::PersonaName {
+                ciphertext_digest, ..
+            } => {
+                let raw_blob = hex::decode(&comp.blobs[&ciphertext_digest.to_hex()]).unwrap();
+                proto.apply(
+                    leaf,
+                    state::LeafEvidence::PersonaName(&raw_blob),
+                    state::TimeCheck::HistoricalReplay,
+                    &vk,
+                )
+            }
+            log::StateLeaf::ModAccept {
+                mod_signing_pks_digest,
+                mod_sigs_digest,
+                ..
+            } => {
+                let persona_hex = comp.aux_json.as_ref().unwrap().as_str().unwrap();
+                let persona = Ed25519PubKeyBytes::from_hex(persona_hex).unwrap();
+                let keys_blob = hex::decode(&comp.blobs[&mod_signing_pks_digest.to_hex()]).unwrap();
+                let sigs_blob = hex::decode(&comp.blobs[&mod_sigs_digest.to_hex()]).unwrap();
+                proto.apply(
+                    leaf,
+                    state::LeafEvidence::ModAccept {
+                        persona,
+                        keys: &keys_blob,
+                        signatures: &sigs_blob,
+                    },
+                    state::TimeCheck::HistoricalReplay,
+                    &vk,
+                )
+            }
+            log::StateLeaf::GatewayConfig {
+                hpke_config_digest, ..
+            } => {
+                let raw_blob = hex::decode(&comp.blobs[&hpke_config_digest.to_hex()]).unwrap();
+                proto.apply(
+                    leaf,
+                    state::LeafEvidence::Gateway(&raw_blob),
+                    state::TimeCheck::HistoricalReplay,
+                    &vk,
+                )
+            }
+            log::StateLeaf::PollSeal {
+                sorted_votes_digest,
+                ..
+            } => {
+                let raw_blob = hex::decode(&comp.blobs[&sorted_votes_digest.to_hex()]).unwrap();
+                let votes: Vec<p::VoteRecord> = serde_json::from_slice(&raw_blob).unwrap();
+                proto.apply(
+                    leaf,
+                    state::LeafEvidence::Poll {
+                        raw: &raw_blob,
+                        history: state::PollHistory { votes: &votes },
+                    },
+                    state::TimeCheck::HistoricalReplay,
+                    &vk,
+                )
+            }
+            log::StateLeaf::EpochActivate { .. } => proto.apply(
+                leaf,
+                state::LeafEvidence::Inline,
+                state::TimeCheck::HistoricalReplay,
+                &vk,
+            ),
+        }
+    }
+
+    #[test]
+    fn wire_replay_matches_js_and_rejects_mutants() {
+        let rep = &WIRE["replay"];
+        let mut proto = state::V2ProtocolState::new(build_genesis(&rep["genesis"])).unwrap();
+        let steps: Vec<ReplayStep> = serde_json::from_value(rep["validSteps"].clone()).unwrap();
+        let mut seen_classes = std::collections::BTreeSet::new();
+        for step in &steps {
+            seen_classes.insert(step.leaf_class);
+            let leaf = log::decode_state_leaf(&hex::decode(&step.leaf_wire_hex).unwrap()).unwrap();
+            apply_step(&mut proto, &leaf, &step.companions)
+                .unwrap_or_else(|err| panic!("step {} failed: {err:?}", step.name));
+        }
+        assert_eq!(seen_classes.len(), 10);
+        let exp = &rep["expected"];
+        assert_eq!(proto.tree_size().to_string(), string(&exp["treeSize"]));
+        assert_eq!(proto.root_hash().to_hex(), string(&exp["rootHash"]));
+        assert_eq!(
+            proto.live_epoch().unwrap().get().to_string(),
+            string(&exp["liveEpoch"])
+        );
+        assert_eq!(proto.auth_seq().get().to_string(), string(&exp["authSeq"]));
+        assert_eq!(proto.origin(), string(&exp["origin"]));
+        assert_eq!(
+            hex::encode(proto.coord_checkpoint_pk().as_bytes()),
+            string(&exp["coordCheckpointPk"])
+        );
+        assert_eq!(
+            proto.witnesses().threshold_k().to_string(),
+            string(&exp["witnessThreshold"])
+        );
+        assert_eq!(
+            proto.global_bans().len().to_string(),
+            string(&exp["banCount"])
+        );
+        assert_eq!(
+            proto.moderation_log().len().to_string(),
+            string(&exp["moderationCount"])
+        );
+        assert_eq!(
+            proto.gateway_configs().count().to_string(),
+            string(&exp["gatewayConfigCount"])
+        );
+
+        for neg in list(&rep["negatives"]) {
+            let name = string(&neg["name"]);
+            let expected = string(&neg["expectedClass"]);
+            let leaf = log::decode_state_leaf(&raw(&neg["leafWireHex"])).unwrap();
+            let comp: ReplayCompanions = serde_json::from_value(neg["companions"].clone()).unwrap();
+            let mut probe = proto.clone();
+            let err = apply_step(&mut probe, &leaf, &comp).unwrap_err();
+            match expected {
+                "Rejected" => {
+                    let expected_msg = string(&neg["expectedRustMessage"]);
+                    match err {
+                        state::ApplyError::Rejected(rej) => assert!(
+                            rej.message.contains(expected_msg),
+                            "{name}: expected {expected_msg:?}, got {:?}",
+                            rej.message
+                        ),
+                        other => panic!("{name}: expected Rejected, got {other:?}"),
+                    }
+                }
+                "TypeHeadsStepMismatch" => assert!(
+                    matches!(
+                        err,
+                        state::ApplyError::CompromiseAlarm(
+                            state::AuditAlarm::TypeHeadsStepMismatch { .. }
+                        )
+                    ),
+                    "{name}: {err:?}"
+                ),
+                "InvalidEpochActivate" => assert!(
+                    matches!(
+                        err,
+                        state::ApplyError::CompromiseAlarm(
+                            state::AuditAlarm::InvalidEpochActivate { .. }
+                        )
+                    ),
+                    "{name}: {err:?}"
+                ),
+                other => panic!("unknown expectedClass {other}"),
+            }
+        }
+    }
+}
