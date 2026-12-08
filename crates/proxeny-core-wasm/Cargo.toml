@@ -1,0 +1,23 @@
+[package]
+name = "proxeny-core-wasm"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# ahash >=0.8.13 declares an unconditional wasm32 dep on getrandom 0.4 (wasm_js);
+# keep default-features = false so runtime-rng does not reintroduce getrandom 0.3.
+ahash = { version = ">=0.8.7, <0.8.13", default-features = false }
+hex = "0.4"
+proxeny-core = { path = "../proxeny-core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "=1.0.145", features = ["float_roundtrip", "preserve_order"] }
+wasm-bindgen = "=0.2.130"
+zeroize = "1.9"
+
+[lints]
+workspace = true

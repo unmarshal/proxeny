@@ -1265,7 +1265,7 @@ fn duplicate_claim_keeps_nullifier_and_changes_only_link_tag() {
 
 #[test]
 fn recipient_opens_the_mint_epoch_board_key_with_the_invite_code() {
-    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::AeadInPlace};
     let code = string(&FIXTURE["invite"]["code"]);
     let id = deployment();
     let mint = epoch();
@@ -1274,15 +1274,11 @@ fn recipient_opens_the_mint_epoch_board_key_with_the_invite_code() {
     let aad = c::invite_wrap_aad(&id, mint, hash.as_digest());
     let wire: String =
         serde_json::from_str(include_str!("../fixtures/v2-invite-wrap.json")).unwrap();
-    let mut bytes = hex::decode(wire).unwrap();
-    let (nonce, sealed) = bytes.split_at_mut(12);
-    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap());
-    let board = key
-        .open_in_place(
-            Nonce::try_assume_unique_for_key(nonce).unwrap(),
-            Aad::from(aad),
-            sealed,
-        )
+    let bytes = hex::decode(wire).unwrap();
+    let (nonce, sealed) = bytes.split_at(12);
+    let mut board = sealed.to_vec();
+    let key = Aes256Gcm::new((&key).into());
+    key.decrypt_in_place(Nonce::from_slice(nonce), &aad, &mut board)
         .unwrap();
     assert_eq!(hex::encode(board), string(&FIXTURE["inputs"]["boardKey"]));
 }
@@ -1658,6 +1654,8 @@ mod wire_vectors {
             initial_epoch: Some(Epoch::new(string(&g["initial_epoch"]).parse().unwrap()).unwrap()),
             directory: serde_json::from_value(g["directory"].clone()).unwrap(),
             bans: serde_json::from_value(g["bans"].clone()).unwrap(),
+            verifying_key_digests: serde_json::from_value(g["verifying_key_digests"].clone())
+                .unwrap(),
         }
     }
 
@@ -1848,7 +1846,14 @@ mod wire_vectors {
     #[test]
     fn wire_replay_matches_js_and_rejects_mutants() {
         let rep = &WIRE["replay"];
+        let prepared_keys = g::PreparedV2VerifyingKeys::from_snarkjs_values(
+            &FIXTURE["vkeys"]["join_gate"],
+            &FIXTURE["vkeys"]["claim_gate"],
+            &FIXTURE["vkeys"]["ban_chunk_gate"],
+        )
+        .unwrap();
         let mut proto = state::V2ProtocolState::new(build_genesis(&rep["genesis"])).unwrap();
+        proto.bind_verifying_keys(&prepared_keys).unwrap();
         let steps: Vec<ReplayStep> = serde_json::from_value(rep["validSteps"].clone()).unwrap();
         let mut seen_classes = std::collections::BTreeSet::new();
         for step in &steps {

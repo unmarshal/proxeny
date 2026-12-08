@@ -10,7 +10,9 @@ use proxeny_core::{
     v2::{
         audit::*,
         crypto as c,
-        groth16::{ClaimGatePublicInputs, V2Groth16Proof, parse_snarkjs_vkey},
+        groth16::{
+            ClaimGatePublicInputs, PreparedV2VerifyingKeys, V2Groth16Proof, parse_snarkjs_vkey,
+        },
         payloads::*,
         state::*,
         state_log::{self, LeafHeader, StateLeaf, TypeHead},
@@ -196,6 +198,7 @@ fn genesis(k: u8) -> GenesisConfig {
         initial_epoch: Some(e(42)),
         directory: vec![],
         bans: fixture_bans(),
+        verifying_key_digests: None,
     }
 }
 #[derive(Clone)]
@@ -4292,16 +4295,12 @@ fn verify_two_leaf_walk(
 }
 
 fn encrypt_name_bytes(text: &str, key: &[u8; 32], nonce: [u8; 12]) -> Vec<u8> {
-    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::AeadInPlace};
     let aad = c::persona_name_aad(&d(), e(42), n(8), &hash(pk(0x33).as_bytes()));
-    let aes = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).unwrap());
+    let aes = Aes256Gcm::new(key.into());
     let mut body = text.as_bytes().to_vec();
-    aes.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce),
-        Aad::from(aad),
-        &mut body,
-    )
-    .unwrap();
+    aes.encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut body)
+        .unwrap();
     [nonce.as_slice(), &body].concat()
 }
 
@@ -4797,6 +4796,349 @@ fn wrap_bitmap_reports_each_primary_claim_in_log_order() {
     assert_eq!(bits, [0b10]);
     assert_eq!(wrap_bitmap_bit(&bits, 0), WrapBit::Pending);
     assert_eq!(wrap_bitmap_bit(&bits, 1), WrapBit::Stored);
+}
+
+fn sync_replay_fixture() -> (
+    Replay,
+    ClientTrustAnchor,
+    ClientSyncPin,
+    tlog::SignedNote,
+    Replay,
+    tlog::SignedNote,
+) {
+    let mut r = Replay::new(0);
+    r.gateway();
+    let short_state = r.clone();
+    let short_head = note(&short_state.state, "old", 0x44, None);
+    r.open(e(42), EmergencyMode::Normal, 2, Bn254Scalar::ZERO)
+        .unwrap();
+    r.now = 2;
+    r.activate(e(42)).unwrap();
+    let head = note(&r.state, "old", 0x44, None);
+    let anchor = ClientTrustAnchor {
+        origin: "old".into(),
+        coord_pk: pk(0x44),
+        witnesses: witnesses(0),
+    };
+    let pin = verify_client_sync_replay(&genesis_pin(0), &r.state, &head, &anchor, 5, Some(&head))
+        .unwrap();
+    assert_eq!(pin.tree_size, 3);
+    assert_eq!(pin.latest_audit_tree_size, 1);
+    (r, anchor, pin, head, short_state, short_head)
+}
+
+#[test]
+fn verify_client_sync_replay_guards_anchor_checkpoint_and_rollback() {
+    let (r, anchor, pin, head, short_state, short_head) = sync_replay_fixture();
+
+    let mut bad_anchor = anchor.clone();
+    bad_anchor.origin = "other".into();
+    rejected(
+        verify_client_sync_replay(&genesis_pin(0), &r.state, &head, &bad_anchor, 5, None),
+        "Replay differs from trusted community anchor",
+    );
+    let mut bad_anchor_pk = anchor.clone();
+    bad_anchor_pk.coord_pk = pk(0x99);
+    rejected(
+        verify_client_sync_replay(&genesis_pin(0), &r.state, &head, &bad_anchor_pk, 5, None),
+        "Replay differs from trusted community anchor",
+    );
+    let mut bad_anchor_wit = anchor.clone();
+    bad_anchor_wit.witnesses = witnesses(1);
+    rejected(
+        verify_client_sync_replay(&genesis_pin(0), &r.state, &head, &bad_anchor_wit, 5, None),
+        "Replay differs from trusted community anchor",
+    );
+
+    let mut bad_note = head.clone();
+    bad_note.signatures[0] = tlog::sign_checkpoint_ed25519(
+        "old",
+        &ed(0x45),
+        &tlog::CheckpointBody::parse_body(&head.body).unwrap(),
+    );
+    assert!(verify_client_sync_replay(&pin, &r.state, &bad_note, &anchor, 5, None).is_err());
+    assert_eq!(
+        verify_client_sync_replay(&genesis_pin(0), &r.state, &short_head, &anchor, 5, None),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::ContiguousTileReplayFailed { at_seq: 1 }
+        ))
+    );
+    let forged_root_body = tlog::CheckpointBody {
+        origin: "old".into(),
+        tree_size: 3,
+        root_hash: Sha256Digest::from_bytes([0xee; 32]),
+    };
+    let forged_root_note = tlog::SignedNote {
+        body: forged_root_body.format_body(),
+        signatures: vec![tlog::sign_checkpoint_ed25519(
+            "old",
+            &ed(0x44),
+            &forged_root_body,
+        )],
+    };
+    assert_eq!(
+        verify_client_sync_replay(&pin, &r.state, &forged_root_note, &anchor, 5, None),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::AuditCheckpointMismatch {
+                expected: Sha256Digest::from_bytes([0xee; 32]),
+                observed: r.state.root_hash(),
+            }
+        ))
+    );
+
+    assert_eq!(
+        verify_client_sync_replay(&pin, &short_state.state, &short_head, &anchor, 5, None),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::ConsistencyProofFailed
+        ))
+    );
+    let mut bad_pin = pin;
+    bad_pin.root_hash = Sha256Digest::from_bytes([0x11; 32]);
+    assert_eq!(
+        verify_client_sync_replay(&bad_pin, &r.state, &head, &anchor, 5, None),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::ConsistencyProofFailed
+        ))
+    );
+}
+
+#[test]
+fn verify_client_sync_replay_guards_migration() {
+    let anchor = ClientTrustAnchor {
+        origin: "old".into(),
+        coord_pk: pk(0x44),
+        witnesses: witnesses(0),
+    };
+    let mut rm = Replay::new(0);
+    rm.gateway();
+    rm.open(e(42), EmergencyMode::Normal, 2, Bn254Scalar::ZERO)
+        .unwrap();
+    rm.now = 2;
+    rm.activate(e(42)).unwrap();
+    let mut rm_pin = verify_client_sync_replay(
+        &genesis_pin(0),
+        &rm.state,
+        &note(&rm.state, "old", 0x44, None),
+        &anchor,
+        5,
+        None,
+    )
+    .unwrap();
+    rm.migrate();
+    let migrated_note = note(&rm.state, "new", 7, None);
+    let migrated_anchor = ClientTrustAnchor {
+        origin: "new".into(),
+        coord_pk: pk(7),
+        witnesses: witnesses(0),
+    };
+    assert_eq!(
+        verify_client_sync_replay(
+            &rm_pin,
+            &rm.state,
+            &migrated_note,
+            &migrated_anchor,
+            5,
+            Some(&migrated_note)
+        )
+        .unwrap()
+        .tree_size,
+        4
+    );
+    let mut wrong_prev_pin = rm_pin.clone();
+    wrong_prev_pin.coord_pk = pk(0x46);
+    rejected(
+        verify_client_sync_replay(
+            &wrong_prev_pin,
+            &rm.state,
+            &migrated_note,
+            &migrated_anchor,
+            5,
+            None,
+        ),
+        "Missing migration replacing pinned checkpoint key",
+    );
+    let mut same_origin_old_pk_pin = rm_pin.clone();
+    same_origin_old_pk_pin.origin = "new".into();
+    rejected(
+        verify_client_sync_replay(
+            &same_origin_old_pk_pin,
+            &rm.state,
+            &migrated_note,
+            &migrated_anchor,
+            5,
+            None,
+        ),
+        "Missing migration replacing pinned checkpoint key",
+    );
+    let mut eq_audit_pin = rm_pin.clone();
+    eq_audit_pin.latest_audit_tree_size = 3;
+    eq_audit_pin.latest_audit_root = rm.state.prefix_root(3).unwrap();
+    eq_audit_pin.latest_audit_type_heads = rm.state.heads_at(3).unwrap();
+    assert_eq!(
+        verify_client_sync_replay(
+            &eq_audit_pin,
+            &rm.state,
+            &migrated_note,
+            &migrated_anchor,
+            5,
+            None,
+        )
+        .unwrap()
+        .latest_audit_tree_size,
+        3
+    );
+    rm_pin.latest_audit_tree_size = 4;
+    assert_eq!(
+        verify_client_sync_replay(
+            &rm_pin,
+            &rm.state,
+            &migrated_note,
+            &migrated_anchor,
+            5,
+            None,
+        ),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::CheckpointKeyRollbackBelowAudit {
+                rollback_size: 3,
+                audit_size: 4,
+            }
+        ))
+    );
+}
+
+#[test]
+fn verify_client_sync_replay_guards_bootstrap_sth_and_deadline() {
+    let (r, anchor, pin, head, short_state, short_head) = sync_replay_fixture();
+    let deadline = r.state.epoch(e(42)).unwrap().next_open_deadline_secs;
+    assert!(
+        verify_client_sync_replay(&pin, &r.state, &head, &anchor, deadline, Some(&head)).is_ok()
+    );
+    assert_eq!(
+        verify_client_sync_replay(&pin, &r.state, &head, &anchor, deadline + 1, Some(&head)),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::StaleOpenEpochDeadline {
+                epoch: e(42),
+                deadline_secs: deadline,
+                now_secs: deadline + 1,
+            }
+        ))
+    );
+    let mut conflict_boot_body = tlog::CheckpointBody::parse_body(&short_head.body).unwrap();
+    conflict_boot_body.root_hash = Sha256Digest::from_bytes([0xaa; 32]);
+    let conflict_boot = tlog::SignedNote {
+        body: conflict_boot_body.format_body(),
+        signatures: vec![tlog::sign_checkpoint_ed25519(
+            "old",
+            &ed(0x44),
+            &conflict_boot_body,
+        )],
+    };
+    assert_eq!(
+        verify_client_sync_replay(&pin, &r.state, &head, &anchor, 5, Some(&conflict_boot)),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::AuditCheckpointMismatch {
+                expected: Sha256Digest::from_bytes([0xaa; 32]),
+                observed: r.state.prefix_root(1).unwrap(),
+            }
+        ))
+    );
+    rejected(
+        verify_client_sync_replay(
+            &genesis_pin(0),
+            &short_state.state,
+            &short_head,
+            &anchor,
+            5,
+            Some(&head),
+        ),
+        "Checkpoint predates the signed bootstrap checkpoint",
+    );
+    let mut bad_note = head.clone();
+    bad_note.signatures[0] = tlog::sign_checkpoint_ed25519(
+        "old",
+        &ed(0x45),
+        &tlog::CheckpointBody::parse_body(&head.body).unwrap(),
+    );
+    assert!(verify_client_sync_replay(&pin, &r.state, &head, &anchor, 5, Some(&bad_note)).is_err());
+    assert_eq!(
+        verify_client_sync_replay(
+            &pin,
+            &r.state,
+            &head,
+            &anchor,
+            deadline + 1,
+            Some(&bad_note),
+        ),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::StaleOpenEpochDeadline {
+                epoch: e(42),
+                deadline_secs: deadline,
+                now_secs: deadline + 1,
+            }
+        ))
+    );
+}
+
+#[test]
+fn genesis_verifying_key_digests_must_be_bound_and_exact() {
+    let prepared = PreparedV2VerifyingKeys::from_snarkjs_values(
+        &F["vkeys"]["join_gate"],
+        &F["vkeys"]["claim_gate"],
+        &F["vkeys"]["ban_chunk_gate"],
+    )
+    .unwrap();
+    let expected = prepared.digests();
+
+    let mut zero_cfg = genesis(0);
+    zero_cfg.verifying_key_digests = Some([Sha256Digest::ZERO, expected[1], expected[2]]);
+    assert_eq!(
+        V2ProtocolState::new(zero_cfg).err(),
+        Some(Rejection::bad("Zero verifying key digest"))
+    );
+
+    let mut bad_cfg = genesis(0);
+    bad_cfg.verifying_key_digests = Some([
+        Sha256Digest::from_bytes([0xaa; 32]),
+        expected[1],
+        expected[2],
+    ]);
+    let mut bad_state = V2ProtocolState::new(bad_cfg).unwrap();
+    assert_eq!(
+        bad_state.bind_verifying_keys(&prepared),
+        Err(Rejection::bad("Verifying keys differ from genesis pins"))
+    );
+
+    let mut pinned_cfg = genesis(0);
+    pinned_cfg.verifying_key_digests = Some(expected);
+    let mut unbound_replay = Replay::from_genesis(pinned_cfg);
+    unbound_replay
+        .open(e(42), EmergencyMode::Normal, 2, Bn254Scalar::ZERO)
+        .unwrap();
+    unbound_replay.now = 2;
+    unbound_replay.activate(e(42)).unwrap();
+    rejected(
+        unbound_replay.seal(vec![], Bn254Scalar::ZERO),
+        "Genesis verifying-key pins require bound verifying keys",
+    );
+
+    let mut bound_cfg = genesis(0);
+    bound_cfg.verifying_key_digests = Some(expected);
+    let mut bound_replay = Replay::from_genesis(bound_cfg);
+    bound_replay.state.bind_verifying_keys(&prepared).unwrap();
+    assert_eq!(bound_replay.state.verifying_key_digests(), Some(expected));
+    bound_replay
+        .open(e(42), EmergencyMode::Normal, 2, Bn254Scalar::ZERO)
+        .unwrap();
+    bound_replay.now = 2;
+    bound_replay.activate(e(42)).unwrap();
+    let sealed = bound_replay.seal(vec![], Bn254Scalar::ZERO);
+    assert!(!matches!(
+        sealed,
+        Err(ApplyError::Rejected(Rejection {
+            message: "Genesis verifying-key pins require bound verifying keys",
+            ..
+        }))
+    ));
 }
 
 // Additional proofs use the public interop witnesses and the same circuit keys.

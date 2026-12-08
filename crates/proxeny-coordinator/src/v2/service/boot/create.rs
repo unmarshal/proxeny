@@ -42,7 +42,8 @@ impl V2Node {
             return Err(mutations::gateway_disabled());
         }
         let path = storage::db_path(dir, &config.deployment_id)?;
-        let state = V2ProtocolState::new(config)?;
+        let mut state = V2ProtocolState::new(config)?;
+        state.bind_verifying_keys(&keys)?;
         let image = NodeState {
             state,
             signer,

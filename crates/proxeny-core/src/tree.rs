@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 
 use ark_bn254::Fr;
 use ark_ff::PrimeField;
-use light_poseidon::{Poseidon, PoseidonHasher};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -189,7 +188,6 @@ impl History {
         &self,
         batch: impl IntoIterator<Item = Result<&'a str, Rejection>>,
     ) -> Result<Append<'a>, Rejection> {
-        let mut poseidon = poseidon();
         let mut peaks = self.peaks.clone();
         let mut members = Vec::new();
         let mut seen = BTreeSet::new();
@@ -205,7 +203,7 @@ impl History {
             let mut level = 0;
             while let Some(peak) = peaks.get_mut(level) {
                 match peak.take() {
-                    Some(left) => branch = node(&mut poseidon, left, branch),
+                    Some(left) => branch = crate::v2::poseidon::poseidon_hash2(left, branch),
                     None => {
                         *peak = Some(branch);
                         break;
@@ -334,25 +332,17 @@ struct Append<'a> {
 }
 
 fn root(peaks: &[Option<Fr>]) -> String {
-    let mut poseidon = poseidon();
     peaks
         .iter()
         .flatten()
         .fold(None, |right, left| {
-            Some(right.map_or(*left, |right| node(&mut poseidon, *left, right)))
+            Some(right.map_or(*left, |right| {
+                crate::v2::poseidon::poseidon_hash2(*left, right)
+            }))
         })
         .unwrap_or_default()
         .into_bigint()
         .to_string()
-}
-
-fn poseidon() -> Poseidon<Fr> {
-    // The two-input Circom parameters match Semaphore and poseidon-lite/poseidon2.
-    Poseidon::<Fr>::new_circom(2).expect("two-input Poseidon parameters")
-}
-
-fn node(poseidon: &mut Poseidon<Fr>, left: Fr, right: Fr) -> Fr {
-    poseidon.hash(&[left, right]).expect("two input fields")
 }
 
 fn count(value: &Value) -> Result<usize, Rejection> {

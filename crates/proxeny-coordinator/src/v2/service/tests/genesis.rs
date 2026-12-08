@@ -40,5 +40,6 @@ pub(super) fn config() -> GenesisConfig {
         initial_epoch: None,
         directory: vec![],
         bans: vec![],
+        verifying_key_digests: None,
     }
 }

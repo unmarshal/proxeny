@@ -21,6 +21,13 @@ use crate::Rejection;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientTrustAnchor {
+    pub origin: String,
+    pub coord_pk: Ed25519PubKeyBytes,
+    pub witnesses: WitnessSetPayload,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientSyncPin {
     pub origin: String,
     pub coord_pk: Ed25519PubKeyBytes,
@@ -181,6 +188,119 @@ pub fn verify_client_sync(
         latest_audit_root: root,
         latest_audit_type_heads: heads,
         witnesses: state.witnesses.clone(),
+    })
+}
+
+/// Authenticates a full replay from genesis against a trusted community anchor,
+/// persisted client pin, and optional `k = 0` static bootstrap checkpoint.
+///
+/// # Errors
+/// Rejects unauthenticated checkpoints or anchor mismatches, and raises an alarm
+/// on continuity, audit-floor, bootstrap-equivocation, or deadline failures.
+pub fn verify_client_sync_replay(
+    pin: &ClientSyncPin,
+    state: &V2ProtocolState,
+    note: &SignedNote,
+    anchor: &ClientTrustAnchor,
+    now_secs: u64,
+    bootstrap_sth: Option<&SignedNote>,
+) -> Result<ClientSyncPin, ApplyError> {
+    if state.origin() != anchor.origin
+        || state.coord_checkpoint_pk() != anchor.coord_pk
+        || state.witnesses() != &anchor.witnesses
+    {
+        return Err(Rejection::bad("Replay differs from trusted community anchor").into());
+    }
+    let body = checkpoint(
+        note,
+        state.origin(),
+        &state.coord_checkpoint_pk(),
+        state.witnesses(),
+    )?;
+    if state.tree_size() != body.tree_size {
+        return Err(AuditAlarm::ContiguousTileReplayFailed {
+            at_seq: body.tree_size,
+        }
+        .into());
+    }
+    if state.root_hash() != body.root_hash {
+        return Err(AuditAlarm::AuditCheckpointMismatch {
+            expected: body.root_hash,
+            observed: state.root_hash(),
+        }
+        .into());
+    }
+    let base = if pin.origin != state.origin() || pin.coord_pk != state.coord_checkpoint_pk() {
+        let Some((&seq, _)) = state
+            .migrations()
+            .iter()
+            .rfind(|(_, (origin, key))| origin == &pin.origin && *key == pin.coord_pk)
+        else {
+            return Err(Rejection::bad("Missing migration replacing pinned checkpoint key").into());
+        };
+        if seq.get() < pin.latest_audit_tree_size {
+            return Err(AuditAlarm::CheckpointKeyRollbackBelowAudit {
+                rollback_size: seq.get(),
+                audit_size: pin.latest_audit_tree_size,
+            }
+            .into());
+        }
+        seq.get()
+    } else {
+        if pin.tree_size > state.tree_size() || state.prefix_root(pin.tree_size)? != pin.root_hash {
+            return Err(AuditAlarm::ConsistencyProofFailed.into());
+        }
+        pin.tree_size
+    };
+    verify_witness_transition(state, pin, base)?;
+    let size = verify_audit_floor(state, pin)?;
+    let root = state.prefix_root(size)?;
+    let heads = state
+        .heads_at(size)
+        .ok_or(AuditAlarm::ConsistencyProofFailed)?;
+    let is_expired = verify_freshness(state, now_secs).is_err();
+    if state.witnesses().threshold_k() == 0
+        && let Some(boot) = bootstrap_sth
+    {
+        let published = match checkpoint(
+            boot,
+            state.origin(),
+            &state.coord_checkpoint_pk(),
+            state.witnesses(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if is_expired {
+                    verify_freshness(state, now_secs)?;
+                }
+                return Err(err.into());
+            }
+        };
+        if published.tree_size <= state.tree_size() {
+            let prefix = state.prefix_root(published.tree_size)?;
+            if prefix != published.root_hash {
+                return Err(AuditAlarm::AuditCheckpointMismatch {
+                    expected: published.root_hash,
+                    observed: prefix,
+                }
+                .into());
+            }
+        } else if !is_expired {
+            return Err(
+                Rejection::bad("Checkpoint predates the signed bootstrap checkpoint").into(),
+            );
+        }
+    }
+    verify_freshness(state, now_secs)?;
+    Ok(ClientSyncPin {
+        origin: body.origin,
+        coord_pk: state.coord_checkpoint_pk(),
+        tree_size: body.tree_size,
+        root_hash: body.root_hash,
+        latest_audit_tree_size: size,
+        latest_audit_root: root,
+        latest_audit_type_heads: heads,
+        witnesses: state.witnesses().clone(),
     })
 }
 

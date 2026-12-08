@@ -23,7 +23,7 @@
         system:
         let
           rust = import ./nix/rust.nix { inherit inputs system; };
-          web = import ./nix/web.nix { inherit (rust) pkgs proxeny-coordinator; };
+          web = import ./nix/web.nix { inherit (rust) pkgs proxeny-coordinator proxeny-core-wasm; };
         in
         rust // web // { checks = rust.checks // web.checks; }
       );
@@ -32,7 +32,12 @@
     {
       packages = forAll (
         _: p: {
-          inherit (p) proxeny-coordinator proxeny-stewards pwa;
+          inherit (p)
+            proxeny-coordinator
+            proxeny-core-wasm
+            proxeny-stewards
+            pwa
+            ;
           default = p.proxeny-coordinator;
         }
       );

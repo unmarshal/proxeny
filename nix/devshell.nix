@@ -19,6 +19,9 @@ p.craneLib.devShell {
     shellcheck
     nodejs_24
     p.rolldown
+    wasm-bindgen-cli
+    binaryen
+    cargo-mutants
     git
     bash
   ];

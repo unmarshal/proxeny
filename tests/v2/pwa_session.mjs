@@ -1032,10 +1032,11 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
 
   // 2c. joinEpoch records join progress atomically while in-flight and rolls back on failure so retries succeed (SE29/SE30).
   let joinPhase = 'hold';
+  let holdFetchCount = 0;
   let retryJoinFetched = false;
   let signalJoinEntered;
   const joinEnteredPromise = new Promise(resolve => { signalJoinEntered = resolve; });
-  let releaseJoinFetch;
+  const holdRejects = [];
   const sessJoinRollback = await bootV2Session({
     config,
     store: createMemoryV2Store(),
@@ -1045,8 +1046,13 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
       ...toProverArtifacts(config),
       fetch: () => {
         if (joinPhase === 'hold') {
+          // One joinEpoch call fetches both wasm and zkey via Promise.all.
+          if (holdFetchCount >= 2) {
+            return Promise.reject(new Error('UNEXPECTED_CONCURRENT_JOIN_FETCH'));
+          }
+          holdFetchCount += 1;
           signalJoinEntered();
-          return new Promise((_resolve, reject) => { releaseJoinFetch = reject; });
+          return new Promise((_resolve, reject) => { holdRejects.push(reject); });
         }
         retryJoinFetched = true;
         return Promise.reject(new Error('JOIN_RETRY_REACHED_FETCH'));
@@ -1056,13 +1062,34 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
     sessionId: 'join-rollback',
   });
   const pendingJoin = sessJoinRollback.joinEpoch({ epoch: e, entropy: v.wireHex(inputs.entropy) });
+  pendingJoin.catch(() => {});
   await joinEnteredPromise;
-  assert.equal(sessJoinRollback.getProgress().joinedEpoch, String(e));
-  await assert.rejects(
-    () => sessJoinRollback.joinEpoch({ epoch: e, entropy: v.wireHex(inputs.entropy) }),
-    /Rollover join already recorded/,
-  );
-  releaseJoinFetch(new TypeError('join prover network down'));
+  try {
+    assert.equal(sessJoinRollback.getProgress().joinedEpoch, String(e));
+    const secondJoin = sessJoinRollback.joinEpoch({ epoch: e, entropy: v.wireHex(inputs.entropy) });
+    secondJoin.catch(() => {});
+    let guardTimer;
+    try {
+      await assert.rejects(
+        () => Promise.race([
+          secondJoin,
+          new Promise((_, reject) => {
+            guardTimer = setTimeout(
+              () => reject(new Error('UNEXPECTED_CONCURRENT_JOIN_BLOCKED_ON_PROVER')),
+              200,
+            );
+          }),
+        ]),
+        /Rollover join already recorded/,
+      );
+    } finally {
+      clearTimeout(guardTimer);
+    }
+  } finally {
+    for (const rejectHold of holdRejects) {
+      rejectHold(new TypeError('join prover network down'));
+    }
+  }
   await assert.rejects(() => pendingJoin, /join prover network down/);
   assert.equal(sessJoinRollback.getProgress().joinedEpoch, null);
   joinPhase = 'retry';

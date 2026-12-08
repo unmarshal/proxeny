@@ -407,12 +407,8 @@ fn count_leading_zero_bits(hash: &[u8; 32]) -> u32 {
     count
 }
 
-#[expect(
-    deprecated,
-    reason = "Protocol requires ring's fixed-length constant-time comparison"
-)]
 fn equal_hashes(left: &[u8], right: &[u8]) -> bool {
-    ring::constant_time::verify_slices_are_equal(left, right).is_ok()
+    bool::from(subtle::ConstantTimeEq::ct_eq(left, right))
 }
 
 /// Authenticates the route, bucket and target binding. For proof submissions

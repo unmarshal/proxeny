@@ -73,6 +73,87 @@ let
       meta.mainProgram = "proxeny-coordinator";
     }
   );
+
+  wasmRustcWrapper = pkgs.writeShellScriptBin "proxeny-wasm-rustc-wrapper" ''
+    for arg in "$@"; do
+      if [ "$arg" = "--crate-name" ]; then
+        exec "$@" "--remap-path-prefix=$PWD=/proxeny"
+      fi
+    done
+    exec "$@"
+  '';
+
+  wasmCommonArgs = {
+    inherit src;
+    strictDeps = true;
+    pname = "proxeny-core-wasm";
+    version = "0.1.0";
+    CARGO_BUILD_TARGET = "wasm32-unknown-unknown";
+    CARGO_PROFILE = "wasm-release";
+    cargoExtraArgs = "--locked -p proxeny-core-wasm";
+    doCheck = false;
+    RUSTC_WRAPPER = "${wasmRustcWrapper}/bin/proxeny-wasm-rustc-wrapper";
+    preBuild = ''
+      vendor="''${cargoVendorDir:-}"
+      if [ -z "$vendor" ] && [ -f .cargo/config.toml ]; then
+        vendor=$(sed -n 's/^directory = "\([^"]*\)"/\1/p' .cargo/config.toml | head -n1)
+      fi
+      if [ -n "$vendor" ]; then
+        export RUSTFLAGS="''${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$vendor=/cargo-vendor"
+        for sub in "$vendor"/*/; do
+          if [ -d "$sub" ]; then
+            export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=''${sub%/}=/cargo-vendor"
+          fi
+        done
+      fi
+      sysroot=$(rustc --print sysroot)
+      export RUSTFLAGS="''${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$sysroot=/rustc-sysroot"
+    '';
+  };
+
+  wasmCargoArtifacts = craneLib.buildDepsOnly (
+    wasmCommonArgs
+    // {
+      cargoCheckCommand = "true";
+    }
+  );
+
+  proxeny-core-wasm = craneLib.buildPackage (
+    wasmCommonArgs
+    // {
+      cargoArtifacts = wasmCargoArtifacts;
+      nativeBuildInputs = [
+        pkgs.wasm-bindgen-cli
+        pkgs.binaryen
+      ];
+      doInstallCargoArtifacts = false;
+      installPhaseCommand = ''
+        mkdir -p "$out"
+        wasm-bindgen --target web --out-dir "$out" \
+          target/wasm32-unknown-unknown/wasm-release/proxeny_core_wasm.wasm
+        wasm-opt -Oz \
+          --enable-bulk-memory \
+          --enable-nontrapping-float-to-int \
+          --enable-sign-ext \
+          --enable-mutable-globals \
+          --enable-reference-types \
+          --enable-multivalue \
+          -o "$out/proxeny_core_wasm_bg.wasm" \
+          "$out/proxeny_core_wasm_bg.wasm"
+        gzip_bytes=$(gzip -c -9 "$out/proxeny_core_wasm_bg.wasm" | wc -c | tr -d '[:space:]')
+        if [ "$gzip_bytes" -gt 563200 ]; then
+          echo "WASM gzip size $gzip_bytes exceeds 550 KiB cap (563200 bytes)" >&2
+          exit 1
+        fi
+        expected_sha256=${lib.escapeShellArg (lib.strings.trim (builtins.readFile ./wasm-core.sha256))}
+        actual_sha256=$(sha256sum "$out/proxeny_core_wasm_bg.wasm" | cut -d' ' -f1)
+        if [ "$actual_sha256" != "$expected_sha256" ]; then
+          echo "WASM SHA-256 mismatch: expected $expected_sha256, got $actual_sha256" >&2
+          exit 1
+        fi
+      '';
+    }
+  );
 in
 {
   inherit
@@ -80,16 +161,54 @@ in
     toolchain
     craneLib
     proxeny-coordinator
+    proxeny-core-wasm
     ;
 
   checks = {
-    inherit proxeny-coordinator;
+    inherit proxeny-coordinator proxeny-core-wasm;
     fmt = craneLib.cargoFmt { inherit (commonArgs) src pname version; };
     clippy = craneLib.cargoClippy (
       commonArgs
       // {
         inherit cargoArtifacts;
         cargoClippyExtraArgs = "--workspace --all-targets -- --deny warnings";
+      }
+    );
+    wasm-clippy = craneLib.cargoClippy (
+      wasmCommonArgs
+      // {
+        cargoArtifacts = wasmCargoArtifacts;
+        cargoClippyExtraArgs = "-p proxeny-core-wasm -- --deny warnings";
+      }
+    );
+    wasm-purity = craneLib.mkCargoDerivation (
+      wasmCommonArgs
+      // {
+        cargoArtifacts = wasmCargoArtifacts;
+        pnameSuffix = "-purity";
+        buildPhaseCargoCommand = ''
+          wasm_tree=$(cargo tree --offline --locked -p proxeny-core-wasm --target wasm32-unknown-unknown -e normal,build)
+          if echo "$wasm_tree" | grep -E '(^| )(getrandom|cc|ring|rayon|js-sys|web-sys|crossbeam(-utils|-epoch|-deque)?|tracing-subscriber) '; then
+            echo "Forbidden runtime/RNG/thread crate found in proxeny-core-wasm dependency graph" >&2
+            exit 1
+          fi
+          core_tree=$(cargo tree --offline --locked -p proxeny-core --no-default-features --target wasm32-unknown-unknown -e normal,build)
+          if echo "$core_tree" | grep -E '(^| )(getrandom|cc|ring|rayon|js-sys|web-sys|crossbeam(-utils|-epoch|-deque)?|tracing-subscriber|wasm-bindgen) '; then
+            echo "Forbidden runtime/RNG/thread/bindgen crate found in proxeny-core --no-default-features graph" >&2
+            exit 1
+          fi
+          cargo check --offline --locked -p proxeny-core --no-default-features --target wasm32-unknown-unknown
+        '';
+        doInstallCargoArtifacts = false;
+        installPhaseCommand = "touch $out";
+      }
+    );
+    core-no-default-features = craneLib.cargoTest (
+      commonArgs
+      // {
+        inherit cargoArtifacts;
+        pnameSuffix = "-core-no-default-features";
+        cargoTestExtraArgs = "-p proxeny-core --no-default-features";
       }
     );
     test = craneLib.cargoTest (

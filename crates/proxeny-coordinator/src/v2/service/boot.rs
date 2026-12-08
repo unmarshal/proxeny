@@ -31,6 +31,7 @@ impl V2Node {
             return Err(ServiceError::Inconsistent("Circuit key pin mismatch"));
         }
         let mut state = V2ProtocolState::new(V2GenesisDoc::from_json(genesis)?.config()?)?;
+        state.bind_verifying_keys(&keys)?;
         if tenant != id.as_str() || state.deployment_id() != id {
             return Err(ServiceError::Inconsistent("Wrong deployment"));
         }

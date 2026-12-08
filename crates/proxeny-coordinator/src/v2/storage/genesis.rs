@@ -38,6 +38,10 @@ impl V2GenesisDoc {
             initial_epoch: serde_json::from_value(v["initial_epoch"].clone())?,
             directory: serde_json::from_value(v["directory"].clone())?,
             bans: serde_json::from_value(v["bans"].clone())?,
+            verifying_key_digests: match v.get("verifying_key_digests") {
+                None | Some(Value::Null) => None,
+                Some(pins) => Some(serde_json::from_value(pins.clone())?),
+            },
         })
     }
 }
@@ -64,10 +68,14 @@ impl TryFrom<&V2GenesisDoc> for GenesisConfig {
 
 impl From<&GenesisConfig> for V2GenesisDoc {
     fn from(g: &GenesisConfig) -> Self {
-        Self(json!({
+        let mut doc = json!({
             "deployment_id":g.deployment_id,"origin":g.origin,"coord_checkpoint_pk":g.coord_checkpoint_pk,
             "admin_set":g.admin_set,"policy":g.policy,"witnesses":g.witnesses,"transport_mode":g.transport_mode,
             "recovery_root_pk":g.recovery_root_pk,"initial_epoch":g.initial_epoch,"directory":g.directory,"bans":g.bans
-        }))
+        });
+        if let Some(pins) = g.verifying_key_digests {
+            doc["verifying_key_digests"] = json!(pins);
+        }
+        Self(doc)
     }
 }

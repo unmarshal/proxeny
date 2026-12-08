@@ -1,20 +1,10 @@
 use super::*;
 use proxeny_core::v2::{
-    state::{
-        EmergencyMode, EpochAuditNote, GovAuthorization as Gov, LeafEvidence as E,
-        ModerationAuthorization as Mod, PollHistory,
-    },
-    state_log::TypeHead,
+    state::{LeafEvidence as E, PollHistory},
+    wire_evidence,
 };
-use serde_json::json;
 
-mod governance;
-mod moderation;
-
-pub(in crate::v2) use governance::governance;
-pub(super) use governance::governance_aux;
-pub(in crate::v2) use moderation::moderation;
-pub(super) use moderation::moderation_aux;
+pub(in crate::v2) use wire_evidence::{governance, governance_aux, moderation, moderation_aux};
 
 pub(super) fn apply(
     db: &Connection,

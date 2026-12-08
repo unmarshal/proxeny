@@ -1,4 +1,8 @@
-{ pkgs, proxeny-coordinator }:
+{
+  pkgs,
+  proxeny-coordinator,
+  proxeny-core-wasm,
+}:
 let
   inherit (pkgs) lib;
 
@@ -155,6 +159,21 @@ in
       node interop/v2/check.mjs
       touch "$out"
     '';
+    v2-wasm-core =
+      pkgs.runCommand "proxeny-v2-wasm-core"
+        (
+          webInputs
+          // {
+            PROXENY_WASM_PKG_DIR = proxeny-core-wasm;
+            PROXENY_REPLAY_FIXTURE = ../crates/proxeny-coordinator/src/v2/service/tests/proofs.json;
+          }
+        )
+        ''
+          ${prepareWeb}
+          node --test tests/v2/wasm_core.mjs
+          node --test tests/v2/wasm_parity.mjs
+          touch "$out"
+        '';
     v2-sdk-unit =
       pkgs.runCommand "proxeny-v2-sdk-unit"
         (

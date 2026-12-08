@@ -2,10 +2,11 @@ import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const reporterUrl = pathToFileURL(resolve(root, 'scripts/mutation-reporter.mjs')).href;
 
 const MUTANTS = [
   // --- pwa/sw.js ---
@@ -998,22 +999,42 @@ function checkSyntax(filePath) {
   return { ok: res.status === 0, error: (res.stderr || res.stdout || '').trim() };
 }
 
-function isAssertionKill(code, output) {
-  if (code === 0) return false;
-  const hasPass = /\bpass [1-9]\d*/iu.test(output) || /^\s*✔ /mu.test(output);
-  const hasFail = /\bfail [1-9]\d*/iu.test(output) || /^\s*✖ /mu.test(output)
-    || /AssertionError|ERR_ASSERTION/u.test(output) || /^not ok \d+/mu.test(output);
-  const loadCrash = /ERR_MODULE_NOT_FOUND|SyntaxError|Cannot find package/u.test(output) && !hasPass && !hasFail;
-  return hasFail && !loadCrash;
+export function parseMutationReport(output) {
+  const matches = [...output.matchAll(/^PROXENY_MUTATION_REPORT:(\{.*\})$/gmu)];
+  if (matches.length === 0) return null;
+  try {
+    return JSON.parse(matches.at(-1)[1]);
+  } catch {
+    return null;
+  }
+}
+
+export function classifyMutantRun({ code, output, baselineTests }) {
+  if (code === 0) return 'SURVIVED';
+  const report = parseMutationReport(output);
+  if (!report || report.fileCrash || report.codeCrash) {
+    return 'ERROR';
+  }
+  const executed = report.passed + report.realTestFailures;
+  if (executed < 1 || (baselineTests && executed < 1)) {
+    return 'ERROR';
+  }
+  return report.realTestFailures >= 1 ? 'KILLED' : 'ERROR';
 }
 
 function runSuite(cwd, suite, extraEnv = {}) {
   return new Promise(resolveRun => {
-    const child = spawn(process.execPath, ['--experimental-test-module-mocks', '--test', suite], {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, ...extraEnv },
-    });
+    const childEnv = { ...process.env, ...extraEnv };
+    delete childEnv.NODE_TEST_CONTEXT;
+    const child = spawn(
+      process.execPath,
+      ['--experimental-test-module-mocks', '--test', `--test-reporter=${reporterUrl}`, suite],
+      {
+        cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: childEnv,
+      },
+    );
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
@@ -1043,6 +1064,7 @@ async function main() {
   const workspaces = Array.from({ length: workerCount }, () => createWorkspace());
   let cursor = 0;
   const results = new Array(selected.length);
+  const baselineTests = new Map();
 
   try {
     // Baseline verification: fail loudly if any suite fails unmutated or executes zero tests.
@@ -1050,12 +1072,20 @@ async function main() {
     for (const suite of uniqueSuites) {
       const base = await runSuite(workspaces[0], suite);
       const output = base.stdout + '\n' + base.stderr;
-      const passedTests = /\bpass [1-9]\d*/iu.test(output) || /^\s*✔ /mu.test(output);
-      if (base.code !== 0 || !passedTests) {
+      const report = parseMutationReport(output);
+      if (
+        base.code !== 0 ||
+        !report ||
+        report.fileCrash ||
+        report.codeCrash ||
+        report.realTestFailures !== 0 ||
+        report.passed < 1
+      ) {
         console.error(`Baseline verification failed for ${suite} (code=${base.code}):\n${output}`);
         process.exitCode = 1;
         return;
       }
+      baselineTests.set(suite, report.passed);
     }
 
     async function worker(workDir) {
@@ -1083,11 +1113,13 @@ async function main() {
             const extraEnv = mutant.file === 'pwa/index.html' ? {} : { PROXENY_SKIP_CHROME_PROBE: '1' };
             const run = await runSuite(workDir, mutant.suite, extraEnv);
             const output = run.stdout + '\n' + run.stderr;
-            if (isAssertionKill(run.code, output)) {
-              status = 'KILLED';
-            } else if (run.code !== 0) {
-              status = 'ERROR';
-              detail = output.slice(0, 400);
+            status = classifyMutantRun({
+              code: run.code,
+              output,
+              baselineTests: baselineTests.get(mutant.suite),
+            });
+            if (status !== 'KILLED' && run.code !== 0) {
+              detail = output.slice(0, 600);
             }
           }
         } finally {
@@ -1117,4 +1149,6 @@ async function main() {
   }
 }
 
-await main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
+}

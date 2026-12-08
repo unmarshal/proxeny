@@ -1,17 +1,15 @@
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::AeadInPlace};
 use ark_bn254::Fr;
 use ark_ff::{AdditiveGroup, BigInt, PrimeField};
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use ed25519_dalek::{Signature, VerifyingKey};
-use light_poseidon::{Poseidon, PoseidonHasher};
-use ring::{
-    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
-    hkdf::{HKDF_SHA256, KeyType, Salt},
-    hmac,
-};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
 
 use super::{
+    poseidon::{poseidon_hash2, poseidon_hash3, poseidon_hash4, poseidon_hash5},
     tlog::encode_base64,
     types::{
         AdmitKind, BanEntry, Bn254Scalar, Ed25519PubKeyBytes, Epoch, Handle, LogSeq, NonZeroSha256,
@@ -64,23 +62,13 @@ pub fn verify_ed25519_strict_value(
     verify_ed25519_strict_bytes(pub_bytes, &canonical(value), sig_bytes)
 }
 
-struct HkdfLength(usize);
-
-impl KeyType for HkdfLength {
-    fn len(&self) -> usize {
-        self.0
-    }
-}
+const AES_GCM_TAG_BYTES: usize = 16;
 
 pub fn derive_hkdf(ikm: &[u8], info: &Value, out: &mut [u8]) -> Result<(), Rejection> {
     let salt = Sha256::digest(b"introducer/hkdf/v1");
-    let prk = Salt::new(HKDF_SHA256, &salt).extract(ikm);
+    let hkdf = Hkdf::<Sha256>::new(Some(&salt), ikm);
     let info_bytes = canonical(info);
-    let info = [info_bytes.as_slice()];
-    let okm = prk
-        .expand(&info, HkdfLength(out.len()))
-        .map_err(|_| Rejection::bad("Invalid HKDF output length"))?;
-    okm.fill(out)
+    hkdf.expand(&info_bytes, out)
         .map_err(|_| Rejection::bad("Invalid HKDF output length"))
 }
 
@@ -179,14 +167,10 @@ pub fn derive_admin_kem_seed(entropy: &[u8; 16], d: &DeploymentId) -> Result<[u8
 
 #[must_use]
 pub fn derive_read_token(board_key_e: &[u8; 32], d: &DeploymentId, epoch: Epoch) -> [u8; 32] {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, board_key_e);
-    hmac::sign(
-        &key,
-        &canonical(&epoch_info("proxeny-read-token-v2", d, epoch)),
-    )
-    .as_ref()
-    .try_into()
-    .expect("HMAC-SHA256 yields 32 bytes")
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(board_key_e).expect("HMAC accepts any key size");
+    mac.update(&canonical(&epoch_info("proxeny-read-token-v2", d, epoch)));
+    mac.finalize().into_bytes().into()
 }
 
 #[must_use]
@@ -222,8 +206,8 @@ fn backchain_aad(d: &DeploymentId, epoch: Epoch) -> Result<Vec<u8>, Rejection> {
     ])))
 }
 
-fn aes256_key(bytes: &[u8; 32]) -> LessSafeKey {
-    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, bytes).expect("AES-256 requires 32 bytes"))
+fn aes256_key(bytes: &[u8; 32]) -> Aes256Gcm {
+    Aes256Gcm::new(bytes.into())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,13 +247,9 @@ pub fn seal_persona_name(
     let mut raw = nonce.to_vec();
     raw.extend_from_slice(handle.as_str().as_bytes());
     let tag = aes256_key(persona_log_key_e)
-        .seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad),
-            &mut raw[12..],
-        )
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut raw[12..])
         .map_err(|_| Rejection::bad("Could not seal persona name"))?;
-    raw.extend_from_slice(tag.as_ref());
+    raw.extend_from_slice(tag.as_slice());
     Ok(raw)
 }
 
@@ -288,19 +268,18 @@ pub fn open_persona_name(
     let Some((nonce, ciphertext)) = raw_ciphertext.split_first_chunk::<12>() else {
         return Ok(NameDecryption::Undecryptable);
     };
-    if ciphertext.len() < AES_256_GCM.tag_len() {
+    if ciphertext.len() < AES_GCM_TAG_BYTES {
         return Ok(NameDecryption::Undecryptable);
     }
     let aad = persona_name_aad(d, claim_epoch, claim_seq, persona_pk_hash);
     let mut buffer = ciphertext.to_vec();
-    let Ok(plaintext) = aes256_key(persona_log_key_e).open_in_place(
-        Nonce::assume_unique_for_key(*nonce),
-        Aad::from(aad),
-        &mut buffer,
-    ) else {
+    if aes256_key(persona_log_key_e)
+        .decrypt_in_place(Nonce::from_slice(nonce), &aad, &mut buffer)
+        .is_err()
+    {
         return Ok(NameDecryption::Undecryptable);
-    };
-    let Ok(text) = std::str::from_utf8(plaintext) else {
+    }
+    let Ok(text) = std::str::from_utf8(&buffer) else {
         return Ok(NameDecryption::InvalidHandle);
     };
     Ok(match Handle::parse(text) {
@@ -322,13 +301,9 @@ pub fn seal_prev_key_wrap(
     wrapped[..12].copy_from_slice(&nonce);
     wrapped[12..44].copy_from_slice(prev_board_key);
     let tag = aes256_key(backchain_wrap_key_e)
-        .seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(&aad),
-            &mut wrapped[12..44],
-        )
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut wrapped[12..44])
         .map_err(|_| Rejection::bad("Could not seal previous board key"))?;
-    wrapped[44..].copy_from_slice(tag.as_ref());
+    wrapped[44..].copy_from_slice(tag.as_slice());
     Ok(wrapped)
 }
 
@@ -342,19 +317,13 @@ pub fn open_prev_key_wrap(
     let (nonce, ciphertext) = wrapped
         .split_first_chunk::<12>()
         .expect("wrap contains a nonce");
-    let mut ciphertext: [u8; 48] = ciphertext
-        .try_into()
-        .expect("wrap contains a ciphertext and tag");
-    let plaintext = aes256_key(backchain_wrap_key_e)
-        .open_in_place(
-            Nonce::assume_unique_for_key(*nonce),
-            Aad::from(&aad),
-            &mut ciphertext,
-        )
+    let mut buffer = ciphertext.to_vec();
+    aes256_key(backchain_wrap_key_e)
+        .decrypt_in_place(Nonce::from_slice(nonce), &aad, &mut buffer)
         .map_err(|_| Rejection::bad("Invalid previous board key wrap"))?;
-    Ok(plaintext
+    buffer
         .try_into()
-        .expect("authenticated board key has 32 bytes"))
+        .map_err(|_| Rejection::bad("Invalid previous board key wrap"))
 }
 
 #[must_use]
@@ -372,21 +341,14 @@ pub fn ban_sentinel() -> Fr {
     ]))))
 }
 
-fn poseidon<const N: usize>(inputs: [Fr; N]) -> Fr {
-    Poseidon::<Fr>::new_circom(N)
-        .expect("supported Circom Poseidon arity")
-        .hash(&inputs)
-        .expect("input count matches the Poseidon arity")
-}
-
 #[must_use]
 pub fn derive_directory_id(d_hash: Fr, s: Fr) -> Fr {
-    poseidon([Fr::from(TAG_DIR_ID), d_hash, s])
+    poseidon_hash3(Fr::from(TAG_DIR_ID), d_hash, s)
 }
 
 #[must_use]
 pub fn derive_epoch_secret_scalar(d_hash: Fr, s: Fr, e: Epoch) -> Fr {
-    let mut limbs = poseidon([Fr::from(TAG_TERM_SK), d_hash, s, Fr::from(e.get())])
+    let mut limbs = poseidon_hash4(Fr::from(TAG_TERM_SK), d_hash, s, Fr::from(e.get()))
         .into_bigint()
         .0;
     // Circom keeps bits 0 through 249 of the canonical field integer.
@@ -402,29 +364,29 @@ pub fn baby_pbk(sk: Fr) -> (Fr, Fr) {
 #[must_use]
 pub fn derive_epoch_commitment(d_hash: Fr, s: Fr, e: Epoch) -> (Fr, Fr) {
     let sk_e = derive_epoch_secret_scalar(d_hash, s, e);
-    let point = baby_pbk(sk_e);
-    (sk_e, poseidon(<[Fr; 2]>::from(point)))
+    let (x, y) = baby_pbk(sk_e);
+    (sk_e, poseidon_hash2(x, y))
 }
 
 #[must_use]
 pub fn derive_persona_tag(d_hash: Fr, s: Fr, tag_nonce: Fr) -> Fr {
-    poseidon([Fr::from(TAG_BAN_TAG), d_hash, s, tag_nonce])
+    poseidon_hash4(Fr::from(TAG_BAN_TAG), d_hash, s, tag_nonce)
 }
 
 #[must_use]
 pub fn derive_link_tag(d_hash: Fr, s: Fr, link_nonce: Fr) -> Fr {
-    poseidon([Fr::from(TAG_LINK_TAG), d_hash, s, link_nonce])
+    poseidon_hash4(Fr::from(TAG_LINK_TAG), d_hash, s, link_nonce)
 }
 
 #[must_use]
 pub fn derive_claim_nullifier(d_hash: Fr, s: Fr, e: Epoch, slot: PersonaSlot) -> Fr {
-    poseidon([
+    poseidon_hash5(
         Fr::from(TAG_CLAIM_NULLIFIER),
         d_hash,
         s,
         Fr::from(e.get()),
         Fr::from(slot.as_u8()),
-    ])
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -914,7 +876,7 @@ mod tests {
     #[test]
     fn persona_name_checks_digest_then_aead_then_grammar() {
         use super::{
-            Aad, Handle, NameDecryption, Nonce, Sha256, aes256_key, open_persona_name,
+            AeadInPlace, Handle, NameDecryption, Nonce, Sha256, aes256_key, open_persona_name,
             persona_name_aad, seal_persona_name,
         };
         let d = "test".parse().unwrap();
@@ -958,6 +920,19 @@ mod tests {
                 Ok(NameDecryption::Undecryptable)
             );
         }
+        // Exact 12-byte nonce + 16-byte tag boundary (`28` bytes): corrupted tag -> Undecryptable,
+        // authentic empty plaintext -> InvalidHandle.
+        let bad_28 = [0_u8; 12 + super::AES_GCM_TAG_BYTES];
+        assert_eq!(open(&key, &bad_28, seq), Ok(NameDecryption::Undecryptable));
+        let mut empty_ct = Vec::new();
+        let empty_aad = persona_name_aad(&d, epoch, seq, &pk);
+        aes256_key(&key)
+            .encrypt_in_place(Nonce::from_slice(&[10; 12]), &empty_aad, &mut empty_ct)
+            .unwrap();
+        let mut raw_28 = [10; 12].to_vec();
+        raw_28.extend_from_slice(&empty_ct);
+        assert_eq!(raw_28.len(), 12 + super::AES_GCM_TAG_BYTES);
+        assert_eq!(open(&key, &raw_28, seq), Ok(NameDecryption::InvalidHandle));
         for (nonce, text) in [
             (7, b"@owner".as_slice()),
             (8, "\u{feff}".as_bytes()),
@@ -966,9 +941,9 @@ mod tests {
             let mut ciphertext = text.to_vec();
             let nonce = [nonce; 12];
             aes256_key(&key)
-                .seal_in_place_append_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(persona_name_aad(&d, epoch, seq, &pk)),
+                .encrypt_in_place(
+                    Nonce::from_slice(&nonce),
+                    &persona_name_aad(&d, epoch, seq, &pk),
                     &mut ciphertext,
                 )
                 .unwrap();

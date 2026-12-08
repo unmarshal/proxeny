@@ -5,7 +5,6 @@
 use ark_bn254::{Bn254, Fq, Fr};
 use ark_ff::PrimeField;
 use ark_groth16::PreparedVerifyingKey;
-use light_poseidon::{Poseidon, PoseidonHasher};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,7 +15,7 @@ use std::{
 
 use super::{
     crypto,
-    groth16::V2Groth16Proof,
+    groth16::{PreparedV2VerifyingKeys, V2Groth16Proof},
     payloads::{
         AdminMember, AdminQuorumCert, AdminSetConfig, AdmissionCertPayload, AuthorityGovPayload,
         AuthorityGovRecord, EnrollmentSealBlob, GatewayConfigPayload, HybridPubKey,
@@ -26,6 +25,7 @@ use super::{
         WitnessSetPayload, XWingPublicKey, canonical_json_digest, decode_verified_json_payload,
         verify_admin_quorum_cert, verify_mod_accept, verify_payload_digest,
     },
+    poseidon::poseidon_hash2,
     pow::{LiveReadTokenWindow, ReadTokenEpochHash},
     state_log::{LeafHeader, StateLeaf, TypeHead, state_leaf_hash, step_type_heads},
     tlog::{self, CheckpointBody, IncrementalMerkleTree},
@@ -157,6 +157,7 @@ pub struct GenesisConfig {
     pub initial_epoch: Option<Epoch>,
     pub directory: Vec<Bn254Scalar>,
     pub bans: Vec<BanEntry>,
+    pub verifying_key_digests: Option<[Sha256Digest; 3]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,27 +218,25 @@ impl MembershipTree {
         if !self.members.insert(leaf) {
             return Err(Rejection::bad("Duplicate tree leaf"));
         }
-        let mut h = Poseidon::<Fr>::new_circom(2).expect("two-input Poseidon");
         let mut branch = leaf.to_fr();
         for peak in &mut self.peaks {
             let Some(left) = peak.take() else {
                 *peak = Some(branch);
                 return Ok(());
             };
-            branch = h.hash(&[left, branch]).expect("two fields");
+            branch = poseidon_hash2(left, branch);
         }
         self.peaks.push(Some(branch));
         Ok(())
     }
 
     fn root(&self) -> Bn254Scalar {
-        let mut h = Poseidon::<Fr>::new_circom(2).expect("two-input Poseidon");
         let root = self
             .peaks
             .iter()
             .flatten()
             .copied()
-            .reduce(|right, left| h.hash(&[left, right]).expect("two fields"));
+            .reduce(|right, left| poseidon_hash2(left, right));
         Bn254Scalar::from_fr(root.unwrap_or_default())
     }
 }
@@ -369,6 +368,7 @@ pub enum LeafEvidence<'a> {
 #[derive(Clone)]
 pub struct V2ProtocolState {
     proof_keys: Option<Box<[PreparedVerifyingKey<Bn254>; 3]>>,
+    verifying_key_digests: Option<[Sha256Digest; 3]>,
     pub(super) deployment_id: DeploymentId,
     pub(super) origin: String,
     pub(super) coord_checkpoint_pk: Ed25519PubKeyBytes,
@@ -430,8 +430,14 @@ impl V2ProtocolState {
         {
             return Err(Rejection::bad("Invalid genesis ban"));
         }
+        if g.verifying_key_digests
+            .is_some_and(|digests| digests.contains(&Sha256Digest::ZERO))
+        {
+            return Err(Rejection::bad("Zero verifying key digest"));
+        }
         Ok(Self {
             proof_keys: None,
+            verifying_key_digests: g.verifying_key_digests,
             deployment_id: g.deployment_id,
             origin: g.origin,
             coord_checkpoint_pk: g.coord_checkpoint_pk,
@@ -515,6 +521,41 @@ impl V2ProtocolState {
     #[must_use]
     pub const fn epochs(&self) -> &BTreeMap<Epoch, EpochState> {
         &self.epochs
+    }
+
+    #[must_use]
+    pub const fn claims(&self) -> &BTreeMap<LogSeq, StoredClaim> {
+        &self.claims
+    }
+
+    #[must_use]
+    pub const fn names(&self) -> &BTreeMap<LogSeq, StoredPersonaName> {
+        &self.names
+    }
+
+    #[must_use]
+    pub const fn migrations(&self) -> &BTreeMap<LogSeq, (String, Ed25519PubKeyBytes)> {
+        &self.migrations
+    }
+
+    #[must_use]
+    pub const fn last_witness_change(&self) -> Option<u64> {
+        self.last_witness_change
+    }
+
+    #[must_use]
+    pub const fn first_epoch(&self) -> Epoch {
+        self.first_epoch
+    }
+
+    #[must_use]
+    pub fn relay_url(&self) -> Option<&str> {
+        self.relay_url.as_deref()
+    }
+
+    #[must_use]
+    pub const fn gateway_digest(&self) -> Option<Sha256Digest> {
+        self.gateway_digest
     }
 
     #[must_use]
@@ -650,7 +691,43 @@ impl V2ProtocolState {
         self.audit_size
     }
 
+    #[must_use]
+    pub const fn verifying_key_digests(&self) -> Option<[Sha256Digest; 3]> {
+        self.verifying_key_digests
+    }
+
+    /// Pins and binds prepared Groth16 verifying keys against optional genesis digest pins.
+    ///
+    /// # Errors
+    /// Rejects keys whose digests differ from the genesis pins or from previously bound keys.
+    pub fn bind_verifying_keys(&mut self, keys: &PreparedV2VerifyingKeys) -> Result<(), Rejection> {
+        if let Some(expected) = self.verifying_key_digests
+            && expected != keys.digests()
+        {
+            return Err(Rejection::bad("Verifying keys differ from genesis pins"));
+        }
+        let v = keys.as_v2_keys();
+        if let Some(pinned) = &self.proof_keys
+            && (&pinned[0], &pinned[1], &pinned[2]) != (v.join_gate, v.claim_gate, v.ban_chunk_gate)
+        {
+            return Err(Rejection::bad(
+                "Verifying keys differ from authenticated replay",
+            ));
+        }
+        self.proof_keys = Some(Box::new([
+            v.join_gate.clone(),
+            v.claim_gate.clone(),
+            v.ban_chunk_gate.clone(),
+        ]));
+        Ok(())
+    }
+
     pub(super) fn check_proof_keys(&self, keys: &V2VerifyingKeys<'_>) -> Result<(), Rejection> {
+        if self.verifying_key_digests.is_some() && self.proof_keys.is_none() {
+            return Err(Rejection::bad(
+                "Genesis verifying-key pins require bound verifying keys",
+            ));
+        }
         if let Some(pinned) = &self.proof_keys
             && (&pinned[0], &pinned[1], &pinned[2])
                 != (keys.join_gate, keys.claim_gate, keys.ban_chunk_gate)
@@ -661,7 +738,8 @@ impl V2ProtocolState {
         }
         Ok(())
     }
-    pub(super) fn witness_change_after(&self, size: u64) -> bool {
+    #[must_use]
+    pub fn witness_change_after(&self, size: u64) -> bool {
         self.last_witness_change.is_some_and(|seq| seq >= size)
     }
     #[must_use]
@@ -2128,6 +2206,7 @@ mod tests {
             initial_epoch: Some(epoch),
             directory: vec![],
             bans: vec![],
+            verifying_key_digests: None,
         })
         .unwrap();
         (state, claim)

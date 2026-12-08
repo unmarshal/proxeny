@@ -344,6 +344,7 @@ pub(crate) fn mldsa65_verify_bytes(key: &str, message: &[u8], signature: &str) -
 pub struct EpochKey {
     spki: String,
     pub key_id: String,
+    #[cfg_attr(not(feature = "v1-rsa"), allow(dead_code))]
     pkcs1: Vec<u8>,
 }
 
@@ -377,6 +378,7 @@ impl EpochKey {
         &self.spki
     }
 
+    #[cfg(feature = "v1-rsa")]
     pub fn verify_renewal(&self, message: &[u8; 32], signature: &[u8; RSA_BYTES]) -> bool {
         // Ring's PSS verifier requires the salt length to equal the SHA-384 digest length.
         ring::signature::UnparsedPublicKey::new(
@@ -433,6 +435,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "v1-rsa")]
     #[test]
     fn verifies_rfc9474_blind_signature_and_exact_salt_length() {
         let fixture: Value =

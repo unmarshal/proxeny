@@ -14,9 +14,24 @@ build:
 
 clippy:
     cargo clippy --locked --workspace --all-targets -- --deny warnings
+    cargo clippy --locked --target wasm32-unknown-unknown -p proxeny-core-wasm -- --deny warnings
 
 test *args:
     cargo test --locked --workspace "$@"
+
+wasm-purity:
+    if cargo tree --locked -p proxeny-core-wasm --target wasm32-unknown-unknown -e normal,build | grep -E '(^| )(getrandom|cc|ring|rayon|js-sys|web-sys|crossbeam(-utils|-epoch|-deque)?|tracing-subscriber) '; then \
+      echo "Forbidden runtime/RNG/thread crate found in proxeny-core-wasm dependency graph" >&2; \
+      exit 1; \
+    fi
+    if cargo tree --locked -p proxeny-core --no-default-features --target wasm32-unknown-unknown -e normal,build | grep -E '(^| )(getrandom|cc|ring|rayon|js-sys|web-sys|crossbeam(-utils|-epoch|-deque)?|tracing-subscriber|wasm-bindgen) '; then \
+      echo "Forbidden runtime/RNG/thread/bindgen crate found in proxeny-core --no-default-features graph" >&2; \
+      exit 1; \
+    fi
+    cargo check --locked -p proxeny-core --no-default-features --target wasm32-unknown-unknown
+
+wasm-build:
+    node scripts/build-wasm.mjs
 
 web-build:
     node scripts/build.mjs
@@ -48,13 +63,21 @@ lint:
 mutate *args:
     node scripts/mutation-check.mjs "$@"
 
+mutate-rust *args:
+    cargo mutants -C --locked -p proxeny-core "$@"
+
 check:
     cargo fmt --all -- --check
     nix fmt -- --check
     just clippy
     just test
+    cargo test --locked -p proxeny-core --no-default-features
     bash interop/v2/check.sh
     node tests/v2_sdk_unit.test.mjs
+    just wasm-purity
+    just wasm-build
+    node --test tests/v2/wasm_core.mjs
+    node --test tests/v2/wasm_parity.mjs
     just lint
 
 check-nix:
