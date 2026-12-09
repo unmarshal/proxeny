@@ -1,5 +1,13 @@
 export {
   AuditAlarmKind,
+  MAX_COMPANION_BLOB_BYTES,
+  MAX_ENROLLMENT_SEAL_BLOB_BYTES,
+  MAX_ENROLLMENT_SEAL_RECORDS,
+  MAX_POLL_SEAL_BLOB_BYTES,
+  MAX_POLL_SEAL_VOTES,
+  MAX_VOTE_ENCRYPTED_CHOICE_BYTES,
+  MAX_VOTE_RECORD_JSON_BYTES,
+  STANDARD_BODY_CAP_BYTES,
   V2AuditAlarm,
   WasmTrapResetError,
   WASM_BYTE_CAPS,
@@ -17,7 +25,7 @@ export * from './crypto.mjs';
 export * from './prover.mjs';
 export * from './transport.mjs';
 export * from './state.mjs';
-export { parsePin, pinFromState, serializePin, syncStateLog, verifyClientSync } from './sync.mjs';
+export { StateOwnership, parsePin, pinFromState, serializePin, syncStateLog, verifyClientSync } from './sync.mjs';
 export * from './client.mjs';
 export * from './config.mjs';
 // This entry point also supports the offline resolver's nameBlobs argument.

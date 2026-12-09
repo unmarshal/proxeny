@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
 use ark_ec::AffineRepr;
 use ark_ff::{BigInt, BigInteger, PrimeField};
@@ -78,11 +80,11 @@ fn validate_g2(point: &G2Affine) -> Result<(), Rejection> {
 }
 
 /// Prepared circuit keys and content addresses in join, claim, ban-chunk order.
+/// Shared via `Arc` so cloning `V2ProtocolState` or binding keys onto new states does not
+/// duplicate ~175 KB of prepared BN254 pairing data.
 #[derive(Clone)]
 pub struct PreparedV2VerifyingKeys {
-    join_gate: PreparedVerifyingKey<Bn254>,
-    claim_gate: PreparedVerifyingKey<Bn254>,
-    ban_chunk_gate: PreparedVerifyingKey<Bn254>,
+    keys: Arc<[PreparedVerifyingKey<Bn254>; 3]>,
     digests: [Sha256Digest; 3],
 }
 
@@ -95,9 +97,11 @@ impl PreparedV2VerifyingKeys {
         ban_chunk: &Value,
     ) -> Result<Self, Rejection> {
         Ok(Self {
-            join_gate: parse_snarkjs_vkey(join)?,
-            claim_gate: parse_snarkjs_vkey(claim)?,
-            ban_chunk_gate: parse_snarkjs_vkey(ban_chunk)?,
+            keys: Arc::new([
+                parse_snarkjs_vkey(join)?,
+                parse_snarkjs_vkey(claim)?,
+                parse_snarkjs_vkey(ban_chunk)?,
+            ]),
             digests: [
                 canonical_json_digest(join)?,
                 canonical_json_digest(claim)?,
@@ -107,12 +111,17 @@ impl PreparedV2VerifyingKeys {
     }
 
     #[must_use]
-    pub const fn as_v2_keys(&self) -> V2VerifyingKeys<'_> {
+    pub fn as_v2_keys(&self) -> V2VerifyingKeys<'_> {
         V2VerifyingKeys {
-            join_gate: &self.join_gate,
-            claim_gate: &self.claim_gate,
-            ban_chunk_gate: &self.ban_chunk_gate,
+            join_gate: &self.keys[0],
+            claim_gate: &self.keys[1],
+            ban_chunk_gate: &self.keys[2],
         }
+    }
+
+    #[must_use]
+    pub(super) fn shared_keys(&self) -> Arc<[PreparedVerifyingKey<Bn254>; 3]> {
+        Arc::clone(&self.keys)
     }
 
     #[must_use]

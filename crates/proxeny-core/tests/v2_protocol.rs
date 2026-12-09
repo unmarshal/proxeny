@@ -5556,6 +5556,189 @@ fn slice_b_core_apis_projections_and_optional_keys() {
     );
 }
 
+#[test]
+fn enrollment_seal_rejects_oversized_batch_with_alarm_and_caps_root_computation() {
+    use ark_bn254::Fr;
+    use proxeny_core::v2::payloads::{MAX_ENROLLMENT_SEAL_BLOB_BYTES, MAX_ENROLLMENT_SEAL_RECORDS};
+
+    let mut r = Replay::new(0);
+    r.open(e(42), EmergencyMode::Normal, 10, Bn254Scalar::ZERO)
+        .unwrap();
+    r.now = 10;
+    r.activate(e(42)).unwrap();
+
+    // compute_next_enrollment_root rejects > MAX_ENROLLMENT_SEAL_RECORDS commitments.
+    let too_many_commitments: Vec<Bn254Scalar> = (1..=(MAX_ENROLLMENT_SEAL_RECORDS + 1))
+        .map(|i| Bn254Scalar::from_fr(Fr::from(u64::try_from(i).unwrap())))
+        .collect();
+    assert_eq!(
+        r.state
+            .compute_next_enrollment_root(e(42), &too_many_commitments),
+        Err(Rejection::bad("Enrollment batch exceeds limit"))
+    );
+
+    // An EnrollmentSeal leaf declaring batch_count > MAX_ENROLLMENT_SEAL_RECORDS triggers InvalidEnrollmentSeal.
+    let over_count = u32::try_from(MAX_ENROLLMENT_SEAL_RECORDS + 1).unwrap();
+    let dummy_raw = b"[]";
+    let dummy_digest = hash(dummy_raw);
+    let log_seq = r.state.next_header().log_seq;
+    let one = Bn254Scalar::from_fr(Fr::from(1u64));
+    let leaf_over_count = StateLeaf::EnrollmentSeal {
+        header: r.state.next_header(),
+        epoch: e(42),
+        batch_count: over_count,
+        batch_digest: dummy_digest,
+        merkle_root_e: one,
+        coord_sig: sig(
+            0x44,
+            &c::enrollment_seal_sig_preimage(&d(), log_seq, e(42), over_count, dummy_digest, one),
+        ),
+    };
+    assert_eq!(
+        r.state.apply(
+            &leaf_over_count,
+            LeafEvidence::Enrollment(dummy_raw),
+            TimeCheck::HistoricalReplay,
+            &keys(),
+        ),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::InvalidEnrollmentSeal {
+                log_seq,
+                epoch: e(42),
+            }
+        ))
+    );
+
+    // A companion blob exceeding MAX_ENROLLMENT_SEAL_BLOB_BYTES triggers InvalidEnrollmentSeal before JSON parsing.
+    let huge_raw = vec![b' '; MAX_ENROLLMENT_SEAL_BLOB_BYTES + 1];
+    let huge_digest = hash(&huge_raw);
+    let leaf_over_bytes = StateLeaf::EnrollmentSeal {
+        header: r.state.next_header(),
+        epoch: e(42),
+        batch_count: 1,
+        batch_digest: huge_digest,
+        merkle_root_e: one,
+        coord_sig: sig(
+            0x44,
+            &c::enrollment_seal_sig_preimage(&d(), log_seq, e(42), 1, huge_digest, one),
+        ),
+    };
+    assert_eq!(
+        r.state.apply(
+            &leaf_over_bytes,
+            LeafEvidence::Enrollment(&huge_raw),
+            TimeCheck::HistoricalReplay,
+            &keys(),
+        ),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::InvalidEnrollmentSeal {
+                log_seq,
+                epoch: e(42),
+            }
+        ))
+    );
+}
+
+#[test]
+fn poll_seal_rejects_oversized_vote_count_and_blob_with_alarm() {
+    use proxeny_core::v2::payloads::{MAX_POLL_SEAL_BLOB_BYTES, MAX_POLL_SEAL_VOTES};
+
+    let mut r = enrolled();
+    r.open(
+        e(43),
+        EmergencyMode::Normal,
+        12,
+        key_scalar("directoryRoot"),
+    )
+    .unwrap();
+    r.now = 12;
+    r.activate(e(43)).unwrap();
+
+    let poll_id = [0x55; 32];
+    let log_seq = r.state.next_header().log_seq;
+    let over_count = u32::try_from(MAX_POLL_SEAL_VOTES + 1).unwrap();
+    let empty_raw = b"[]";
+    let empty_digest = hash(empty_raw);
+    let leaf_over_count = StateLeaf::PollSeal {
+        header: r.state.next_header(),
+        poll_id,
+        epoch: e(42),
+        vote_count: over_count,
+        sorted_votes_digest: empty_digest,
+        coord_sig: sig(
+            0x44,
+            &c::poll_seal_sig_preimage(&d(), log_seq, poll_id, e(42), over_count, empty_digest),
+        ),
+    };
+    let expected_alarm = Err(ApplyError::CompromiseAlarm(AuditAlarm::InvalidPollSeal {
+        log_seq,
+        poll_id: Sha256Digest::from_bytes(poll_id),
+        epoch: e(42),
+    }));
+    assert_eq!(
+        r.state.apply(
+            &leaf_over_count,
+            LeafEvidence::Poll {
+                raw: empty_raw,
+                history: PollHistory { votes: &[] },
+            },
+            TimeCheck::HistoricalReplay,
+            &keys(),
+        ),
+        expected_alarm
+    );
+    let wire_over_count = state_log::encode_state_leaf(&leaf_over_count);
+    let blobs_over_count = BTreeMap::from([(empty_digest, empty_raw.to_vec())]);
+    assert_eq!(
+        r.state.apply_wire(
+            &wire_over_count,
+            &blobs_over_count,
+            &Value::Null,
+            TimeCheck::HistoricalReplay,
+            Some(&keys()),
+        ),
+        expected_alarm
+    );
+
+    let huge_raw = vec![b' '; MAX_POLL_SEAL_BLOB_BYTES + 1];
+    let huge_digest = hash(&huge_raw);
+    let leaf_over_bytes = StateLeaf::PollSeal {
+        header: r.state.next_header(),
+        poll_id,
+        epoch: e(42),
+        vote_count: 1,
+        sorted_votes_digest: huge_digest,
+        coord_sig: sig(
+            0x44,
+            &c::poll_seal_sig_preimage(&d(), log_seq, poll_id, e(42), 1, huge_digest),
+        ),
+    };
+    assert_eq!(
+        r.state.apply(
+            &leaf_over_bytes,
+            LeafEvidence::Poll {
+                raw: &huge_raw,
+                history: PollHistory { votes: &[] },
+            },
+            TimeCheck::HistoricalReplay,
+            &keys(),
+        ),
+        expected_alarm
+    );
+    let wire_over_bytes = state_log::encode_state_leaf(&leaf_over_bytes);
+    let blobs_over_bytes = BTreeMap::from([(huge_digest, huge_raw)]);
+    assert_eq!(
+        r.state.apply_wire(
+            &wire_over_bytes,
+            &blobs_over_bytes,
+            &Value::Null,
+            TimeCheck::HistoricalReplay,
+            Some(&keys()),
+        ),
+        expected_alarm
+    );
+}
+
 // Additional proofs use the public interop witnesses and the same circuit keys.
 // Extra members use secrets 1001..1007 and join nonces 10000 + directory index.
 static SUPPLEMENT: LazyLock<Value> = LazyLock::new(|| {

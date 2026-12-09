@@ -15,7 +15,11 @@ impl write::ContentPermit<'_> {
     pub(in crate::v2) fn vote(self, raw: &[u8]) -> Result<()> {
         let epoch = self.epoch;
         let vote: VoteRecord = serde_json::from_slice(raw)?;
-        if vote.epoch != epoch || vote.encrypted_choice.is_empty() {
+        if vote.epoch != epoch
+            || vote.encrypted_choice.is_empty()
+            || vote.encrypted_choice.len()
+                > proxeny_core::v2::payloads::MAX_VOTE_ENCRYPTED_CHOICE_BYTES
+        {
             return Err(invalid("Invalid vote epoch or ciphertext"));
         }
         self.rt.sql(WritePolicy::ActiveOnly, |db, state, now| {

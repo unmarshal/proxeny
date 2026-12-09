@@ -60,26 +60,27 @@ function dtoHeadsToJs(heads) {
 
 export class V2ClientState {
   #wasm;
-  #founding;
+  #foundingSpec;
 
-  constructor(token, wasmHandle, founding = null) {
+  constructor(token, wasmHandle, foundingSpec) {
     if (token !== internal) {
       throw new TypeError('Use V2ClientState.fromGenesis');
     }
     this.#wasm = wasmHandle;
-    this.#founding = founding ?? this;
+    this.#foundingSpec = foundingSpec;
   }
 
   static fromGenesis(raw, verifyingKeys = null) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new TypeError('Expected genesis configuration object');
     }
-    const handle = ManagedProtocolState.fromGenesis(JSON.stringify(raw), verifyingKeys);
-    return new V2ClientState(internal, handle);
+    const genesisJson = JSON.stringify(raw);
+    const handle = ManagedProtocolState.fromGenesis(genesisJson, verifyingKeys);
+    return new V2ClientState(internal, handle, { genesisJson, verifyingKeys });
   }
 
   clone() {
-    return new V2ClientState(internal, this.#wasm.clone(), this.#founding);
+    return new V2ClientState(internal, this.#wasm.clone(), this.#foundingSpec);
   }
 
   free() {
@@ -101,7 +102,7 @@ export class V2ClientState {
   applyLeaf(leaf, rawLeaf, companions = {}, verifyingKeys = null) {
     const prepared = this.#prepareLeafInput(leaf, rawLeaf, companions);
     const nextWasm = this.#wasm.applyLeaf(prepared.rawLeaf, prepared.auxJson, prepared.blobs, verifyingKeys);
-    return new V2ClientState(internal, nextWasm, this.#founding);
+    return new V2ClientState(internal, nextWasm, this.#foundingSpec);
   }
 
   applyLeafInPlace(leaf, rawLeaf, companions = {}, verifyingKeys = null) {
@@ -143,7 +144,12 @@ export class V2ClientState {
   }
 
   foundingState() {
-    return this.#founding;
+    const { genesisJson, verifyingKeys } = this.#foundingSpec;
+    return new V2ClientState(
+      internal,
+      ManagedProtocolState.fromGenesis(genesisJson, verifyingKeys),
+      this.#foundingSpec,
+    );
   }
 
   prefixRoot(size) {

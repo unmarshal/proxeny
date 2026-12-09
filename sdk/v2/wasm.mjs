@@ -4,14 +4,47 @@ const ALLOWED_WASM_IMPORTS = Object.freeze([
   /^__wbindgen_init_externref_table$/u,
 ]);
 
+export const STANDARD_BODY_CAP_BYTES = 32 * 1024;
+export const MAX_ENROLLMENT_SEAL_RECORDS = 1024;
+export const MAX_ENROLLMENT_SEAL_BLOB_BYTES =
+  MAX_ENROLLMENT_SEAL_RECORDS * (STANDARD_BODY_CAP_BYTES + 1) + 1;
+export const MAX_POLL_SEAL_VOTES = 1 << 16;
+export const MAX_VOTE_ENCRYPTED_CHOICE_BYTES = 256;
+export const MAX_VOTE_RECORD_JSON_BYTES =
+  104 + 20 + 78 + 78 + 64 + 512 + Math.ceil(MAX_VOTE_ENCRYPTED_CHOICE_BYTES / 3) * 4;
+export const MAX_POLL_SEAL_BLOB_BYTES =
+  MAX_POLL_SEAL_VOTES * (MAX_VOTE_RECORD_JSON_BYTES + 1) + 1;
+export const MAX_COMPANION_BLOB_BYTES = Math.max(
+  MAX_ENROLLMENT_SEAL_BLOB_BYTES,
+  MAX_POLL_SEAL_BLOB_BYTES,
+);
+
+const MAX_BLOBS_PER_LEAF = 16;
+const BLOB_MAP_HEADER_BYTES = 4;
+const BLOB_ENTRY_HEADER_BYTES = 32 + 4;
+const MAX_RAW_LEAF_BYTES = 1024;
+const MAX_AUX_JSON_BYTES = 1024 * 1024;
+const MAX_BATCH_LEAVES = 512;
+
+// Derived from the largest valid companion blob across every blob-carrying `StateLeaf` class
+// (`MAX_COMPANION_BLOB_BYTES = max(PollSeal, EnrollmentSeal)`) plus binary map/batch framing
+// overhead, matching `crates/proxeny-core-wasm/src/dto.rs`.
+const MAX_LEAF_BLOBS_BYTES = MAX_COMPANION_BLOB_BYTES
+  + BLOB_MAP_HEADER_BYTES
+  + MAX_BLOBS_PER_LEAF * BLOB_ENTRY_HEADER_BYTES;
+const MAX_BATCH_BYTES = MAX_LEAF_BLOBS_BYTES
+  + 4
+  + MAX_BATCH_LEAVES * (4 + MAX_RAW_LEAF_BYTES + 1 + 4)
+  + MAX_AUX_JSON_BYTES;
+
 export const WASM_BYTE_CAPS = Object.freeze({
   genesis: 2 * 1024 * 1024,
   vkey: 256 * 1024,
-  rawLeaf: 1024,
-  aux: 1024 * 1024,
+  rawLeaf: MAX_RAW_LEAF_BYTES,
+  aux: MAX_AUX_JSON_BYTES,
   blobs: 8 * 1024 * 1024,
-  leafBlobs: 64 * 1024 * 1024,
-  batch: 64 * 1024 * 1024,
+  leafBlobs: MAX_LEAF_BLOBS_BYTES,
+  batch: MAX_BATCH_BYTES,
   suffixChunk: 4 * 1024 * 1024,
   handleCiphertexts: 16 * 1024 * 1024,
   checkpoint: 64 * 1024,
@@ -20,8 +53,6 @@ export const WASM_BYTE_CAPS = Object.freeze({
   json: 8 * 1024 * 1024,
 });
 
-const MAX_BLOBS_PER_LEAF = 16;
-const MAX_BATCH_LEAVES = 512;
 const SUFFIX_CHUNK_LEAVES = 1024;
 const U64_MAX = (1n << 64n) - 1n;
 const CANONICAL_DECIMAL_RE = /^(?:0|[1-9][0-9]*)$/u;

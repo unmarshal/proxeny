@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    payloads::{AdminQuorumCert, IndexedHybridSig, VoteRecord},
+    payloads::{
+        AdminQuorumCert, IndexedHybridSig, MAX_POLL_SEAL_BLOB_BYTES, MAX_POLL_SEAL_VOTES,
+        VoteRecord,
+    },
     state::{
         ApplyError, AuditAlarm, EmergencyMode, EpochAuditNote, GovAuthorization, LeafEvidence,
         ModerationAuthorization, PollHistory, TimeCheck, V2ProtocolState, V2VerifyingKeys,
@@ -214,6 +217,26 @@ fn map_leaf_error(leaf: &StateLeaf, err: ApplyError) -> ApplyError {
     }
 }
 
+fn decode_poll_seal_votes(
+    vote_count: u32,
+    raw: &[u8],
+    poll_history_override: Option<&[VoteRecord]>,
+) -> Result<Vec<VoteRecord>, Rejection> {
+    if usize::try_from(vote_count)
+        .ok()
+        .is_none_or(|n| n > MAX_POLL_SEAL_VOTES)
+    {
+        return Err(Rejection::bad("Poll seal vote count exceeds limit"));
+    }
+    if raw.len() > MAX_POLL_SEAL_BLOB_BYTES {
+        return Err(Rejection::bad("Poll seal blob exceeds byte limit"));
+    }
+    if poll_history_override.is_some() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_slice(raw).map_err(|_| Rejection::bad("Invalid poll votes"))
+}
+
 impl V2ProtocolState {
     /// Decodes a binary leaf, verifies companion digests and detached wire evidence,
     /// and applies the transition while preserving identical alarm classification.
@@ -318,6 +341,7 @@ impl V2ProtocolState {
                 )
             }
             StateLeaf::PollSeal {
+                vote_count,
                 sorted_votes_digest,
                 ..
             } => {
@@ -325,14 +349,8 @@ impl V2ProtocolState {
                     return Err(Rejection::bad("Unexpected detached evidence").into());
                 }
                 let raw = require_verified_blob(blobs, sorted_votes_digest)?;
-                let decoded: Vec<VoteRecord>;
-                let votes = if let Some(override_votes) = poll_history_override {
-                    override_votes
-                } else {
-                    decoded = serde_json::from_slice(raw)
-                        .map_err(|_| Rejection::bad("Invalid poll votes"))?;
-                    &decoded
-                };
+                let decoded = decode_poll_seal_votes(*vote_count, raw, poll_history_override)?;
+                let votes = poll_history_override.unwrap_or(&decoded);
                 self.apply_with_optional_keys(
                     leaf,
                     LeafEvidence::Poll {

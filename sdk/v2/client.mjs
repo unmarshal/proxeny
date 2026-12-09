@@ -9,7 +9,7 @@ import * as c from './crypto.mjs';
 import { PowScope, PROOF_BUCKET_SECS, WRAP_BUCKET_SECS, solvePow } from './pow.mjs';
 import { proveClaimGate, proveJoinGate, proveSemaphoreMember } from './prover.mjs';
 import { V2ClientState } from './state.mjs';
-import { syncStateLog } from './sync.mjs';
+import { StateOwnership, syncStateLog } from './sync.mjs';
 import { decodeBase64, encodeBase64, parseSignedNote, verifyWitnessedCheckpoint } from './tlog.mjs';
 import { AdmitKind, AuthorityGovKind, ModerationKind, PersonaSlot, bytes, unsigned } from './types.mjs';
 import { signHybridValue, signOperatorControl, unpackPaddedBitmapBucket, unpackPaddedJsonPage,
@@ -24,18 +24,24 @@ const signal = value => String(BigInt('0x' + c.hashValue(value)));
 export async function bootstrapAndSync({ transport, genesis, anchor, pin, verifyingKeys, bootstrapSth, ...options }) {
   const bundle = await transport.bootstrap();
   const state = V2ClientState.fromGenesis(genesis, verifyingKeys);
-  // serve-v2 adds the circuit digests when initializing an offline genesis.
-  const expected = { ...genesis, verifying_key_digests: state.verifyingKeyDigests };
-  if (c.hashValue(expected) !== c.hashValue(bundle.genesis)) throw new Error('Bootstrap differs from trusted genesis');
-  return syncStateLog({
-    ...options,
-    transport,
-    anchor,
-    pin,
-    bootstrap: bundle,
-    bootstrapSth: bootstrapSth === undefined ? bundle.signed_checkpoint : bootstrapSth,
-    state,
-  });
+  try {
+    // serve-v2 adds the circuit digests when initializing an offline genesis.
+    const expected = { ...genesis, verifying_key_digests: state.verifyingKeyDigests };
+    if (c.hashValue(expected) !== c.hashValue(bundle.genesis)) throw new Error('Bootstrap differs from trusted genesis');
+    return await syncStateLog({
+      ...options,
+      transport,
+      anchor,
+      pin,
+      bootstrap: bundle,
+      bootstrapSth: bootstrapSth === undefined ? bundle.signed_checkpoint : bootstrapSth,
+      state,
+      ownership: StateOwnership.DisposeSupersededState,
+    });
+  } catch (err) {
+    state.free();
+    throw err;
+  }
 }
 
 async function aes(operation, secret, iv, additionalData, input) {

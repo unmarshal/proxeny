@@ -108,6 +108,11 @@ test('checkpoint signature and Merkle root are authenticated before companion re
   transport.checkpointHead = () => ({ raw: checkpoint(first, { root: fill(32, 1) }) });
   await assert.rejects(v.syncStateLog({ state: start, anchor, transport }), alarm(A.AuditCheckpointMismatch, 'Checkpoint root conflicts with replay'));
   assert.equal(fetchCount, 0);
+  // Same-size no-op poll with conflicting root hash must also raise AuditCheckpointMismatch without cloning or reading tiles.
+  transport.tile = unexpected;
+  transport.checkpointHead = () => ({ raw: checkpoint(first, { root: fill(32, 2) }) });
+  await assert.rejects(v.syncStateLog({ state: first, anchor, transport }), alarm(A.AuditCheckpointMismatch, 'Checkpoint root conflicts with replay'));
+  assert.equal(fetchCount, 0);
 });
 test('incomplete data tile and missing detached evidence reject at the transport boundary', async () => {
   const item = policy(start);

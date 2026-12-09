@@ -21,7 +21,7 @@ use super::{
     groth16::{
         self, BanChunkPublicInputs, ClaimGatePublicInputs, JoinGatePublicInputs, V2Groth16Proof,
     },
-    pow::{MAX_POW_BITS, MIN_POW_BITS},
+    pow::{MAX_POW_BITS, MIN_POW_BITS, STANDARD_BODY_CAP_BYTES},
     state_log::StateLeaf,
     tlog::{MAX_NOTE_SIGNATURES, decode_base64, encode_base64},
     types::{
@@ -293,6 +293,36 @@ pub const MAX_WRAPS_PER_OPEN: u32 = 3;
 pub const MAX_WRAP_BATCH_SLOTS: u8 = 16;
 /// Maximum age of a recovery proposal at live append.
 pub const MAX_RECOVERY_PROPOSAL_SKEW_SECS: u64 = 300;
+/// Maximum number of `JoinProofRecord` entries permitted in a single `EnrollmentSeal` batch.
+/// Pending queues exceeding this limit are split across consecutive `EnrollmentSeal` leaves so
+/// every companion blob stays strictly bounded under transport and WASM replay budgets.
+pub const MAX_ENROLLMENT_SEAL_RECORDS: usize = 1024;
+/// Maximum canonical byte length of one `EnrollmentSeal` companion blob, derived from
+/// `MAX_ENROLLMENT_SEAL_RECORDS` records each bounded by `STANDARD_BODY_CAP_BYTES` plus
+/// canonical JSON array framing (`[` + `]` + `N - 1` commas = `N + 1` bytes).
+pub const MAX_ENROLLMENT_SEAL_BLOB_BYTES: usize =
+    MAX_ENROLLMENT_SEAL_RECORDS * (STANDARD_BODY_CAP_BYTES + 1) + 1;
+/// Maximum number of `VoteRecord` entries permitted in one `PollSeal` (matches the depth-16
+/// Semaphore enrollment tree capacity `2^16`).
+pub const MAX_POLL_SEAL_VOTES: usize = 1 << 16;
+/// Maximum raw byte length of `VoteRecord.encrypted_choice` (AES-256-GCM ballot ciphertext).
+pub const MAX_VOTE_ENCRYPTED_CHOICE_BYTES: usize = 256;
+/// Worst-case canonical JSON byte length of one valid `VoteRecord`:
+/// 104 B keys/framing + 20 B u64 epoch + 2×78 B BN254 decimals + 64 B poll_id hex
+/// + 512 B proof hex + padded RFC 4648 base64 of `MAX_VOTE_ENCRYPTED_CHOICE_BYTES`.
+pub const MAX_VOTE_RECORD_JSON_BYTES: usize =
+    104 + 20 + 78 + 78 + 64 + 512 + MAX_VOTE_ENCRYPTED_CHOICE_BYTES.div_ceil(3) * 4;
+/// Maximum canonical byte length of one `PollSeal` companion blob (`MAX_POLL_SEAL_VOTES` records
+/// plus canonical JSON array framing `[` + `]` + `N - 1` commas = `N + 1` bytes).
+pub const MAX_POLL_SEAL_BLOB_BYTES: usize =
+    MAX_POLL_SEAL_VOTES * (MAX_VOTE_RECORD_JSON_BYTES + 1) + 1;
+/// Largest valid companion blob across every blob-carrying `StateLeaf` class.
+pub const MAX_COMPANION_BLOB_BYTES: usize =
+    if MAX_POLL_SEAL_BLOB_BYTES > MAX_ENROLLMENT_SEAL_BLOB_BYTES {
+        MAX_POLL_SEAL_BLOB_BYTES
+    } else {
+        MAX_ENROLLMENT_SEAL_BLOB_BYTES
+    };
 
 /// A validated 1,120-byte X-Wing ciphertext.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1733,6 +1763,9 @@ impl EnrollmentSealBlob {
         if self.0.is_empty() {
             return Err(Rejection::bad("Empty enrollment seal"));
         }
+        if self.0.len() > MAX_ENROLLMENT_SEAL_RECORDS {
+            return Err(Rejection::bad("Enrollment seal batch exceeds limit"));
+        }
         let mut links = BTreeSet::new();
         for record in &self.0 {
             if record.r_root.is_zero() {
@@ -1768,7 +1801,11 @@ impl EnrollmentSealBlob {
         if u32::try_from(self.0.len()).ok() != Some(*batch_count) {
             return Err(Rejection::bad("Seal count mismatch"));
         }
-        if canonical_json_digest(self)? != *batch_digest {
+        let raw = canonical_json_bytes(self)?;
+        if raw.len() > MAX_ENROLLMENT_SEAL_BLOB_BYTES {
+            return Err(Rejection::bad("Enrollment seal blob exceeds byte limit"));
+        }
+        if hash(&raw) != *batch_digest {
             return Err(Rejection::bad("Seal digest mismatch"));
         }
         if merkle_root_e.is_zero() {
@@ -1787,6 +1824,84 @@ impl EnrollmentSealBlob {
             coord_sig,
         )
     }
+}
+
+/// Partitions pending enrollment records into canonical `EnrollmentSealBlob` batches
+/// ordered by `commitment_c`, each obeying `MAX_ENROLLMENT_SEAL_RECORDS` and
+/// `MAX_ENROLLMENT_SEAL_BLOB_BYTES`.
+///
+/// # Errors
+/// Rejects empty queues, zero admission roots, duplicate link tags, or records whose
+/// canonical JSON representation alone exceeds the blob byte ceiling.
+pub fn partition_enrollment_seal_batches(
+    records: Vec<JoinProofRecord>,
+) -> Result<Vec<EnrollmentSealBlob>, Rejection> {
+    partition_enrollment_seal_batches_with_limits(
+        records,
+        MAX_ENROLLMENT_SEAL_RECORDS,
+        MAX_ENROLLMENT_SEAL_BLOB_BYTES,
+    )
+}
+
+/// Partitions pending enrollment records using explicit record-count and byte limits
+/// (clamped to protocol maxima).
+///
+/// # Errors
+/// Rejects zero limits, limits exceeding protocol maxima, invalid records, or records
+/// that cannot fit in a single seal blob.
+pub fn partition_enrollment_seal_batches_with_limits(
+    mut records: Vec<JoinProofRecord>,
+    max_records: usize,
+    max_bytes: usize,
+) -> Result<Vec<EnrollmentSealBlob>, Rejection> {
+    if max_records == 0 || max_records > MAX_ENROLLMENT_SEAL_RECORDS {
+        return Err(Rejection::bad("Invalid enrollment seal record limit"));
+    }
+    if !(2..=MAX_ENROLLMENT_SEAL_BLOB_BYTES).contains(&max_bytes) {
+        return Err(Rejection::bad("Invalid enrollment seal byte limit"));
+    }
+    if records.is_empty() {
+        return Err(Rejection::bad("Empty enrollment seal"));
+    }
+    records.sort_unstable_by_key(|r| *r.commitment_c.as_bytes());
+    let mut seen_links = BTreeSet::new();
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    // Account for the enclosing `[` and `]` brackets of the canonical JSON array.
+    let mut current_bytes: usize = 2;
+
+    for record in records {
+        if record.r_root.is_zero() {
+            return Err(Rejection::bad("Zero join root"));
+        }
+        if !seen_links.insert(*record.link_tag_l.as_bytes()) {
+            return Err(Rejection::bad("Repeated enrollment link tag"));
+        }
+        let record_len = canonical_json_bytes(&record)?.len();
+        if record_len.saturating_add(2) > max_bytes {
+            return Err(Rejection::bad("Enrollment seal blob exceeds byte limit"));
+        }
+        let comma = usize::from(!current.is_empty());
+        let next_bytes = current_bytes
+            .saturating_add(comma)
+            .saturating_add(record_len);
+        if !current.is_empty() && (current.len() >= max_records || next_bytes > max_bytes) {
+            let seal = EnrollmentSealBlob(std::mem::take(&mut current));
+            seal.validate()?;
+            batches.push(seal);
+            current_bytes = 2;
+        }
+        let added = usize::from(!current.is_empty()).saturating_add(record_len);
+        current_bytes = current_bytes.saturating_add(added);
+        current.push(record);
+    }
+
+    if !current.is_empty() {
+        let seal = EnrollmentSealBlob(current);
+        seal.validate()?;
+        batches.push(seal);
+    }
+    Ok(batches)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2686,6 +2801,9 @@ impl sealed::Parse for PollSealBlob {
             Vec::deserialize(&raw.0).map_err(|_| Rejection::bad("Invalid poll votes"))?;
         let seal = Self { sorted_votes };
         ensure_wire_shape(&raw.0, &seal)?;
+        if seal.sorted_votes.len() > MAX_POLL_SEAL_VOTES {
+            return Err(Rejection::bad("Poll seal vote count exceeds limit"));
+        }
         if let Some(first) = seal.sorted_votes.first() {
             check_vote_array(&seal.sorted_votes, first.poll_id, first.epoch)?;
         }
@@ -2740,6 +2858,9 @@ fn check_vote_array(
     poll_id: Sha256Digest,
     epoch: Epoch,
 ) -> Result<(), Rejection> {
+    if votes.len() > MAX_POLL_SEAL_VOTES {
+        return Err(Rejection::bad("Poll seal vote count exceeds limit"));
+    }
     let mut previous = None;
     for vote in votes {
         if vote.poll_id != poll_id {
@@ -2753,6 +2874,9 @@ fn check_vote_array(
         }
         if vote.encrypted_choice.is_empty() {
             return Err(Rejection::bad("Empty encrypted choice"));
+        }
+        if vote.encrypted_choice.len() > MAX_VOTE_ENCRYPTED_CHOICE_BYTES {
+            return Err(Rejection::bad("Encrypted choice exceeds limit"));
         }
         if previous.is_some_and(|last| last >= vote.nullifier.as_bytes()) {
             return Err(Rejection::bad("Unsorted or duplicate vote nullifier"));
@@ -2786,6 +2910,15 @@ impl PollSealBlob {
         else {
             return Err(Rejection::bad("Expected poll seal"));
         };
+        if usize::try_from(*vote_count)
+            .ok()
+            .is_none_or(|n| n > MAX_POLL_SEAL_VOTES)
+        {
+            return Err(Rejection::bad("Poll seal vote count exceeds limit"));
+        }
+        if raw.len() > MAX_POLL_SEAL_BLOB_BYTES {
+            return Err(Rejection::bad("Poll seal blob exceeds byte limit"));
+        }
         if *poll_id != *close.poll_id.as_bytes() {
             return Err(Rejection::bad("Poll seal ID mismatch"));
         }
@@ -4111,7 +4244,7 @@ mod tests {
         );
         let stuffed = canonical_json_bytes(&[VoteRecord {
             encrypted_choice: vec![9],
-            ..vote
+            ..vote.clone()
         }])
         .unwrap();
         reject(
@@ -4123,6 +4256,47 @@ mod tests {
                 &close,
             ),
             "Sealed votes differ from verified votes",
+        );
+
+        // Max encrypted_choice boundary (256 accepted, 257 rejected) and worst-case JSON size invariant.
+        let max_choice_vote = VoteRecord {
+            encrypted_choice: vec![0xaa; MAX_VOTE_ENCRYPTED_CHOICE_BYTES],
+            ..vote.clone()
+        };
+        assert!(
+            canonical_json_bytes(&max_choice_vote).unwrap().len() <= MAX_VOTE_RECORD_JSON_BYTES
+        );
+        verified(next, &[max_choice_vote]).unwrap();
+        let over_choice_vote = VoteRecord {
+            encrypted_choice: vec![0xaa; MAX_VOTE_ENCRYPTED_CHOICE_BYTES + 1],
+            ..vote.clone()
+        };
+        reject(
+            verified(next, &[over_choice_vote]),
+            "Encrypted choice exceeds limit",
+        );
+
+        // PollSeal vote count limit (> MAX_POLL_SEAL_VOTES) and byte limit (> MAX_POLL_SEAL_BLOB_BYTES).
+        let over_vote_count = u32::try_from(MAX_POLL_SEAL_VOTES + 1).unwrap();
+        reject(
+            PollSealBlob::decode_verified(
+                &bytes,
+                &d,
+                &seal(hash(&bytes), over_vote_count),
+                &key.ed25519,
+                &close,
+            ),
+            "Poll seal vote count exceeds limit",
+        );
+        let over_votes: Vec<VoteRecord> = (0..=MAX_POLL_SEAL_VOTES)
+            .map(|i| VoteRecord {
+                nullifier: Bn254Scalar::from_fr(Fr::from(u64::try_from(i).unwrap() + 1)),
+                ..vote.clone()
+            })
+            .collect();
+        reject(
+            verified(next, &over_votes),
+            "Poll seal vote count exceeds limit",
         );
     }
 
@@ -4367,11 +4541,92 @@ mod tests {
             canonical_json_digest(&vec![&record]).unwrap(),
             canonical_json_digest(&EnrollmentSealBlob(vec![record.clone()])).unwrap()
         );
-        let seal = EnrollmentSealBlob(vec![record]);
+        let seal = EnrollmentSealBlob(vec![record.clone()]);
         let bytes = canonical_json_bytes(&seal).unwrap();
         let parsed: EnrollmentSealBlob =
             decode_verified_json_payload(&bytes, &hash(&bytes)).unwrap();
         assert_eq!(parsed.records()[0].proof, seal.records()[0].proof);
+
+        // Canonical EnrollmentSeal batch cap & deterministic multi-seal partitioning.
+        let make_records = |count: usize| -> Vec<JoinProofRecord> {
+            (0..count)
+                .map(|i| {
+                    let n = u64::try_from(i).unwrap() + 1;
+                    JoinProofRecord {
+                        commitment_c: Bn254Scalar::from_fr(Fr::from(n)),
+                        link_tag_l: Bn254Scalar::from_fr(Fr::from(n + 1_000_000)),
+                        ..record.clone()
+                    }
+                })
+                .collect()
+        };
+        let oversized = EnrollmentSealBlob(make_records(MAX_ENROLLMENT_SEAL_RECORDS + 1));
+        let oversized_bytes = canonical_json_bytes(&oversized).unwrap();
+        reject(
+            decode_verified_json_payload::<EnrollmentSealBlob>(
+                &oversized_bytes,
+                &hash(&oversized_bytes),
+            ),
+            "Enrollment seal batch exceeds limit",
+        );
+
+        let split =
+            partition_enrollment_seal_batches(make_records(MAX_ENROLLMENT_SEAL_RECORDS + 1))
+                .unwrap();
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].records().len(), MAX_ENROLLMENT_SEAL_RECORDS);
+        assert_eq!(split[1].records().len(), 1);
+        for batch in &split {
+            let raw = canonical_json_bytes(batch).unwrap();
+            assert!(raw.len() <= MAX_ENROLLMENT_SEAL_BLOB_BYTES);
+            let roundtrip: EnrollmentSealBlob =
+                decode_verified_json_payload(&raw, &hash(&raw)).unwrap();
+            assert_eq!(roundtrip.records().len(), batch.records().len());
+        }
+
+        let sample = make_records(5);
+        let sample_len = canonical_json_bytes(&sample[0]).unwrap().len();
+        let by_bytes = partition_enrollment_seal_batches_with_limits(
+            sample,
+            MAX_ENROLLMENT_SEAL_RECORDS,
+            2 + 2 * sample_len + 1,
+        )
+        .unwrap();
+        assert_eq!(
+            by_bytes
+                .iter()
+                .map(|b| b.records().len())
+                .collect::<Vec<_>>(),
+            vec![2, 2, 1]
+        );
+        reject(
+            partition_enrollment_seal_batches_with_limits(
+                make_records(1),
+                MAX_ENROLLMENT_SEAL_RECORDS,
+                sample_len,
+            ),
+            "Enrollment seal blob exceeds byte limit",
+        );
+        reject(
+            partition_enrollment_seal_batches(Vec::new()),
+            "Empty enrollment seal",
+        );
+        reject(
+            partition_enrollment_seal_batches_with_limits(
+                make_records(1),
+                MAX_ENROLLMENT_SEAL_RECORDS + 1,
+                MAX_ENROLLMENT_SEAL_BLOB_BYTES,
+            ),
+            "Invalid enrollment seal record limit",
+        );
+        reject(
+            partition_enrollment_seal_batches_with_limits(
+                make_records(1),
+                1,
+                MAX_ENROLLMENT_SEAL_BLOB_BYTES + 1,
+            ),
+            "Invalid enrollment seal byte limit",
+        );
     }
 
     fn check_claim_inputs(

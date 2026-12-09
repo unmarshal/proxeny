@@ -12,7 +12,7 @@ import {
 import { isParsedV2Config, parseV2CommunityConfig, toClientTrustAnchor, V2TransportMode } from '../../sdk/v2/config.mjs';
 import { probeWebCryptoSpeccheck } from '../../sdk/v2/ed25519.mjs';
 import { AuditAlarmKind, V2AuditAlarm, V2ClientState } from '../../sdk/v2/state.mjs';
-import { parsePin, serializePin, syncStateLog, verifyClientSync } from '../../sdk/v2/sync.mjs';
+import { StateOwnership, parsePin, serializePin, syncStateLog, verifyClientSync } from '../../sdk/v2/sync.mjs';
 import { evaluateSessionPosture, SessionGate } from './alarm.mjs';
 import {
   AdmissionStatus,
@@ -156,72 +156,90 @@ async function persistMonotonicPin({
   let workingPin = nextPin;
   let expectedPrev = previousText;
 
-  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
-    const step = await store.withExclusiveLock(`pin:${deploymentId}`, async () => {
-      const candidateText = serializePin(workingPin);
-      const status = await store.savePin(deploymentId, expectedPrev, candidateText);
-      if (status !== PinPersistenceStatus.Retry) {
-        return { done: true, status, pin: workingPin, result: workingResult, storedText: status === PinPersistenceStatus.Saved ? candidateText : expectedPrev };
-      }
-      const concurrentText = await store.readPin(deploymentId);
-      return { done: false, concurrentText, concurrentPin: loadStrictPin(concurrentText) };
-    });
-
-    if (step.done) {
-      return step;
-    }
-
-    const { concurrentText, concurrentPin } = step;
-    if (!concurrentPin) {
-      expectedPrev = null;
-      continue;
-    }
-
-    if (concurrentPin.treeSize > workingPin.treeSize) {
-      const caughtUp = await syncStateLog({
-        transport,
-        pin: concurrentPin,
-        state: V2ClientState.fromGenesis(genesis, verifyingKeys),
-        anchor,
-        verifyingKeys,
-        bootstrapSth,
-        nowSecs: nowSec,
+  try {
+    for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
+      const step = await store.withExclusiveLock(`pin:${deploymentId}`, async () => {
+        const candidateText = serializePin(workingPin);
+        const status = await store.savePin(deploymentId, expectedPrev, candidateText);
+        if (status !== PinPersistenceStatus.Retry) {
+          return { done: true, status, pin: workingPin, result: workingResult, storedText: status === PinPersistenceStatus.Saved ? candidateText : expectedPrev };
+        }
+        const concurrentText = await store.readPin(deploymentId);
+        return { done: false, concurrentText, concurrentPin: loadStrictPin(concurrentText) };
       });
-      workingResult = caughtUp;
-      workingPin = caughtUp.pin;
-      expectedPrev = concurrentText;
-    } else if (concurrentPin.treeSize === workingPin.treeSize) {
-      if (!equalBytes(concurrentPin.rootHash, workingPin.rootHash)) {
-        throw new V2AuditAlarm(
-          AuditAlarmKind.AuditCheckpointMismatch,
-          { rawCheckpoint: workingResult.rawCheckpoint, localSize: concurrentPin.treeSize, localRoot: concurrentPin.rootHash },
-          'Concurrent pin root diverges at same size',
-        );
+
+      if (step.done) {
+        return step;
       }
-      return {
-        status: PinPersistenceStatus.Saved,
-        pin: concurrentPin,
-        result: workingResult,
-        storedText: concurrentText,
-      };
-    } else {
-      workingPin = verifyClientSync(concurrentPin, {
-        state: workingResult.state,
-        rawCheckpoint: workingResult.rawCheckpoint,
-        anchor,
-        nowSecs: nowSec,
-        bootstrapSth,
-      });
-      expectedPrev = concurrentText;
+
+      const { concurrentText, concurrentPin } = step;
+      if (!concurrentPin) {
+        expectedPrev = null;
+        continue;
+      }
+
+      if (concurrentPin.treeSize > workingPin.treeSize) {
+        const tempState = V2ClientState.fromGenesis(genesis, verifyingKeys);
+        let caughtUp;
+        try {
+          caughtUp = await syncStateLog({
+            transport,
+            pin: concurrentPin,
+            state: tempState,
+            anchor,
+            verifyingKeys,
+            bootstrapSth,
+            nowSecs: nowSec,
+            ownership: StateOwnership.DisposeSupersededState,
+          });
+        } catch (err) {
+          tempState.free();
+          throw err;
+        }
+        if (workingResult?.state && workingResult.state !== caughtUp.state && workingResult !== initialResult) {
+          workingResult.state.free();
+        }
+        workingResult = caughtUp;
+        workingPin = caughtUp.pin;
+        expectedPrev = concurrentText;
+      } else if (concurrentPin.treeSize === workingPin.treeSize) {
+        if (!equalBytes(concurrentPin.rootHash, workingPin.rootHash)) {
+          throw new V2AuditAlarm(
+            AuditAlarmKind.AuditCheckpointMismatch,
+            { rawCheckpoint: workingResult.rawCheckpoint, localSize: concurrentPin.treeSize, localRoot: concurrentPin.rootHash },
+            'Concurrent pin root diverges at same size',
+          );
+        }
+        return {
+          status: PinPersistenceStatus.Saved,
+          pin: concurrentPin,
+          result: workingResult,
+          storedText: concurrentText,
+        };
+      } else {
+        workingPin = verifyClientSync(concurrentPin, {
+          state: workingResult.state,
+          rawCheckpoint: workingResult.rawCheckpoint,
+          anchor,
+          nowSecs: nowSec,
+          bootstrapSth,
+        });
+        expectedPrev = concurrentText;
+      }
     }
+
+    return {
+      status: PinPersistenceStatus.Retry,
+      pin: workingPin,
+      result: workingResult,
+      storedText: expectedPrev,
+    };
+  } catch (err) {
+    if (workingResult !== initialResult) {
+      workingResult?.state?.free?.();
+    }
+    throw err;
   }
-
-  return {
-    status: PinPersistenceStatus.Retry,
-    pin: workingPin,
-    result: workingResult,
-    storedText: expectedPrev,
-  };
 }
 
 export async function bootV2Session({
@@ -384,19 +402,28 @@ export async function bootV2Session({
       if (res.state.transportMode !== V2TransportMode.Direct) {
         transportMismatch = { required: res.state.transportMode, actual: V2TransportMode.Direct };
       }
-      const saved = await persistMonotonicPin({
-        store,
-        deploymentId: config.deploymentId,
-        previousText: storedPinText,
-        nextPin: res.pin,
-        transport,
-        genesis: config.genesis,
-        verifyingKeys,
-        anchor,
-        nowSec,
-        bootstrapSth: effectiveBootstrapSth ?? null,
-        initialResult: res,
-      });
+      let saved;
+      try {
+        saved = await persistMonotonicPin({
+          store,
+          deploymentId: config.deploymentId,
+          previousText: storedPinText,
+          nextPin: res.pin,
+          transport,
+          genesis: config.genesis,
+          verifyingKeys,
+          anchor,
+          nowSec,
+          bootstrapSth: effectiveBootstrapSth ?? null,
+          initialResult: res,
+        });
+      } catch (persistErr) {
+        res.state?.free?.();
+        throw persistErr;
+      }
+      if (res.state && res.state !== saved.result.state) {
+        res.state.free();
+      }
       syncResult = saved.result;
       pinStatus = saved.status;
       pin = saved.pin;
@@ -430,6 +457,40 @@ export async function bootV2Session({
     if (posture.gate !== SessionGate.Ready || !syncResult) {
       const topBanner = posture.banners[0]?.message ?? 'Session is halted or not synced';
       throw new Error(`Session not ready (${posture.gate}): ${topBanner}`);
+    }
+  }
+
+  let inFlightStateLeases = 0;
+  const retiredStates = new Set();
+
+  function flushRetiredStates() {
+    if (inFlightStateLeases > 0 || retiredStates.size === 0) return;
+    for (const stale of retiredStates) {
+      if (stale !== syncResult?.state) {
+        stale.free();
+      }
+    }
+    retiredStates.clear();
+  }
+
+  function retireState(state) {
+    if (!state || state === syncResult?.state) return;
+    if (inFlightStateLeases === 0) {
+      state.free();
+      return;
+    }
+    retiredStates.add(state);
+  }
+
+  async function withStateLease(fn) {
+    requireReady();
+    const leasedState = syncResult.state;
+    inFlightStateLeases += 1;
+    try {
+      return await fn(leasedState);
+    } finally {
+      inFlightStateLeases -= 1;
+      flushRetiredStates();
     }
   }
 
@@ -479,6 +540,12 @@ export async function bootV2Session({
     getState: () => syncResult?.state ?? null,
     getPin: () => pin,
     getProgress: () => structuredClone(progress),
+    dispose() {
+      const prev = syncResult?.state ?? null;
+      syncResult = null;
+      if (prev) retireState(prev);
+      flushRetiredStates();
+    },
 
     async sync(nextNowSec) {
       requireValidClock(nextNowSec, lastVerifiedAt);
@@ -546,8 +613,10 @@ export async function bootV2Session({
         if (config.anchor.thresholdK === 0 && !effectiveBootstrapSth) {
           throw new Error('Unwitnessed static community requires signed static bootstrap.json');
         }
-        const res = syncResult === null
-          ? await bootstrapAndSync({
+        const previousState = syncResult?.state ?? null;
+        let res;
+        if (previousState === null) {
+          res = await bootstrapAndSync({
             transport,
             genesis: config.genesis,
             anchor,
@@ -555,33 +624,56 @@ export async function bootV2Session({
             verifyingKeys,
             bootstrapSth: effectiveBootstrapSth ?? null,
             nowSecs: nextNowSec,
-          })
-          : await syncStateLog({
-            transport,
-            anchor,
-            pin,
-            state: syncResult.state,
-            verifyingKeys,
-            bootstrapSth: effectiveBootstrapSth ?? null,
-            nowSecs: nextNowSec,
           });
+        } else {
+          inFlightStateLeases += 1;
+          try {
+            res = await syncStateLog({
+              transport,
+              anchor,
+              pin,
+              state: previousState,
+              verifyingKeys,
+              bootstrapSth: effectiveBootstrapSth ?? null,
+              nowSecs: nextNowSec,
+            });
+          } finally {
+            inFlightStateLeases -= 1;
+          }
+        }
         if (res.state.transportMode !== V2TransportMode.Direct) {
           transportMismatch = { required: res.state.transportMode, actual: V2TransportMode.Direct };
         }
-        const saved = await persistMonotonicPin({
-          store,
-          deploymentId: config.deploymentId,
-          previousText: storedPinText,
-          nextPin: res.pin,
-          transport,
-          genesis: config.genesis,
-          verifyingKeys,
-          anchor,
-          nowSec: nextNowSec,
-          bootstrapSth: effectiveBootstrapSth ?? null,
-          initialResult: res,
-        });
+        let saved;
+        try {
+          saved = await persistMonotonicPin({
+            store,
+            deploymentId: config.deploymentId,
+            previousText: storedPinText,
+            nextPin: res.pin,
+            transport,
+            genesis: config.genesis,
+            verifyingKeys,
+            anchor,
+            nowSec: nextNowSec,
+            bootstrapSth: effectiveBootstrapSth ?? null,
+            initialResult: res,
+          });
+        } catch (persistErr) {
+          if (res.state && res.state !== previousState) {
+            retireState(res.state);
+          }
+          flushRetiredStates();
+          throw persistErr;
+        }
         syncResult = saved.result;
+        if (res.state && res.state !== saved.result.state && res.state !== previousState) {
+          retireState(res.state);
+        }
+        if (previousState && previousState !== saved.result.state) {
+          retireState(previousState);
+        }
+        flushRetiredStates();
         pinStatus = saved.status;
         pin = saved.pin;
         storedPinText = saved.storedText;
@@ -807,7 +899,7 @@ export async function bootV2Session({
       const targetEpoch = options.epoch;
       await this.recordJoin(targetEpoch, { nowSec: options.nowSec });
       try {
-        return await joinEpoch({ transport, state: syncResult.state, artifacts: proverArtifacts, ...options });
+        return await withStateLease(state => joinEpoch({ transport, state, artifacts: proverArtifacts, ...options }));
       } catch (err) {
         const epochStr = String(targetEpoch);
         await updateProgress(current => {
@@ -835,7 +927,7 @@ export async function bootV2Session({
       // and release this open's slot reservation if proving/submission fails so transient faults remain retryable.
       await this.recordClaim(targetEpoch, slot, { modeOverride, isZeroLeadEpoch, nowSec: options.nowSec });
       try {
-        return await claimPersona({ transport, state: syncResult.state, artifacts: proverArtifacts, ...options });
+        return await withStateLease(state => claimPersona({ transport, state, artifacts: proverArtifacts, ...options }));
       } catch (err) {
         const claimKey = `${String(targetEpoch)}:${String(slot)}`;
         await updateProgress(current => {
@@ -850,7 +942,7 @@ export async function bootV2Session({
 
     publishPersonaName(options) {
       requireReady();
-      return publishPersonaName({ transport, state: syncResult.state, ...options });
+      return withStateLease(state => publishPersonaName({ transport, state, ...options }));
     },
 
     async fetchWrapForClaim(options) {
@@ -860,9 +952,9 @@ export async function bootV2Session({
       const resumed = progress.wrapProgress && progress.wrapProgress.tickId === tickId
         ? structuredClone(progress.wrapProgress)
         : options.progress;
-      return fetchWrapForClaim({
+      return withStateLease(state => fetchWrapForClaim({
         transport,
-        state: syncResult.state,
+        state,
         ...options,
         progress: resumed,
         onProgress: async snap => {
@@ -877,7 +969,7 @@ export async function bootV2Session({
           }
           await onProgress?.(snap);
         },
-      });
+      }));
     },
 
     async uploadMemberWrapBatch(options) {
@@ -889,17 +981,17 @@ export async function bootV2Session({
         throw new Error('Member batch must contain one to three wraps');
       }
       await this.recordPeerWraps(options.epoch, count);
-      return uploadMemberWrapBatch({ transport, state: syncResult.state, artifacts: proverArtifacts, ...options });
+      return withStateLease(state => uploadMemberWrapBatch({ transport, state, artifacts: proverArtifacts, ...options }));
     },
 
     postContent(kind, options) {
       requireReady();
-      return postContent(kind, { transport, state: syncResult.state, artifacts: proverArtifacts, ...options });
+      return withStateLease(state => postContent(kind, { transport, state, artifacts: proverArtifacts, ...options }));
     },
 
     votePoll(options) {
       requireReady();
-      return votePoll({ transport, state: syncResult.state, artifacts: proverArtifacts, ...options });
+      return withStateLease(state => votePoll({ transport, state, artifacts: proverArtifacts, ...options }));
     },
   };
 }

@@ -282,9 +282,14 @@ function companions(transport, bootstrap, evidence, blobCredential) {
   };
 }
 
-function companionByteSize(blobs) {
+const utf8Encoder = new TextEncoder();
+
+function companionByteSize(entryCompanions) {
   let total = 0;
-  for (const raw of blobs.values()) total += raw.byteLength;
+  for (const raw of entryCompanions.blobs.values()) total += raw.byteLength;
+  if (entryCompanions.aux_json != null) {
+    total += utf8Encoder.encode(JSON.stringify(entryCompanions.aux_json)).byteLength;
+  }
   return total;
 }
 
@@ -325,8 +330,19 @@ async function candidateEntries(transport, state, checkpoint, reads, rotation) {
   return window.concat(await readTail(transport, end, checkpoint.treeSize));
 }
 
+export const StateOwnership = Object.freeze({
+  RetainCallerState: 'retain-caller-state',
+  DisposeSupersededState: 'dispose-superseded-state',
+});
+
 export async function syncStateLog({ transport, pin, state, anchor, bootstrap, blobCredential, evidence,
-  nowSecs, bootstrapSth, verifyingKeys }) {
+  nowSecs, bootstrapSth, verifyingKeys, ownership = StateOwnership.RetainCallerState }) {
+  if (
+    ownership !== StateOwnership.RetainCallerState
+    && ownership !== StateOwnership.DisposeSupersededState
+  ) {
+    throw new TypeError('Invalid syncStateLog ownership mode');
+  }
   const trusted = trustTuple(anchor);
   const readAuthority = pin == null && state.treeSize === 0n ? trusted : null;
   pin = pin == null ? pinFromState(state) : parsePin(pin);
@@ -345,9 +361,19 @@ export async function syncStateLog({ transport, pin, state, anchor, bootstrap, b
   if (!identityChanged && checkpoint.treeSize < pin.treeSize) {
     throw alarm(Alarm.ConsistencyProofFailed, rawCheckpoint, pin, 'Checkpoint rollback');
   }
+  const effectiveNow = nowSecs ?? Math.floor(Date.now() / 1000);
+  // No-op poll: checkpoint matches local tree size with unchanged identity and trust tuple.
+  // Verify root and audit invariants directly on `state` without cloning WASM protocol state.
+  if (!identityChanged && !rotation && checkpoint.treeSize === state.treeSize) {
+    if (!equalBytes(state.rootHash, checkpoint.rootHash)) {
+      throw alarm(Alarm.AuditCheckpointMismatch, rawCheckpoint, pin, 'Checkpoint root conflicts with replay');
+    }
+    const next = verifyClientSync(pin, { state, rawCheckpoint, anchor: trusted, bootstrapSth, nowSecs: effectiveNow });
+    return { state, checkpoint, rawCheckpoint, controlSeq, anchor: trusted, pin: next, newLeaves: [] };
+  }
   const baseState = identityChanged ? await migrationReplayBase(transport, state, checkpoint.treeSize) : state;
   const reads = companions(transport, bootstrap, evidence, blobCredential);
-  const working = baseState.clone();
+  const working = baseState === state ? baseState.clone() : baseState;
   let entries;
   try {
     entries = await candidateEntries(transport, working, checkpoint, reads, rotation);
@@ -358,7 +384,7 @@ export async function syncStateLog({ transport, pin, state, anchor, bootstrap, b
     let batchBytes = 0;
     for (const entry of entries) {
       const entryCompanions = await reads.fetchCompanions(entry);
-      const entryBytes = companionByteSize(entryCompanions.blobs);
+      const entryBytes = companionByteSize(entryCompanions);
       if (batch.length > 0 && (batch.length >= MAX_REPLAY_BATCH_LEAVES || batchBytes + entryBytes > MAX_REPLAY_BATCH_BYTES)) {
         working.applyLeavesInPlace(batch, verifyingKeys);
         batch = [];
@@ -371,7 +397,10 @@ export async function syncStateLog({ transport, pin, state, anchor, bootstrap, b
       working.applyLeavesInPlace(batch, verifyingKeys);
     }
     const next = verifyClientSync(pin, { state: working, rawCheckpoint, anchor: trusted, bootstrapSth,
-      nowSecs: nowSecs ?? Math.floor(Date.now() / 1000) });
+      nowSecs: effectiveNow });
+    if (ownership === StateOwnership.DisposeSupersededState && working !== state) {
+      state.free();
+    }
     return { state: working, checkpoint, rawCheckpoint, controlSeq, anchor: trusted, pin: next, newLeaves: entries.map(e => e.leaf) };
   } catch (error) {
     working.free();

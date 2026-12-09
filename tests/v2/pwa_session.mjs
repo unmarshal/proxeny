@@ -447,6 +447,40 @@ test('bootV2Session rejects unparsed duck-typed configs and invalid clocks, enfo
   // Clock cannot step backwards on sync().
   await assert.rejects(() => sess1.sync(49), /Clock cannot step backwards/);
 
+  // No-op sync reuses existing WASM state handle; advancing sync frees superseded handle.
+  const handleBeforeNoop = sess1.getState();
+  await sess1.sync(50);
+  assert.equal(sess1.getState(), handleBeforeNoop);
+  const advStore = createMemoryV2Store();
+  let activeMock = makeMockTransport({ logEntries: [item1, item2], stateGenesis: config.genesis });
+  const dynamicTransport = {
+    bootstrap: () => activeMock.transport.bootstrap(),
+    checkpoint: () => activeMock.transport.checkpoint(),
+    checkpointHead: () => activeMock.transport.checkpointHead(),
+    tile: p => activeMock.transport.tile(p),
+    leafEvidence: s => activeMock.transport.leafEvidence(s),
+    blob: k => activeMock.transport.blob(k),
+  };
+  const sessAdv = await bootV2Session({
+    config,
+    store: advStore,
+    transport: dynamicTransport,
+    fetchBootstrap: async () => ({ signed_checkpoint: activeMock.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'adv-mem',
+  });
+  const handleAt2 = sessAdv.getState();
+  assert.equal(handleAt2.treeSize, 2n);
+  activeMock = mock;
+  const advPosture = await sessAdv.sync(51);
+  assert.equal(advPosture.gate, SessionGate.Ready);
+  assert.equal(sessAdv.getState().treeSize, 3n);
+  assert.throws(() => handleAt2.treeSize, /Protocol state handle was freed/);
+  const handleAt3 = sessAdv.getState();
+  sessAdv.dispose();
+  assert.equal(sessAdv.getState(), null);
+  assert.throws(() => handleAt3.treeSize, /Protocol state handle was freed/);
+
   // Origin binding: switching deploymentId + genesis + anchor.origin on an isolated origin store halts with zero network calls and stays halted even on allowReonboard.
   const switchStore = createMemoryV2Store();
   await bootV2Session({
@@ -1197,6 +1231,84 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   });
   assert.equal(fetchNewRes.status, 'pending');
   assert.deepEqual([...fetchedPagesSeen].sort((a, b) => a - b), [0, 1, 2, 3]);
+
+  // Concurrent advancing session.sync() MUST NOT free a WASM state handle still leased by an in-flight action (SE35).
+  {
+    const concStore = createMemoryV2Store();
+    let concMock = makeMockTransport({ logEntries: [item1, item2], stateGenesis: config.genesis });
+    let releasePage;
+    let pageEntered;
+    const pageBlocked = new Promise(resolve => { releasePage = resolve; });
+    const waitPageEntered = new Promise(resolve => { pageEntered = resolve; });
+    const concTransport = {
+      bootstrap: () => concMock.transport.bootstrap(),
+      checkpoint: () => concMock.transport.checkpoint(),
+      checkpointHead: () => concMock.transport.checkpointHead(),
+      tile: p => concMock.transport.tile(p),
+      leafEvidence: s => concMock.transport.leafEvidence(s),
+      blob: k => concMock.transport.blob(k),
+      fetchWrapBitmap: () => ({ bytes: v.packPaddedBitmapBucket(e, fill(1, 0), 1), totalPages: 1 }),
+      fetchWrapPage: async (_ep, idx) => {
+        pageEntered();
+        await pageBlocked;
+        return padded({
+          epoch: String(e),
+          page_index: String(idx),
+          total_pages: '1',
+          records: [{
+            epoch: String(e),
+            claim_seq: '4',
+            kem_pub_field: String(keys.kemPubField),
+            wrapper_role: 'admin',
+            xwing_ct: v.encodeBase64(fill(1120, 0)),
+            aead_nonce: '00'.repeat(12),
+            wrapped_board_key: '00'.repeat(48),
+          }],
+        });
+      },
+    };
+    const sessConc = await bootV2Session({
+      config,
+      store: concStore,
+      transport: concTransport,
+      fetchBootstrap: async () => ({ signed_checkpoint: concMock.signedCheckpoint }),
+      nowSec: 50,
+      sessionId: 'conc-wrap-sync',
+    });
+    const leasedHandle = sessConc.getState();
+    assert.equal(leasedHandle.treeSize, 2n);
+    Object.defineProperty(leasedHandle, 'claims', {
+      configurable: true,
+      value: new Map([[4n, {
+        epoch: e,
+        slot: v.PersonaSlot.Primary,
+        kemPubE: keys.kemPub,
+        kemPubField: BigInt(keys.kemPubField),
+        wrapOwnerPkE: keys.ownerPk,
+      }]]),
+    });
+    const inFlightWrap = sessConc.fetchWrapForClaim({
+      tickId: 'tick-conc',
+      epoch: e,
+      claimSeq: 4n,
+      entropy: v.wireHex(inputs.entropy),
+      credential: { kind: 'read-token', token: v.wireHex(keys.readToken) },
+    });
+    await waitPageEntered;
+    // Advance the server while fetchWrapForClaim is blocked mid-flight on fetchWrapPage.
+    concMock = fullMock;
+    const syncedPosture = await sessConc.sync(51);
+    assert.equal(syncedPosture.gate, SessionGate.Ready);
+    assert.equal(sessConc.getState().treeSize, 3n);
+    // Superseded handle MUST remain alive while fetchWrapForClaim holds its lease.
+    assert.equal(leasedHandle.treeSize, 2n);
+    releasePage();
+    const wrapOutcome = await inFlightWrap;
+    assert.equal(wrapOutcome.status, 'malformed');
+    // Once the in-flight action settles, the retired handle MUST be freed promptly.
+    assert.throws(() => leasedHandle.treeSize, /Protocol state handle was freed/);
+    sessConc.dispose();
+  }
 
   // Recording progress for tick-new resets old fetchedPages instead of merging across tickIds (O-PW03a).
   const storeOldTick = createMemoryV2Store();

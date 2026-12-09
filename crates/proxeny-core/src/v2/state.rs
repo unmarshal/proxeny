@@ -20,12 +20,13 @@ use super::{
     payloads::{
         AdminKeyWrap, AdminMember, AdminQuorumCert, AdminSetConfig, AdmissionCertPayload,
         AuthorityGovPayload, AuthorityGovRecord, EnrollmentSealBlob, GatewayConfigPayload,
-        HybridPubKey, HybridSignature, IndexedHybridSig, JoinProofRecord, ModerationActorRole,
-        ModerationPayload, OpenEpochKeyWrap, PendingRecovery, PersonaClaimProofBlob, Policy,
-        PollSealBlob, RecoveryCheckpoints, RecoveryClock, TransportMode, VerifiedPollClose,
-        VoteRecord, WitnessSetPayload, XWingPublicKey, canonical_json_digest,
-        decode_verified_json_payload, verify_admin_quorum_cert, verify_mod_accept,
-        verify_payload_digest,
+        HybridPubKey, HybridSignature, IndexedHybridSig, JoinProofRecord,
+        MAX_ENROLLMENT_SEAL_BLOB_BYTES, MAX_ENROLLMENT_SEAL_RECORDS, MAX_POLL_SEAL_BLOB_BYTES,
+        MAX_POLL_SEAL_VOTES, ModerationActorRole, ModerationPayload, OpenEpochKeyWrap,
+        PendingRecovery, PersonaClaimProofBlob, Policy, PollSealBlob, RecoveryCheckpoints,
+        RecoveryClock, TransportMode, VerifiedPollClose, VoteRecord, WitnessSetPayload,
+        XWingPublicKey, canonical_json_digest, decode_verified_json_payload,
+        verify_admin_quorum_cert, verify_mod_accept, verify_payload_digest,
     },
     poseidon::poseidon_hash2,
     pow::{LiveReadTokenWindow, ReadTokenEpochHash},
@@ -424,7 +425,7 @@ pub enum LeafEvidence<'a> {
 
 #[derive(Clone)]
 pub struct V2ProtocolState {
-    proof_keys: Option<Box<[PreparedVerifyingKey<Bn254>; 3]>>,
+    proof_keys: Option<Arc<[PreparedVerifyingKey<Bn254>; 3]>>,
     verifying_key_digests: Option<[Sha256Digest; 3]>,
     pub(super) deployment_id: DeploymentId,
     pub(super) origin: String,
@@ -811,20 +812,17 @@ impl V2ProtocolState {
         {
             return Err(Rejection::bad("Verifying keys differ from genesis pins"));
         }
-        let v = keys.as_v2_keys();
+        let shared = keys.shared_keys();
         if let Some(pinned) = &self.proof_keys
-            && (&pinned[0], &pinned[1], &pinned[2]) != (v.join_gate, v.claim_gate, v.ban_chunk_gate)
+            && !Arc::ptr_eq(pinned, &shared)
+            && (&pinned[0], &pinned[1], &pinned[2]) != (&shared[0], &shared[1], &shared[2])
         {
             return Err(Rejection::bad(
                 "Verifying keys differ from authenticated replay",
             ));
         }
         self.verifying_key_digests = Some(digests);
-        self.proof_keys = Some(Box::new([
-            v.join_gate.clone(),
-            v.claim_gate.clone(),
-            v.ban_chunk_gate.clone(),
-        ]));
+        self.proof_keys = Some(shared);
         Ok(())
     }
 
@@ -912,13 +910,18 @@ impl V2ProtocolState {
                 "Genesis verifying-key pins require bound verifying keys",
             ));
         }
-        if let Some(pinned) = &self.proof_keys
-            && (&pinned[0], &pinned[1], &pinned[2])
-                != (keys.join_gate, keys.claim_gate, keys.ban_chunk_gate)
-        {
-            return Err(Rejection::bad(
-                "Verifying keys differ from authenticated replay",
-            ));
+        if let Some(pinned) = &self.proof_keys {
+            let same_ptr = std::ptr::eq(&raw const pinned[0], keys.join_gate)
+                && std::ptr::eq(&raw const pinned[1], keys.claim_gate)
+                && std::ptr::eq(&raw const pinned[2], keys.ban_chunk_gate);
+            if !same_ptr
+                && (&pinned[0], &pinned[1], &pinned[2])
+                    != (keys.join_gate, keys.claim_gate, keys.ban_chunk_gate)
+            {
+                return Err(Rejection::bad(
+                    "Verifying keys differ from authenticated replay",
+                ));
+            }
         }
         Ok(())
     }
@@ -1021,7 +1024,7 @@ impl V2ProtocolState {
         if let Some(k) = bound_keys
             && self.proof_keys.is_none()
         {
-            self.proof_keys = Some(Box::new([
+            self.proof_keys = Some(Arc::new([
                 k.join_gate.clone(),
                 k.claim_gate.clone(),
                 k.ban_chunk_gate.clone(),
@@ -1079,18 +1082,8 @@ impl V2ProtocolState {
                 let cert = decode_verified_json_payload(raw, cert_digest)?;
                 self.admit(leaf, *directory_id, &cert)?;
             }
-            (
-                StateLeaf::EnrollmentSeal {
-                    epoch,
-                    merkle_root_e,
-                    batch_digest,
-                    ..
-                },
-                E::Enrollment(raw),
-            ) => {
-                let k = keys.ok_or(Rejection::bad("Missing pinned verification keys"))?;
-                let blob = decode_verified_json_payload(raw, batch_digest)?;
-                self.seal(leaf, *epoch, *merkle_root_e, &blob, k)?;
+            (StateLeaf::EnrollmentSeal { .. }, E::Enrollment(raw)) => {
+                self.apply_enrollment_seal(leaf, raw, keys)?;
             }
             (
                 StateLeaf::PersonaClaim {
@@ -1883,11 +1876,45 @@ impl V2ProtocolState {
         if new_commitments.is_empty() {
             return Err(Rejection::bad("Empty enrollment batch"));
         }
+        if new_commitments.len() > MAX_ENROLLMENT_SEAL_RECORDS {
+            return Err(Rejection::bad("Enrollment batch exceeds limit"));
+        }
         let mut tree = state.enrollments.clone();
         for &commitment in new_commitments {
             tree.append(commitment)?;
         }
         Ok(tree.root())
+    }
+
+    fn apply_enrollment_seal(
+        &mut self,
+        leaf: &StateLeaf,
+        raw: &[u8],
+        keys: Option<&V2VerifyingKeys<'_>>,
+    ) -> Result<(), Rejection> {
+        let StateLeaf::EnrollmentSeal {
+            epoch,
+            batch_count,
+            merkle_root_e,
+            batch_digest,
+            ..
+        } = leaf
+        else {
+            return Err(Rejection::bad("Expected enrollment seal"));
+        };
+        let k = keys.ok_or(Rejection::bad("Missing pinned verification keys"))?;
+        if *batch_count == 0
+            || usize::try_from(*batch_count)
+                .ok()
+                .is_none_or(|n| n > MAX_ENROLLMENT_SEAL_RECORDS)
+        {
+            return Err(Rejection::bad("Enrollment seal batch exceeds limit"));
+        }
+        if raw.len() > MAX_ENROLLMENT_SEAL_BLOB_BYTES {
+            return Err(Rejection::bad("Enrollment seal blob exceeds byte limit"));
+        }
+        let blob = decode_verified_json_payload(raw, batch_digest)?;
+        self.seal(leaf, *epoch, *merkle_root_e, &blob, k)
     }
 
     fn seal(
@@ -2220,6 +2247,18 @@ impl V2ProtocolState {
         raw: &[u8],
         history: &PollHistory<'_>,
     ) -> Result<(), Rejection> {
+        let StateLeaf::PollSeal { vote_count, .. } = leaf else {
+            return Err(Rejection::bad("Expected poll seal"));
+        };
+        if usize::try_from(*vote_count)
+            .ok()
+            .is_none_or(|n| n > MAX_POLL_SEAL_VOTES)
+        {
+            return Err(Rejection::bad("Poll seal vote count exceeds limit"));
+        }
+        if raw.len() > MAX_POLL_SEAL_BLOB_BYTES {
+            return Err(Rejection::bad("Poll seal blob exceeds byte limit"));
+        }
         let live = self.live_epoch.ok_or(Rejection::bad("No live epoch"))?;
         if self.closed_epoch_seal_tail != Some(e) {
             return Err(Rejection::bad("Poll seal outside epoch close boundary"));

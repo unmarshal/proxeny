@@ -11,11 +11,11 @@ use proxeny_core::{
         crypto::NameDecryption,
         groth16::PreparedV2VerifyingKeys,
         payloads::{
-            AdminSetConfig, GatewayConfigPayload, ModerationPayload, PaddedJsonPage,
-            PaddedWrapBitmap, PaddedWrapPage, Policy, PollSealBlob, TransportMode, WitnessEntry,
-            WitnessSetPayload, WrapRecord, canonical_json_bytes, pack_padded_bitmap_bucket,
-            pack_padded_json_page, unpack_padded_bitmap_bucket, unpack_padded_json_page,
-            unpack_padded_wrap_page,
+            AdminSetConfig, GatewayConfigPayload, MAX_COMPANION_BLOB_BYTES, ModerationPayload,
+            PaddedJsonPage, PaddedWrapBitmap, PaddedWrapPage, Policy, PollSealBlob, TransportMode,
+            WitnessEntry, WitnessSetPayload, WrapRecord, canonical_json_bytes,
+            pack_padded_bitmap_bucket, pack_padded_json_page, unpack_padded_bitmap_bucket,
+            unpack_padded_json_page, unpack_padded_wrap_page,
         },
         pow::{PowScope, PowSubmission},
         state::{ApplyError, AuditAlarm, EpochLifecycle, GenesisConfig, V2ProtocolState},
@@ -40,12 +40,19 @@ pub const MAX_TILE_BYTES: usize = 512 * 1024;
 pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_JSON_ARG_BYTES: usize = 8 * 1024 * 1024;
 
-// Binary boundary caps derived from protocol maxima (5k-member EnrollmentSeal/PollSeal blobs
-// exceed the legacy 8 MiB hex-JSON cap because hex doubles size; binary framing keeps 64 MiB).
+// Binary boundary caps derived from the largest valid companion blob across every
+// blob-carrying `StateLeaf` class (`MAX_COMPANION_BLOB_BYTES = max(PollSeal, EnrollmentSeal)`)
+// plus binary map/batch framing overhead.
 pub const MAX_BLOBS_PER_LEAF: usize = 16;
-pub const MAX_LEAF_BLOBS_BYTES: usize = 64 * 1024 * 1024;
+pub const BLOB_MAP_HEADER_BYTES: usize = 4;
+pub const BLOB_ENTRY_HEADER_BYTES: usize = 32 + 4;
+pub const MAX_LEAF_BLOBS_BYTES: usize =
+    MAX_COMPANION_BLOB_BYTES + BLOB_MAP_HEADER_BYTES + MAX_BLOBS_PER_LEAF * BLOB_ENTRY_HEADER_BYTES;
 pub const MAX_BATCH_LEAVES: usize = 512;
-pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BATCH_BYTES: usize = MAX_LEAF_BLOBS_BYTES
+    + 4
+    + MAX_BATCH_LEAVES * (4 + MAX_RAW_LEAF_BYTES + 1 + 4)
+    + MAX_AUX_JSON_BYTES;
 pub const MAX_SUFFIX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_HANDLE_CIPHERTEXTS_BYTES: usize = 16 * 1024 * 1024;
 

@@ -7,9 +7,15 @@ pub(super) fn ballot(node: &V2Node, epoch: Epoch) {
         .unwrap();
     let mut empty = votes[0].clone();
     empty["encrypted_choice"] = serde_json::json!("");
+    let mut oversized = votes[0].clone();
+    oversized["encrypted_choice"] = serde_json::json!(tlog::encode_base64(&vec![
+        0xaa;
+        MAX_VOTE_ENCRYPTED_CHOICE_BYTES
+            + 1
+    ]));
     let mut wrong_epoch = votes[0].clone();
     wrong_epoch["epoch"] = serde_json::json!("43");
-    for invalid in [empty, wrong_epoch] {
+    for invalid in [empty, oversized, wrong_epoch] {
         rejected(
             node.cast_poll_vote(epoch, &canonical_json_bytes(&invalid).unwrap(), TOKEN),
             400,

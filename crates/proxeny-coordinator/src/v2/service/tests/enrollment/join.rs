@@ -150,3 +150,83 @@ fn seal_rejects_a_pending_row_with_only_its_link_index_changed() {
     .unwrap();
     n.seal_pending_enrollments(epoch).unwrap();
 }
+
+#[test]
+fn seal_builder_splits_pending_joins_across_multiple_consecutive_seals() {
+    let dir = Dir::new();
+    let node = dir.node(&fixture_config());
+    let epoch = Epoch::new(42).unwrap();
+    open_epoch(&node, epoch, root("directoryRoot"));
+
+    let standard = &VECTORS["blobDigests"]["enrollmentSeal"]["value"][0];
+    let extra = |i: usize| {
+        let mut record = standard.clone();
+        let r = &PROOFS["extra"][i];
+        for (name, src) in [
+            ("commitment_c", "c"),
+            ("r_root", "r"),
+            ("link_tag_l", "l"),
+            ("proof", "proof"),
+        ] {
+            record[name] = r[src].clone();
+        }
+        record["ban_chunks"][0]["proof"] = r["chunk"].clone();
+        record
+    };
+    for record in [extra(0), extra(1), extra(2), standard.clone(), extra(3)] {
+        let raw = canonical_json_bytes(&record).unwrap();
+        node.submit_join(epoch, &raw, TOKEN).unwrap();
+    }
+
+    let seqs = node
+        .seal_pending_enrollments_with_limits(epoch, 2, MAX_ENROLLMENT_SEAL_BLOB_BYTES)
+        .unwrap();
+    assert_eq!(seqs.len(), 3);
+    assert_eq!(seqs[1].get(), seqs[0].get() + 1);
+    assert_eq!(seqs[2].get(), seqs[1].get() + 1);
+
+    let counts: Vec<u32> = {
+        let rt = node.lock();
+        seqs.iter()
+            .map(|seq| {
+                let raw: Vec<u8> = rt
+                    .db
+                    .query_row(
+                        "SELECT raw_leaf FROM v2_state_log WHERE log_seq=?",
+                        [seq.get()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                match state_log::decode_state_leaf(&raw).unwrap() {
+                    StateLeaf::EnrollmentSeal { batch_count, .. } => batch_count,
+                    other => panic!("expected EnrollmentSeal, got {other:?}"),
+                }
+            })
+            .collect()
+    };
+    assert_eq!(counts, vec![2, 2, 1]);
+
+    let remaining: u64 = node
+        .lock()
+        .db
+        .query_row("SELECT COUNT(*) FROM v2_pending_joins", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(
+        node.lock()
+            .image
+            .state
+            .epoch(epoch)
+            .unwrap()
+            .enrollment_members()
+            .len(),
+        5
+    );
+    rejected(
+        node.seal_pending_enrollments(epoch),
+        400,
+        "No pending enrollments",
+    );
+}

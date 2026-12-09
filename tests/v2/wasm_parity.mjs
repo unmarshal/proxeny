@@ -121,6 +121,50 @@ function name(state, raw, claimSeq, epochNum = e, seed = persona) {
   );
 }
 
+function assertAlarmEvidence(kind, evidence, label) {
+  assert.ok(evidence && typeof evidence === 'object', `${label}: missing alarm evidence object`);
+  switch (kind) {
+    case v.AuditAlarmKind.TypeHeadsStepMismatch:
+    case v.AuditAlarmKind.BelowCheckpointWalkFailed:
+      assert.match(String(evidence.log_seq), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing log_seq evidence`);
+      break;
+    case v.AuditAlarmKind.InvalidEpochActivate:
+    case v.AuditAlarmKind.InvalidEnrollmentSeal:
+      assert.match(String(evidence.log_seq), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing log_seq evidence`);
+      assert.match(String(evidence.epoch), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing epoch evidence`);
+      break;
+    case v.AuditAlarmKind.InvalidPollSeal:
+      assert.match(String(evidence.log_seq), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing log_seq evidence`);
+      assert.match(String(evidence.epoch), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing epoch evidence`);
+      assert.match(String(evidence.poll_id), /^[0-9a-f]{64}$/u, `${label}: missing poll_id evidence`);
+      break;
+    case v.AuditAlarmKind.AuditCheckpointMismatch:
+      assert.match(String(evidence.expected), /^[0-9a-f]{64}$/u, `${label}: missing expected root evidence`);
+      assert.match(String(evidence.observed), /^[0-9a-f]{64}$/u, `${label}: missing observed root evidence`);
+      break;
+    case v.AuditAlarmKind.NonMonotonicAuditCheckpoint:
+      assert.match(String(evidence.prev_size), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing prev_size evidence`);
+      assert.match(String(evidence.next_size), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing next_size evidence`);
+      break;
+    case v.AuditAlarmKind.ContiguousTileReplayFailed:
+      assert.match(String(evidence.at_seq), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing at_seq evidence`);
+      break;
+    case v.AuditAlarmKind.CheckpointKeyRollbackBelowAudit:
+      assert.match(String(evidence.rollback_size), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing rollback_size evidence`);
+      assert.match(String(evidence.audit_size), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing audit_size evidence`);
+      break;
+    case v.AuditAlarmKind.StaleOpenEpochDeadline:
+      assert.match(String(evidence.epoch), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing epoch evidence`);
+      assert.match(String(evidence.deadline_secs), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing deadline_secs evidence`);
+      assert.match(String(evidence.now_secs), /^(?:0|[1-9][0-9]*)$/u, `${label}: missing now_secs evidence`);
+      break;
+    case v.AuditAlarmKind.ConsistencyProofFailed:
+      break;
+    default:
+      assert.fail(`${label}: unhandled alarm kind ${kind}`);
+  }
+}
+
 test('WASM facade replays golden wire vectors, projections, multi-epoch handles, and sync verification', async () => {
   assert.equal(v.isWasmCoreInitialized(), true);
 
@@ -143,10 +187,10 @@ test('WASM facade replays golden wire vectors, projections, multi-epoch handles,
           return err instanceof Error && !(err instanceof v.V2AuditAlarm)
             && new RegExp(neg.expectedRustMessage, 'i').test(err.message);
         }
-        return err instanceof v.V2AuditAlarm
-          && err.kind === neg.expectedClass
-          && err.evidence !== null
-          && typeof err.evidence === 'object';
+        assert.ok(err instanceof v.V2AuditAlarm, `${neg.name}: expected V2AuditAlarm`);
+        assert.equal(err.kind, neg.expectedClass, `${neg.name}: alarm kind mismatch`);
+        assertAlarmEvidence(err.kind, err.evidence, neg.name);
+        return true;
       },
       neg.name,
     );
@@ -281,7 +325,11 @@ test('WASM facade enforces strict typeof and byte-cap guards without hanging', (
     for (const badDec of ['01', '18446744073709551616', -1n, (1n << 64n), 1.5, 'abc']) {
       assert.throws(() => w.toWasmDecimalString(badDec, 'counter'), RangeError);
     }
-    // Minimal 29-byte WASM module importing ambient "env"."now".
+    // Minimal 8-byte empty WASM module (0 imports) must fail import count check (WF29).
+    const emptyWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    assert.throws(() => w.verifyWasmImports(new WebAssembly.Module(emptyWasm)), /Unexpected WASM import count/);
+
+    // Minimal 29-byte WASM module importing ambient "env"."now" (WF11).
     const ambientWasm = new Uint8Array([
       0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
       0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
@@ -289,13 +337,18 @@ test('WASM facade enforces strict typeof and byte-cap guards without hanging', (
     ]);
     assert.throws(() => w.verifyWasmImports(new WebAssembly.Module(ambientWasm)), /Forbidden ambient WASM import/);
     assert.throws(
+      () => w.verifyPinnedWasmSha256(new Uint8Array(4), 'not-hex', () => '00'.repeat(32)),
+      RangeError,
+    );
+    assert.throws(
       () => w.verifyPinnedWasmSha256(new Uint8Array(4), 'ff'.repeat(32), () => '00'.repeat(32)),
       /Pinned WASM SHA-256 mismatch/,
     );
+    const halfPlusLeafBlobs = Math.floor(w.WASM_BYTE_CAPS.leafBlobs / 2) + 1024;
     assert.throws(
       () => w.encodeBlobsBinary(new Map([
-        ['00'.repeat(32), new Uint8Array(33 * 1024 * 1024)],
-        ['11'.repeat(32), new Uint8Array(33 * 1024 * 1024)],
+        ['00'.repeat(32), new Uint8Array(halfPlusLeafBlobs)],
+        ['11'.repeat(32), new Uint8Array(halfPlusLeafBlobs)],
       ])),
       err => err instanceof RangeError && /companion blobs exceed/.test(err.message),
     );
@@ -305,6 +358,38 @@ test('WASM facade enforces strict typeof and byte-cap guards without hanging', (
       ])),
       err => err instanceof RangeError && /blobs_bin exceeds/.test(err.message),
     );
+    // Companion blob count cap (> 16) and digest hex format check (WF22, WF23).
+    assert.throws(
+      () => w.encodeBlobsBinary(new Map(Array.from({ length: 17 }, (_, i) => [i.toString(16).padStart(64, '0'), new Uint8Array(1)]))),
+      err => err instanceof RangeError && /Companion blob count exceeds/.test(err.message),
+    );
+    assert.throws(
+      () => w.encodeBlobsBinary(new Map([['zz'.repeat(32), new Uint8Array(1)]])),
+      err => err instanceof RangeError && /Invalid companion blob digest hex/.test(err.message),
+    );
+    // Batch leaf count cap (> 512) and cumulative batch byte cap (WF20, WF21).
+    assert.throws(
+      () => w.encodeBatchBinary(Array.from({ length: 513 }, () => ({ rawLeaf: new Uint8Array(1), blobs: new Map() }))),
+      err => err instanceof RangeError && /Batch leaf count exceeds/.test(err.message),
+    );
+    const largeBatchBlob = new Uint8Array(Math.floor(w.WASM_BYTE_CAPS.batch / 2) + 1024);
+    assert.throws(
+      () => w.encodeBatchBinary([
+        { rawLeaf: new Uint8Array(1), blobs: new Map([['00'.repeat(32), largeBatchBlob]]) },
+        { rawLeaf: new Uint8Array(1), blobs: new Map([['11'.repeat(32), largeBatchBlob]]) },
+      ]),
+      err => err instanceof RangeError && /batch_bin exceeds/.test(err.message),
+    );
+    // Handle ciphertexts binary byte cap (WF26).
+    const oneMiB = new Uint8Array(1024 * 1024);
+    assert.throws(
+      () => w.encodeCiphertextsBinary(new Map(Array.from({ length: 17 }, (_, i) => [BigInt(i), oneMiB]))),
+      err => err instanceof RangeError && /ciphertexts exceed/.test(err.message),
+    );
+    // Freed handle guard (WF18).
+    const disposable = w.ManagedProtocolState.fromGenesis(JSON.stringify(genesis), null);
+    disposable.free();
+    assert.throws(() => disposable.summary(), /Protocol state handle was freed/);
 
     // Hot-swapping initWasmCore without allowReinit fails closed.
     assert.throws(() => w.initWasmCore(realBindings, wasmBytes), /already initialized/);
@@ -340,15 +425,32 @@ test('WASM facade enforces strict typeof and byte-cap guards without hanging', (
       ['join_gate', 'claim_gate', 'ban_chunk_gate'].map(k => vectors.vkeyDigests[k]),
     );
 
-    // Conflicting verifyingKeys must neither hit wrong vkeyCache entry nor bypass bind_replay_verifying_keys.
+    // Conflicting verifyingKeys must neither hit wrong vkeyCache entry nor bypass bind_replay_verifying_keys
+    // across applyLeaf, applyLeafInPlace, and applyLeavesInPlace (WF06, WF12, WF24, WF25).
     const altVkeys = structuredClone(vectors.vkeys);
     altVkeys.join_gate.vk_alpha_1 = structuredClone(altVkeys.join_gate.IC[0]);
     assert.notEqual(w.getOrPrepareVkeysHandle(vectors.vkeys), w.getOrPrepareVkeysHandle(altVkeys));
     const item = open(offlineState);
+    const itemRaw = v.encodeStateLeaf(item.leaf);
     assert.throws(
-      () => offlineState.applyLeaf(item.leaf, v.encodeStateLeaf(item.leaf), item.companions, altVkeys),
+      () => offlineState.applyLeaf(item.leaf, itemRaw, item.companions, altVkeys),
       /Verifying keys differ/i,
     );
+    const inPlaceClone = offlineState.clone();
+    try {
+      assert.throws(
+        () => inPlaceClone.applyLeafInPlace(item.leaf, itemRaw, item.companions, altVkeys),
+        /Verifying keys differ/i,
+      );
+      assert.throws(
+        () => inPlaceClone.applyLeavesInPlace([{ leaf: item.leaf, rawLeaf: itemRaw, companions: item.companions }], altVkeys),
+        /Verifying keys differ/i,
+      );
+    } finally {
+      inPlaceClone.free();
+    }
+    offlineState.free();
+    unpinnedOnly.free();
   } finally {
     st.free();
   }
@@ -470,6 +572,7 @@ test('committed parity corpus matches WASM core across all cases', async () => {
         if (c.expected.verdict === 'alarm') {
           assert.ok(err instanceof v.V2AuditAlarm, `${c.id}: expected V2AuditAlarm(${c.expected.alarm}), got ${err}`);
           assert.equal(err.kind, c.expected.alarm, `${c.id}: alarm kind mismatch`);
+          assertAlarmEvidence(err.kind, err.evidence, c.id);
         } else {
           assert.equal(c.expected.verdict, 'rejected', `${c.id}: unexpected error ${err}`);
           assert.ok(!(err instanceof v.V2AuditAlarm), `${c.id}: expected non-alarm Rejection, got V2AuditAlarm(${err.kind})`);
