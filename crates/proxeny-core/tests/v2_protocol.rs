@@ -5126,6 +5126,26 @@ fn genesis_verifying_key_digests_must_be_bound_and_exact() {
     let mut bound_replay = Replay::from_genesis(bound_cfg);
     bound_replay.state.bind_verifying_keys(&prepared).unwrap();
     assert_eq!(bound_replay.state.verifying_key_digests(), Some(expected));
+
+    let offline_cfg = genesis(0);
+    assert_eq!(offline_cfg.verifying_key_digests, None);
+    let mut offline_state = V2ProtocolState::new(offline_cfg).unwrap();
+    assert_eq!(offline_state.verifying_key_digests(), None);
+    offline_state.bind_verifying_keys(&prepared).unwrap();
+    assert_eq!(offline_state.verifying_key_digests(), Some(expected));
+    offline_state.bind_verifying_keys(&prepared).unwrap();
+    let mut alt_join = F["vkeys"]["join_gate"].clone();
+    alt_join["vk_alpha_1"] = alt_join["IC"][0].clone();
+    let alt_prepared = PreparedV2VerifyingKeys::from_snarkjs_values(
+        &alt_join,
+        &F["vkeys"]["claim_gate"],
+        &F["vkeys"]["ban_chunk_gate"],
+    )
+    .unwrap();
+    assert_eq!(
+        offline_state.bind_verifying_keys(&alt_prepared),
+        Err(Rejection::bad("Verifying keys differ from genesis pins"))
+    );
     bound_replay
         .open(e(42), EmergencyMode::Normal, 2, Bn254Scalar::ZERO)
         .unwrap();
@@ -5139,6 +5159,401 @@ fn genesis_verifying_key_digests_must_be_bound_and_exact() {
             ..
         }))
     ));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercises Slice B core APIs and negative cases across multiple epochs"
+)]
+fn slice_b_core_apis_projections_and_optional_keys() {
+    let mut r = enrolled();
+    let epoch = e(42);
+    let state_epoch = r.state.epoch(epoch).unwrap();
+    let expected_admissions: Vec<Bn254Scalar> = F["keys"]["directoryMembers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(scalar)
+        .collect();
+    assert_eq!(state_epoch.admission_tree_leaves(), &expected_admissions);
+    assert_eq!(r.state.admission_roster(epoch), expected_admissions);
+
+    let expected_enrollments: Vec<Bn254Scalar> =
+        joins().into_iter().map(|join| join.commitment_c).collect();
+    assert_eq!(state_epoch.enrollment_members(), &expected_enrollments);
+    assert_eq!(state_epoch.admin_key_wraps().len(), 2);
+
+    // Optional keys in apply_wire: non-proof leaves succeed with None; proof leaves reject.
+    let mut no_keys_state = V2ProtocolState::new(genesis(0)).unwrap();
+    let mut no_keys_replay = Replay::new(0);
+    let (open_rec, open_note) = no_keys_replay
+        .open_record(e(42), EmergencyMode::Normal, 2, Bn254Scalar::ZERO)
+        .unwrap();
+    let open_leaf = no_keys_replay.gov_leaf(&open_rec);
+    let open_raw = raw(&open_rec);
+    let open_val = authority_gov_sig_preimage(
+        &d(),
+        open_rec.payload.kind(),
+        open_rec.expected_auth_seq.next().unwrap(),
+        open_rec.expected_auth_seq,
+        canonical_json_digest(&open_rec).unwrap(),
+    );
+    let open_aux = proxeny_core::v2::wire_evidence::governance_aux(GovAuthorization::OpenEpoch(
+        &cert(&open_val),
+        &open_note,
+    ));
+    let mut blobs = BTreeMap::from([(hash(&open_raw), open_raw.clone())]);
+    no_keys_state
+        .apply_wire(
+            &state_log::encode_state_leaf(&open_leaf),
+            &blobs,
+            &open_aux,
+            TimeCheck::HistoricalReplay,
+            None,
+        )
+        .unwrap();
+    no_keys_replay.apply_open(&open_rec, &open_note).unwrap();
+    for id in &expected_admissions {
+        let adm_cert = admission_cert(*id, e(42), 1);
+        let adm_leaf = no_keys_replay.admission_leaf(&adm_cert);
+        let adm_raw = raw(&adm_cert);
+        blobs.insert(hash(&adm_raw), adm_raw);
+        no_keys_state
+            .apply_wire(
+                &state_log::encode_state_leaf(&adm_leaf),
+                &blobs,
+                &Value::Null,
+                TimeCheck::HistoricalReplay,
+                None,
+            )
+            .unwrap();
+        no_keys_replay.admission(*id).unwrap();
+    }
+    let seal_blob = EnrollmentSealBlob(joins());
+    let seal_leaf = no_keys_replay.seal_leaf(
+        e(42),
+        key_scalar("commitmentRoot"),
+        &seal_blob,
+        u32::try_from(seal_blob.records().len()).unwrap(),
+    );
+    let seal_raw = raw(&seal_blob);
+    blobs.insert(hash(&seal_raw), seal_raw);
+    rejected(
+        no_keys_state.apply_wire(
+            &state_log::encode_state_leaf(&seal_leaf),
+            &blobs,
+            &Value::Null,
+            TimeCheck::HistoricalReplay,
+            None,
+        ),
+        "Missing pinned verification keys",
+    );
+
+    // root_with_suffix predicts the tree root without mutating state.
+    let mut after_suffix = r.clone();
+    after_suffix
+        .claim(
+            &claim_blob(PersonaSlot::Primary),
+            PersonaSlot::Primary,
+            0x33,
+        )
+        .unwrap();
+    let next_raw_leaf = state_log::encode_state_leaf(after_suffix.leaves.last().unwrap());
+    let predicted = r.state.root_with_suffix(&[&next_raw_leaf]).unwrap();
+    assert_eq!(predicted, after_suffix.state.root_hash());
+    assert_eq!(r.state.tree_size(), after_suffix.state.tree_size() - 1);
+
+    // SetAdminSet rotates admin_key_wraps on live/opened epochs.
+    let next_admins = admins(&[1, 3], 2, 2);
+    let wraps = vec![OpenEpochKeyWrap {
+        epoch,
+        wrap: admin_wrap(1),
+    }];
+    let set_admin_rec = r.record(AuthorityGovPayload::SetAdminSet {
+        new_admin_set: next_admins,
+        open_epoch_key_wraps: wraps,
+    });
+    let set_admin_leaf = r.gov_leaf(&set_admin_rec);
+    let set_admin_raw = raw(&set_admin_rec);
+    let set_admin_val = authority_gov_sig_preimage(
+        &d(),
+        set_admin_rec.payload.kind(),
+        set_admin_rec.expected_auth_seq.next().unwrap(),
+        set_admin_rec.expected_auth_seq,
+        canonical_json_digest(&set_admin_rec).unwrap(),
+    );
+    let set_admin_aux = serde_json::json!(["quorum", cert(&set_admin_val)]);
+    let set_admin_blobs = BTreeMap::from([(hash(&set_admin_raw), set_admin_raw.clone())]);
+
+    // bootstrap_checkpoint_authority & verify_checkpoint_transitions before applying locally.
+    let base_state = r.state.clone();
+    let bad_leaf_err = base_state.bootstrap_checkpoint_authority(&[BootstrapAuthorityRecord {
+        leaf: &r.leaves[1],
+        raw_payload: &set_admin_raw,
+        aux: &set_admin_aux,
+    }]);
+    assert_eq!(
+        bad_leaf_err,
+        Err(Rejection::bad("Expected governance leaf"))
+    );
+
+    let rec_exec_leaf = StateLeaf::AuthorityGov {
+        header: base_state.next_header(),
+        auth_seq: base_state.auth_seq().next().unwrap(),
+        kind: AuthorityGovKind::RecoveryExecute,
+        payload_digest: Sha256Digest::ZERO,
+        nonce: [7; 16],
+    };
+    assert_eq!(
+        base_state
+            .bootstrap_checkpoint_authority(&[BootstrapAuthorityRecord {
+                leaf: &rec_exec_leaf,
+                raw_payload: &[],
+                aux: &Value::Null,
+            }])
+            .unwrap(),
+        None
+    );
+
+    let mut gap_rec = set_admin_rec;
+    gap_rec.expected_auth_seq = AuthSeq::new(99);
+    let gap_leaf = r.gov_leaf(&gap_rec);
+    let gap_raw = raw(&gap_rec);
+    assert_eq!(
+        base_state
+            .bootstrap_checkpoint_authority(&[BootstrapAuthorityRecord {
+                leaf: &gap_leaf,
+                raw_payload: &gap_raw,
+                aux: &set_admin_aux,
+            }])
+            .unwrap(),
+        None
+    );
+
+    let mut bad_sig_aux = set_admin_aux.clone();
+    bad_sig_aux[1]["signatures"][0]["signature"]["ed25519"] = Value::String("00".repeat(64));
+    assert!(
+        base_state
+            .bootstrap_checkpoint_authority(&[BootstrapAuthorityRecord {
+                leaf: &set_admin_leaf,
+                raw_payload: &set_admin_raw,
+                aux: &bad_sig_aux,
+            }])
+            .is_err()
+    );
+
+    // Partial transition evidence must be rejected fail-closed.
+    let set_admin_wire = state_log::encode_state_leaf(&set_admin_leaf);
+    rejected(
+        base_state.verify_checkpoint_transitions(&[TransitionWindowEntry {
+            raw_leaf: &set_admin_wire,
+            raw_payload: Some(&set_admin_raw),
+            aux: None,
+        }]),
+        "Incomplete governance evidence",
+    );
+    rejected(
+        base_state.verify_checkpoint_transitions(&[TransitionWindowEntry {
+            raw_leaf: &set_admin_wire,
+            raw_payload: None,
+            aux: Some(&set_admin_aux),
+        }]),
+        "Incomplete governance evidence",
+    );
+
+    // Apply SetAdminSet then SetCheckpointKey migration and verify both projections.
+    r.state
+        .apply_wire(
+            &set_admin_wire,
+            &set_admin_blobs,
+            &set_admin_aux,
+            TimeCheck::HistoricalReplay,
+            Some(&keys()),
+        )
+        .unwrap();
+    assert_eq!(r.state.epoch(epoch).unwrap().admin_key_wraps().len(), 3);
+
+    let rot_rec = r.record(AuthorityGovPayload::SetCheckpointKey {
+        new_coord_checkpoint_pk: pk(7),
+        audited_prefix_size: r.state.tree_size(),
+        audited_prefix_root: r.state.root_hash(),
+        migration_reason: reason(),
+    });
+    let rot_leaf = r.gov_leaf(&rot_rec);
+    let rot_raw = raw(&rot_rec);
+    let rot_val = authority_gov_sig_preimage(
+        &d(),
+        rot_rec.payload.kind(),
+        rot_rec.expected_auth_seq.next().unwrap(),
+        rot_rec.expected_auth_seq,
+        canonical_json_digest(&rot_rec).unwrap(),
+    );
+    let rot_cert = |msg: &Value| AdminQuorumCert {
+        signatures: vec![indexed(0, 1, msg), indexed(1, 3, msg)],
+    };
+    let origin_val = migration_origin_preimage(&rot_val, "new");
+    let rot_aux = serde_json::json!([
+        "migration",
+        rot_cert(&rot_val),
+        "new",
+        rot_cert(&origin_val)
+    ]);
+    let rot_wire = state_log::encode_state_leaf(&rot_leaf);
+
+    let anchor_from_bootstrap = base_state
+        .bootstrap_checkpoint_authority(&[
+            BootstrapAuthorityRecord {
+                leaf: &set_admin_leaf,
+                raw_payload: &set_admin_raw,
+                aux: &set_admin_aux,
+            },
+            BootstrapAuthorityRecord {
+                leaf: &rot_leaf,
+                raw_payload: &rot_raw,
+                aux: &rot_aux,
+            },
+        ])
+        .unwrap()
+        .unwrap();
+    assert_eq!(anchor_from_bootstrap.origin, "new");
+    assert_eq!(anchor_from_bootstrap.coord_pk, pk(7));
+
+    let anchor_from_window = base_state
+        .verify_checkpoint_transitions(&[
+            TransitionWindowEntry {
+                raw_leaf: &set_admin_wire,
+                raw_payload: Some(&set_admin_raw),
+                aux: Some(&set_admin_aux),
+            },
+            TransitionWindowEntry {
+                raw_leaf: &rot_wire,
+                raw_payload: Some(&rot_raw),
+                aux: Some(&rot_aux),
+            },
+        ])
+        .unwrap();
+    assert_eq!(anchor_from_window, anchor_from_bootstrap);
+
+    // Handles through epoch & board-key backchaining.
+    let mut nr = claimed();
+    let claim_seq = LogSeq::new(8);
+    nr.name(claim_seq, 0x33).unwrap();
+    let name_seq = LogSeq::new(10);
+    let ct = name_ciphertext(claim_seq, 0x33);
+    let name_blobs = BTreeMap::from([(name_seq, ct)]);
+    // Open & activate epoch 43 so resolve_handles_from_board_key walks back across 43 -> 42.
+    nr.open(
+        e(43),
+        EmergencyMode::Normal,
+        12,
+        key_scalar("directoryRoot"),
+    )
+    .unwrap();
+    nr.now = 12;
+    nr.activate(e(43)).unwrap();
+    let key42 = c::derive_persona_log_key(&board_key(e(42)), &d(), e(42)).unwrap();
+    let by_epoch = resolve_handles_through_epoch(
+        &nr.state,
+        e(42),
+        &name_blobs,
+        &BTreeMap::from([(e(42), key42)]),
+    )
+    .unwrap();
+    let by_board =
+        resolve_handles_from_board_key(&nr.state, e(43), &board_key(e(43)), &name_blobs).unwrap();
+    assert_eq!(by_epoch, by_board);
+    assert_eq!(by_board.owners.len(), 1);
+    assert_eq!(
+        resolve_handles_through_epoch(&nr.state, e(99), &name_blobs, &BTreeMap::new()),
+        Err(Rejection::bad("Unknown naming epoch"))
+    );
+
+    // bind_replay_verifying_keys rejects unpinned genesis.
+    let prepared_keys = PreparedV2VerifyingKeys::from_snarkjs_values(
+        &F["vkeys"]["join_gate"],
+        &F["vkeys"]["claim_gate"],
+        &F["vkeys"]["ban_chunk_gate"],
+    )
+    .unwrap();
+    let mut unpinned_replay_state = V2ProtocolState::new(genesis(0)).unwrap();
+    assert_eq!(
+        unpinned_replay_state.bind_replay_verifying_keys(&prepared_keys),
+        Err(Rejection::bad(
+            "Replay requires independently pinned verification keys"
+        ))
+    );
+
+    // verify_epoch_board_key and unwrap_backchain_board_keys.
+    let bk42 = board_key(e(42));
+    let bk43 = board_key(e(43));
+    nr.state.verify_epoch_board_key(e(42), &bk42).unwrap();
+    nr.state.verify_epoch_board_key(e(43), &bk43).unwrap();
+    let mut bad_bk = bk43;
+    bad_bk[0] ^= 1;
+    assert_eq!(
+        nr.state.verify_epoch_board_key(e(43), &bad_bk),
+        Err(Rejection::bad("Wrong epoch key commitment"))
+    );
+    let backchained = nr.state.unwrap_backchain_board_keys(e(43), &bk43).unwrap();
+    assert_eq!(backchained.get(&e(43)), Some(&bk43));
+    assert_eq!(backchained.get(&e(42)), Some(&bk42));
+
+    // unpack_padded_wrap_page_envelope retains unparsed records while validating envelope.
+    let mut padded_env = canonical_json_bytes(&serde_json::json!({
+        "epoch": "42",
+        "page_index": "0",
+        "total_pages": "1",
+        "records": [{"arbitrary": true}],
+    }))
+    .unwrap();
+    padded_env.resize(WRAP_PAGE_BYTES, b' ');
+    let env = unpack_padded_wrap_page_envelope(&padded_env).unwrap();
+    assert_eq!(env.epoch, e(42));
+    assert_eq!(env.records.len(), 1);
+    let mut bad_idx = canonical_json_bytes(&serde_json::json!({
+        "epoch": "42",
+        "page_index": "1",
+        "total_pages": "1",
+        "records": [],
+    }))
+    .unwrap();
+    bad_idx.resize(WRAP_PAGE_BYTES, b' ');
+    assert_eq!(
+        unpack_padded_wrap_page_envelope(&bad_idx),
+        Err(Rejection::bad("Page index out of range"))
+    );
+
+    // solve_pow_submission matches verify_pow_submission.
+    let tpl = proxeny_core::v2::pow::PowSubmission {
+        deployment_id: d(),
+        epoch: e(42),
+        scope: proxeny_core::v2::pow::PowScope::WrapsFetch,
+        target: proxeny_core::v2::pow::PowTarget::WrapsFetch {
+            minute_bucket: 100,
+            client_nonce: [7; 16],
+        },
+        bits: 18,
+        solution_nonce: 0,
+    };
+    let solved = proxeny_core::v2::pow::solve_pow_submission(&tpl).unwrap();
+    proxeny_core::v2::pow::verify_pow_submission(
+        &solved,
+        &d(),
+        e(42),
+        proxeny_core::v2::pow::PowScope::WrapsFetch,
+        18,
+        100 * 60,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_handles_from_board_key(&nr.state, e(43), &[0xaa; 32], &name_blobs),
+        Err(Rejection::bad("Invalid previous board key wrap"))
+    );
+    assert_eq!(
+        resolve_handles_from_board_key(&nr.state, e(43), &board_key(e(43)), &BTreeMap::new()),
+        Err(Rejection::bad("Incorrect PersonaName ciphertext count"))
+    );
 }
 
 // Additional proofs use the public interop witnesses and the same circuit keys.

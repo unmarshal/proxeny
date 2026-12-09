@@ -57,6 +57,10 @@ async function unwrapKey(secretKey, aad, wrap) {
 }
 
 function checkBoardKey(state, epoch, key) {
+  if (typeof state.verifyEpochBoardKey === 'function') {
+    state.verifyEpochBoardKey(epoch, key);
+    return key;
+  }
   const record = state.epochRecord(epoch);
   if (c.epochKeyCommitE(state.deploymentId, epoch, key) !== record.epochKeyCommit) throw new Error('Wrong epoch key commitment');
   if (c.readTokenHash(c.deriveReadToken(key, state.deploymentId, epoch)) !== record.readTokenHash) throw new Error('Wrong read token commitment');
@@ -427,11 +431,16 @@ export async function fetchWrapForClaim(options) {
   } catch (error) {
     return { status: 'malformed', record, error, progress };
   }
-  const boardKeys = new Map([[unsigned(epoch), boardKey]]);
-  let key = boardKey;
-  for (let e = unsigned(epoch); state.epochRecord(e).prevKeyWrap !== null; e--) {
-    key = await c.openPrevKeyWrap(c.deriveBackchainWrapKey(key, d, e), wireHex(state.epochRecord(e).prevKeyWrap, 60), d, e);
-    boardKeys.set(e - 1n, checkBoardKey(state, e - 1n, key));
+  let boardKeys;
+  if (typeof state.unwrapBackchainKeys === 'function') {
+    boardKeys = state.unwrapBackchainKeys(epoch, boardKey);
+  } else {
+    boardKeys = new Map([[unsigned(epoch), boardKey]]);
+    let key = boardKey;
+    for (let e = unsigned(epoch); state.epochRecord(e).prevKeyWrap !== null; e--) {
+      key = await c.openPrevKeyWrap(c.deriveBackchainWrapKey(key, d, e), wireHex(state.epochRecord(e).prevKeyWrap, 60), d, e);
+      boardKeys.set(e - 1n, checkBoardKey(state, e - 1n, key));
+    }
   }
   return { status: 'found', boardKey, boardKeys, record, progress };
 }

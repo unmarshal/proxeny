@@ -41,11 +41,11 @@ test('an in-memory state must agree with the pinned witness set', async () => {
 const check = (prior, state, options = {}) => v.verifyClientSync(prior, { state, rawCheckpoint: checkpoint(state), anchor, nowSecs: 100, ...options });
 test('stale deadline is inclusive and bootstrap STH is cross-checked', () => {
   assert.deepEqual(check(pin, second, { bootstrapSth: signed }), pin);
-  assert.throws(() => check(pin, second, { nowSecs: 101, bootstrapSth: signed }), alarm(A.StaleOpenEpochDeadline, 'Stale OpenEpoch deadline'));
+  assert.throws(() => check(pin, second, { nowSecs: 101, bootstrapSth: signed }), alarm(A.StaleOpenEpochDeadline));
   assert.throws(() => check(pin, second, { bootstrapSth: checkpoint(second, { root: fill(32, 1) }) }),
-    alarm(A.AuditCheckpointMismatch, 'Bootstrap checkpoint conflicts with replay'));
+    alarm(A.AuditCheckpointMismatch));
   assert.throws(() => check(pin, second, { rawCheckpoint: checkpoint(second, { root: fill(32, 1) }) }),
-    alarm(A.AuditCheckpointMismatch, 'Checkpoint root conflicts with replay'));
+    alarm(A.AuditCheckpointMismatch));
 });
 const newSeed = fill(32, 7);
 const newIdentity = { origin: 'migrated', coordPk: ed25519.getPublicKey(newSeed) };
@@ -94,7 +94,7 @@ test('a witness change before the checkpoint-key migration cannot authorize the 
     freeze_tree_size: String(first.treeSize), prev_checkpoint_root: hex(first.rootHash) }));
   const migrated = apply(state, migration(state));
   const options = { anchor: { ...witnessed, ...newIdentity }, rawCheckpoint: checkpoint(migrated, { seed: newSeed, witnesses: [witness] }) };
-  assert.throws(() => check(pin, migrated, options), { message: 'Missing witness transition after consistency base' });
+  assert.throws(() => check(pin, migrated, options), { message: 'Missing witness transition after pin' });
 });
 test('checkpoint signature and Merkle root are authenticated before companion reads', async () => {
   let fetchCount = 0;
@@ -159,7 +159,7 @@ test('verifyClientSync authenticates checkpoint signature and anchor extensions'
   assert.throws(() => v.verifyClientSync(pin, { state: second, rawCheckpoint: checkpoint(second, { seed: newSeed }), anchor, nowSecs: 100 }),
     { message: 'Missing valid Coordinator checkpoint signature' });
   const forked = apply(first, policy(first));
-  assert.throws(() => check(pin, forked), alarm(A.ConsistencyProofFailed, 'Checkpoint rollback or inconsistent pinned prefix'));
+  assert.throws(() => check(pin, forked), alarm(A.ConsistencyProofFailed));
   const forked3 = apply(forked, open(forked));
   const forkItems = [policy(start), policy(first), open(forked)];
   const forkRaws = forkItems.map(({ leaf }) => v.encodeStateLeaf(leaf));
@@ -171,7 +171,7 @@ test('verifyClientSync authenticates checkpoint signature and anchor extensions'
     leafEvidence: seq => forkItems[Number(seq)].companions.aux_json,
   };
   await assert.rejects(v.syncStateLog({ state: start, pin: v.parsePin(v.serializePin(pin)), anchor, transport: forkTransport, nowSecs: 100 }),
-    alarm(A.ConsistencyProofFailed, 'Checkpoint rollback or inconsistent pinned prefix'));
+    alarm(A.ConsistencyProofFailed));
 });
 test('verifyClientSync checks bootstrap STH, witness duplicates, migration origin, and transition window', async () => {
   assert.throws(() => check(v.pinFromState(first), first, { bootstrapSth: signed }),

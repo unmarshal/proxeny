@@ -14,25 +14,30 @@ use std::{
 };
 
 use super::{
+    audit::ClientTrustAnchor,
     crypto,
     groth16::{PreparedV2VerifyingKeys, V2Groth16Proof},
     payloads::{
-        AdminMember, AdminQuorumCert, AdminSetConfig, AdmissionCertPayload, AuthorityGovPayload,
-        AuthorityGovRecord, EnrollmentSealBlob, GatewayConfigPayload, HybridPubKey,
-        HybridSignature, IndexedHybridSig, JoinProofRecord, ModerationActorRole, ModerationPayload,
-        OpenEpochKeyWrap, PendingRecovery, PersonaClaimProofBlob, Policy, PollSealBlob,
-        RecoveryCheckpoints, RecoveryClock, TransportMode, VerifiedPollClose, VoteRecord,
-        WitnessSetPayload, XWingPublicKey, canonical_json_digest, decode_verified_json_payload,
-        verify_admin_quorum_cert, verify_mod_accept, verify_payload_digest,
+        AdminKeyWrap, AdminMember, AdminQuorumCert, AdminSetConfig, AdmissionCertPayload,
+        AuthorityGovPayload, AuthorityGovRecord, EnrollmentSealBlob, GatewayConfigPayload,
+        HybridPubKey, HybridSignature, IndexedHybridSig, JoinProofRecord, ModerationActorRole,
+        ModerationPayload, OpenEpochKeyWrap, PendingRecovery, PersonaClaimProofBlob, Policy,
+        PollSealBlob, RecoveryCheckpoints, RecoveryClock, TransportMode, VerifiedPollClose,
+        VoteRecord, WitnessSetPayload, XWingPublicKey, canonical_json_digest,
+        decode_verified_json_payload, verify_admin_quorum_cert, verify_mod_accept,
+        verify_payload_digest,
     },
     poseidon::poseidon_hash2,
     pow::{LiveReadTokenWindow, ReadTokenEpochHash},
-    state_log::{LeafHeader, StateLeaf, TypeHead, state_leaf_hash, step_type_heads},
+    state_log::{
+        LeafHeader, StateLeaf, TypeHead, decode_state_leaf, state_leaf_hash, step_type_heads,
+    },
     tlog::{self, CheckpointBody, IncrementalMerkleTree},
     types::{
-        AuthSeq, BanEntry, Bn254Scalar, Ed25519PubKeyBytes, Ed25519SigBytes, Epoch, LogSeq,
-        PersonaSlot, Sha256Digest,
+        AuthSeq, AuthorityGovKind, BanEntry, Bn254Scalar, Ed25519PubKeyBytes, Ed25519SigBytes,
+        Epoch, LogSeq, PersonaSlot, Sha256Digest,
     },
+    wire_evidence::governance as decode_gov_auth,
 };
 use crate::{Rejection, crypto::DeploymentId};
 
@@ -205,6 +210,7 @@ pub enum EpochLifecycle {
 struct MembershipTree {
     peaks: Vec<Option<Fr>>,
     members: BTreeSet<Bn254Scalar>,
+    ordered: Vec<Bn254Scalar>,
 }
 
 impl MembershipTree {
@@ -218,6 +224,7 @@ impl MembershipTree {
         if !self.members.insert(leaf) {
             return Err(Rejection::bad("Duplicate tree leaf"));
         }
+        self.ordered.push(leaf);
         let mut branch = leaf.to_fr();
         for peak in &mut self.peaks {
             let Some(left) = peak.take() else {
@@ -239,6 +246,16 @@ impl MembershipTree {
             .reduce(|right, left| poseidon_hash2(left, right));
         Bn254Scalar::from_fr(root.unwrap_or_default())
     }
+
+    fn members(&self) -> &[Bn254Scalar] {
+        &self.ordered
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAdminKeyWrap {
+    pub wrap: AdminKeyWrap,
+    pub public_key: XWingPublicKey,
 }
 
 #[derive(Clone)]
@@ -252,6 +269,7 @@ pub struct EpochState {
     pub r_base_root: Bn254Scalar,
     pub frozen_bans: Vec<BanEntry>,
     pub read_token_hash: Sha256Digest,
+    pub admin_key_wraps: Vec<StoredAdminKeyWrap>,
     pub r_roots: BTreeSet<Bn254Scalar>,
     pub seal_roots: Vec<Bn254Scalar>,
     admissions: MembershipTree,
@@ -262,6 +280,21 @@ impl EpochState {
     #[must_use]
     pub fn recent_root(&self, root: Bn254Scalar) -> bool {
         self.seal_roots.iter().rev().take(3).any(|r| *r == root)
+    }
+
+    #[must_use]
+    pub fn admission_tree_leaves(&self) -> &[Bn254Scalar] {
+        self.admissions.members()
+    }
+
+    #[must_use]
+    pub fn enrollment_members(&self) -> &[Bn254Scalar] {
+        self.enrollments.members()
+    }
+
+    #[must_use]
+    pub fn admin_key_wraps(&self) -> &[StoredAdminKeyWrap] {
+        &self.admin_key_wraps
     }
 }
 
@@ -312,6 +345,30 @@ pub struct StoredPendingRecovery {
     pub proposed_at_secs: u64,
     admins: AdminSetConfig,
     lock_secs: u64,
+}
+
+impl StoredPendingRecovery {
+    #[must_use]
+    pub const fn admins(&self) -> &AdminSetConfig {
+        &self.admins
+    }
+
+    #[must_use]
+    pub const fn lock_secs(&self) -> u64 {
+        self.lock_secs
+    }
+}
+
+pub struct BootstrapAuthorityRecord<'a> {
+    pub leaf: &'a StateLeaf,
+    pub raw_payload: &'a [u8],
+    pub aux: &'a Value,
+}
+
+pub struct TransitionWindowEntry<'a> {
+    pub raw_leaf: &'a [u8],
+    pub raw_payload: Option<&'a [u8]>,
+    pub aux: Option<&'a Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -382,7 +439,7 @@ pub struct V2ProtocolState {
     first_epoch: Epoch,
     tree: IncrementalMerkleTree,
     leaf_hashes: Arc<Vec<Sha256Digest>>,
-    heads_history: Vec<[TypeHead; 10]>,
+    heads_history: Arc<Vec<[TypeHead; 10]>>,
     type_heads: [TypeHead; 10],
     auth_seq: AuthSeq,
     live_epoch: Option<Epoch>,
@@ -451,7 +508,7 @@ impl V2ProtocolState {
             first_epoch: g.initial_epoch.unwrap_or(Epoch::new(1)?),
             tree: IncrementalMerkleTree::new(),
             leaf_hashes: Arc::default(),
-            heads_history: vec![],
+            heads_history: Arc::default(),
             type_heads: TypeHead::genesis_array(),
             auth_seq: AuthSeq::new(0),
             live_epoch: None,
@@ -556,6 +613,53 @@ impl V2ProtocolState {
     #[must_use]
     pub const fn gateway_digest(&self) -> Option<Sha256Digest> {
         self.gateway_digest
+    }
+
+    #[must_use]
+    pub const fn recovery_root_pk(&self) -> Option<&HybridPubKey> {
+        self.recovery_root_pk.as_ref()
+    }
+
+    #[must_use]
+    pub fn admission_roster(&self, epoch: Epoch) -> Vec<Bn254Scalar> {
+        self.directory
+            .iter()
+            .copied()
+            .filter(|&id| !self.revoked(id, epoch))
+            .collect()
+    }
+
+    #[must_use]
+    pub const fn active_moderators(&self) -> &BTreeMap<Ed25519PubKeyBytes, BoundModerator> {
+        &self.active_mods
+    }
+
+    #[must_use]
+    pub const fn gateway_configs_map(&self) -> &BTreeMap<LogSeq, GatewayConfigPayload> {
+        &self.gateway_configs
+    }
+
+    #[must_use]
+    pub const fn sealed_polls(&self) -> &BTreeMap<Sha256Digest, PollSealBlob> {
+        &self.sealed_polls
+    }
+
+    /// Computes the root after provisionally appending `raw_leaves` to a cloned frontier.
+    ///
+    /// # Errors
+    /// Rejects tree capacity overflow.
+    pub fn root_with_suffix(&self, raw_leaves: &[&[u8]]) -> Result<Sha256Digest, Rejection> {
+        let mut tree = self.tree.clone();
+        for raw in raw_leaves {
+            tree.push(tlog::rfc6962_leaf_hash(raw))?;
+        }
+        Ok(tree.root())
+    }
+
+    /// Clones the compact Merkle frontier for incremental suffix root checks.
+    #[must_use]
+    pub fn merkle_frontier(&self) -> IncrementalMerkleTree {
+        self.tree.clone()
     }
 
     #[must_use]
@@ -701,8 +805,9 @@ impl V2ProtocolState {
     /// # Errors
     /// Rejects keys whose digests differ from the genesis pins or from previously bound keys.
     pub fn bind_verifying_keys(&mut self, keys: &PreparedV2VerifyingKeys) -> Result<(), Rejection> {
+        let digests = keys.digests();
         if let Some(expected) = self.verifying_key_digests
-            && expected != keys.digests()
+            && expected != digests
         {
             return Err(Rejection::bad("Verifying keys differ from genesis pins"));
         }
@@ -714,12 +819,91 @@ impl V2ProtocolState {
                 "Verifying keys differ from authenticated replay",
             ));
         }
+        self.verifying_key_digests = Some(digests);
         self.proof_keys = Some(Box::new([
             v.join_gate.clone(),
             v.claim_gate.clone(),
             v.ban_chunk_gate.clone(),
         ]));
         Ok(())
+    }
+
+    /// Binds Groth16 verifying keys for historical replay only when genesis already pinned them.
+    ///
+    /// # Errors
+    /// Rejects unpinned genesis configurations and keys differing from genesis or prior bindings.
+    pub fn bind_replay_verifying_keys(
+        &mut self,
+        keys: &PreparedV2VerifyingKeys,
+    ) -> Result<(), Rejection> {
+        if self.verifying_key_digests.is_none() {
+            return Err(Rejection::bad(
+                "Replay requires independently pinned verification keys",
+            ));
+        }
+        self.bind_verifying_keys(keys)
+    }
+
+    /// Verifies that `board_key` matches both the epoch key commitment and read-token hash.
+    ///
+    /// # Errors
+    /// Rejects unknown epochs or commitment/token mismatches.
+    pub fn verify_epoch_board_key(
+        &self,
+        epoch: Epoch,
+        board_key: &[u8; 32],
+    ) -> Result<(), Rejection> {
+        let Some(rec) = self.epoch(epoch) else {
+            return Err(Rejection::bad("Unknown epoch"));
+        };
+        if super::payloads::epoch_key_commit_e(&self.deployment_id, epoch, board_key)
+            != rec.epoch_key_commit
+        {
+            return Err(Rejection::bad("Wrong epoch key commitment"));
+        }
+        if crypto::read_token_hash(&crypto::derive_read_token(
+            board_key,
+            &self.deployment_id,
+            epoch,
+        )) != rec.read_token_hash
+        {
+            return Err(Rejection::bad("Wrong read token commitment"));
+        }
+        Ok(())
+    }
+
+    /// Verifies `board_key` at `through_epoch` and unwraps all chained prior epoch board keys.
+    ///
+    /// # Errors
+    /// Rejects invalid commitments, tampered wraps, or invalid epoch records.
+    pub fn unwrap_backchain_board_keys(
+        &self,
+        through_epoch: Epoch,
+        board_key: &[u8; 32],
+    ) -> Result<BTreeMap<Epoch, [u8; 32]>, Rejection> {
+        self.verify_epoch_board_key(through_epoch, board_key)?;
+        let mut keys = BTreeMap::new();
+        let mut cur_epoch = through_epoch;
+        let mut cur_key = *board_key;
+        keys.insert(cur_epoch, cur_key);
+        while let Some(rec) = self.epoch(cur_epoch)
+            && let Some(wrap) = rec.prev_key_wrap
+        {
+            let prev_num = cur_epoch
+                .get()
+                .checked_sub(1)
+                .ok_or(Rejection::bad("Invalid previous epoch"))?;
+            let prev_epoch = Epoch::new(prev_num)?;
+            let wrap_key =
+                crypto::derive_backchain_wrap_key(&cur_key, &self.deployment_id, cur_epoch)?;
+            let prev_key =
+                crypto::open_prev_key_wrap(&wrap_key, &wrap, &self.deployment_id, cur_epoch)?;
+            self.verify_epoch_board_key(prev_epoch, &prev_key)?;
+            keys.insert(prev_epoch, prev_key);
+            cur_epoch = prev_epoch;
+            cur_key = prev_key;
+        }
+        Ok(keys)
     }
 
     pub(super) fn check_proof_keys(&self, keys: &V2VerifyingKeys<'_>) -> Result<(), Rejection> {
@@ -773,6 +957,21 @@ impl V2ProtocolState {
         time: TimeCheck,
         keys: &V2VerifyingKeys<'_>,
     ) -> Result<(), ApplyError> {
+        self.apply_with_optional_keys(leaf, evidence, time, Some(keys))
+    }
+
+    /// Applies one decoded leaf with optional Groth16 verifying keys (required only on proof leaves).
+    ///
+    /// # Errors
+    /// Returns `Rejected` when verifying keys are missing on a proof leaf, or a protocol
+    /// rejection / fail-closed alarm matching [`V2ProtocolState::apply`].
+    pub fn apply_with_optional_keys(
+        &mut self,
+        leaf: &StateLeaf,
+        evidence: LeafEvidence<'_>,
+        time: TimeCheck,
+        keys: Option<&V2VerifyingKeys<'_>>,
+    ) -> Result<(), ApplyError> {
         let log_seq = leaf.header().log_seq;
         let mismatch = AuditAlarm::TypeHeadsStepMismatch { log_seq };
         if leaf.header() != &self.next_header() {
@@ -783,13 +982,17 @@ impl V2ProtocolState {
             leaf,
             StateLeaf::EnrollmentSeal { .. } | StateLeaf::PersonaClaim { .. }
         );
-        if proof_leaf {
-            self.check_proof_keys(keys)?;
-        }
+        let bound_keys = if proof_leaf {
+            let k = keys.ok_or(Rejection::bad("Missing pinned verification keys"))?;
+            self.check_proof_keys(k)?;
+            Some(k)
+        } else {
+            None
+        };
         let leaf_hash = state_leaf_hash(leaf);
         let mut tree = self.tree.clone();
         tree.push(leaf_hash)?;
-        let result = self.transition(leaf, evidence, time, keys);
+        let result = self.transition(leaf, evidence, time, bound_keys);
         if let Err(err) = result {
             let alarm = match leaf {
                 StateLeaf::EpochActivate { epoch, .. } => AuditAlarm::InvalidEpochActivate {
@@ -815,14 +1018,16 @@ impl V2ProtocolState {
         ) {
             self.closed_epoch_seal_tail = None;
         }
-        if proof_leaf && self.proof_keys.is_none() {
+        if let Some(k) = bound_keys
+            && self.proof_keys.is_none()
+        {
             self.proof_keys = Some(Box::new([
-                keys.join_gate.clone(),
-                keys.claim_gate.clone(),
-                keys.ban_chunk_gate.clone(),
+                k.join_gate.clone(),
+                k.claim_gate.clone(),
+                k.ban_chunk_gate.clone(),
             ]));
         }
-        self.heads_history.push(self.type_heads);
+        Arc::make_mut(&mut self.heads_history).push(self.type_heads);
         self.type_heads = next;
         self.tree = tree;
         Arc::make_mut(&mut self.leaf_hashes).push(leaf_hash);
@@ -834,7 +1039,7 @@ impl V2ProtocolState {
         leaf: &StateLeaf,
         evidence: LeafEvidence<'_>,
         time: TimeCheck,
-        keys: &V2VerifyingKeys<'_>,
+        keys: Option<&V2VerifyingKeys<'_>>,
     ) -> Result<(), ApplyError> {
         use LeafEvidence as E;
         match (leaf, evidence) {
@@ -883,8 +1088,9 @@ impl V2ProtocolState {
                 },
                 E::Enrollment(raw),
             ) => {
+                let k = keys.ok_or(Rejection::bad("Missing pinned verification keys"))?;
                 let blob = decode_verified_json_payload(raw, batch_digest)?;
-                self.seal(leaf, *epoch, *merkle_root_e, &blob, keys)?;
+                self.seal(leaf, *epoch, *merkle_root_e, &blob, k)?;
             }
             (
                 StateLeaf::PersonaClaim {
@@ -892,8 +1098,9 @@ impl V2ProtocolState {
                 },
                 E::Claim(raw),
             ) => {
+                let k = keys.ok_or(Rejection::bad("Missing pinned verification keys"))?;
                 let blob = decode_verified_json_payload(raw, claim_proof_digest)?;
-                self.claim(leaf, &blob, keys)?;
+                self.claim(leaf, &blob, k)?;
             }
             (StateLeaf::PersonaName { .. }, E::PersonaName(raw)) => self.name(leaf, raw)?,
             (
@@ -1213,6 +1420,7 @@ impl V2ProtocolState {
             } => {
                 validate_admin_notes_rotation(&self.admin_set, new_admin_set)?;
                 self.verify_open_epoch_key_wraps(new_admin_set, open_epoch_key_wraps)?;
+                self.apply_admin_key_wrap_rotations(new_admin_set, open_epoch_key_wraps);
                 self.admin_set.clone_from(new_admin_set);
             }
             P::SetModeratorRoster { moderators } => {
@@ -1348,6 +1556,23 @@ impl V2ProtocolState {
             return Err(Rejection::bad("Unexpected open epoch key wrap"));
         }
         Ok(())
+    }
+
+    fn apply_admin_key_wrap_rotations(
+        &mut self,
+        next: &AdminSetConfig,
+        wraps: &[OpenEpochKeyWrap],
+    ) {
+        for entry in wraps {
+            if let Some(state) = self.epochs.get_mut(&entry.epoch) {
+                state.admin_key_wraps.push(StoredAdminKeyWrap {
+                    wrap: entry.wrap.clone(),
+                    public_key: next.members()[usize::from(entry.wrap.member_index)]
+                        .admin_kem_pub
+                        .clone(),
+                });
+            }
+        }
     }
 
     fn schedule_member(
@@ -1495,6 +1720,15 @@ impl V2ProtocolState {
             self.epochs.get_mut(&prior).expect("opened epoch").lifecycle =
                 EpochLifecycle::Superseded;
         }
+        let stored_wraps = admin_key_wraps
+            .iter()
+            .map(|wrap| StoredAdminKeyWrap {
+                wrap: wrap.clone(),
+                public_key: self.admin_set.members()[usize::from(wrap.member_index)]
+                    .admin_kem_pub
+                    .clone(),
+            })
+            .collect();
         self.epochs.insert(
             *epoch,
             EpochState {
@@ -1506,6 +1740,7 @@ impl V2ProtocolState {
                 next_open_deadline_secs: note.next_open_deadline_secs,
                 r_base_root: base,
                 read_token_hash: *read_token_hash,
+                admin_key_wraps: stored_wraps,
                 frozen_bans: ban_entries.clone(),
                 r_roots: BTreeSet::from([base]),
                 admissions,
@@ -2020,6 +2255,220 @@ impl V2ProtocolState {
         self.sealed_polls.insert(poll, seal);
         Ok(())
     }
+
+    /// Evaluates public checkpoint-authority governance certificates from a bootstrap chain
+    /// on a cloned state, returning `None` on `RecoveryExecute` or an `auth_seq` gap.
+    ///
+    /// # Errors
+    /// Rejects non-governance records, out-of-order sequences, repeated nonces, or invalid signatures.
+    pub fn bootstrap_checkpoint_authority(
+        &self,
+        records: &[BootstrapAuthorityRecord<'_>],
+    ) -> Result<Option<ClientTrustAnchor>, Rejection> {
+        let mut s = self.clone();
+        let mut previous: Option<u64> = None;
+        for record in records {
+            let StateLeaf::AuthorityGov {
+                header,
+                auth_seq,
+                kind,
+                payload_digest,
+                ..
+            } = record.leaf
+            else {
+                return Err(Rejection::bad("Expected governance leaf"));
+            };
+            let seq = header.log_seq.get();
+            if seq < self.tree_size() {
+                continue;
+            }
+            if previous.is_some_and(|prev| seq <= prev) {
+                return Err(Rejection::bad("Unordered bootstrap certificates"));
+            }
+            previous = Some(seq);
+            if *kind == AuthorityGovKind::RecoveryExecute {
+                return Ok(None);
+            }
+            if !matches!(
+                kind,
+                AuthorityGovKind::SetCheckpointKey
+                    | AuthorityGovKind::SetWitnesses
+                    | AuthorityGovKind::SetAdminSet
+            ) {
+                continue;
+            }
+            let gov_record: AuthorityGovRecord =
+                decode_verified_json_payload(record.raw_payload, payload_digest)?;
+            if gov_record.expected_auth_seq != s.auth_seq {
+                return Ok(None);
+            }
+            s.apply_bootstrap_authority_step(record.leaf, &gov_record, record.aux)?;
+            s.auth_seq = *auth_seq;
+            s.seen_gov_nonces.insert(gov_record.nonce);
+        }
+        Ok(Some(ClientTrustAnchor {
+            origin: s.origin,
+            coord_pk: s.coord_checkpoint_pk,
+            witnesses: s.witnesses,
+        }))
+    }
+
+    fn apply_bootstrap_authority_step(
+        &mut self,
+        leaf: &StateLeaf,
+        gov_record: &AuthorityGovRecord,
+        aux: &Value,
+    ) -> Result<(), Rejection> {
+        use AuthorityGovPayload as P;
+        let value = gov_record.signing_value(&self.deployment_id, leaf, self.auth_seq)?;
+        if self.seen_gov_nonces.contains(&gov_record.nonce) {
+            return Err(Rejection::bad("Repeated governance nonce"));
+        }
+        let seq = leaf.header().log_seq.get();
+        decode_gov_auth(aux, |auth| match (&gov_record.payload, auth) {
+            (P::SetAdminSet { new_admin_set, .. }, GovAuthorization::Quorum(cert)) => {
+                verify_admin_quorum_cert(cert, &self.admin_set, &value)?;
+                validate_admin_notes_rotation(&self.admin_set, new_admin_set)?;
+                self.admin_set.clone_from(new_admin_set);
+                Ok(())
+            }
+            (
+                P::SetWitnesses {
+                    new_witnesses,
+                    freeze_tree_size,
+                    ..
+                },
+                GovAuthorization::Quorum(cert),
+            ) => {
+                if *freeze_tree_size != seq {
+                    return Err(Rejection::bad("Incorrect witness prefix size"));
+                }
+                verify_admin_quorum_cert(cert, &self.admin_set, &value)?;
+                self.witnesses.clone_from(new_witnesses);
+                self.last_witness_change = Some(seq);
+                Ok(())
+            }
+            (
+                P::SetCheckpointKey {
+                    audited_prefix_size,
+                    new_coord_checkpoint_pk,
+                    ..
+                },
+                GovAuthorization::Quorum(cert),
+            ) => {
+                if *audited_prefix_size != seq {
+                    return Err(Rejection::bad("Incorrect migration prefix size"));
+                }
+                verify_admin_quorum_cert(cert, &self.admin_set, &value)?;
+                if *new_coord_checkpoint_pk == self.coord_checkpoint_pk {
+                    return Err(Rejection::bad("Unchanged checkpoint identity"));
+                }
+                self.coord_checkpoint_pk = *new_coord_checkpoint_pk;
+                Ok(())
+            }
+            (
+                P::SetCheckpointKey {
+                    audited_prefix_size,
+                    new_coord_checkpoint_pk,
+                    ..
+                },
+                GovAuthorization::Migration {
+                    cert,
+                    origin,
+                    origin_cert,
+                },
+            ) => {
+                if *audited_prefix_size != seq {
+                    return Err(Rejection::bad("Incorrect migration prefix size"));
+                }
+                check_origin(origin)?;
+                verify_admin_quorum_cert(cert, &self.admin_set, &value)?;
+                verify_admin_quorum_cert(
+                    origin_cert,
+                    &self.admin_set,
+                    &migration_origin_preimage(&value, origin),
+                )?;
+                if *new_coord_checkpoint_pk == self.coord_checkpoint_pk && origin == self.origin {
+                    return Err(Rejection::bad("Unchanged checkpoint identity"));
+                }
+                self.coord_checkpoint_pk = *new_coord_checkpoint_pk;
+                origin.clone_into(&mut self.origin);
+                Ok(())
+            }
+            _ => Err(Rejection::bad("Incorrect governance authorization")),
+        })
+    }
+
+    /// Verifies public trust-change certificates across a contiguous transition window on a cloned state.
+    ///
+    /// # Errors
+    /// Rejects noncontiguous entries, malformed governance evidence, or invalid quorum/recovery proofs.
+    pub fn verify_checkpoint_transitions(
+        &self,
+        entries: &[TransitionWindowEntry<'_>],
+    ) -> Result<ClientTrustAnchor, ApplyError> {
+        let mut s = self.clone();
+        for entry in entries {
+            let leaf = decode_state_leaf(entry.raw_leaf)?;
+            if leaf.header() != &s.next_header() {
+                return Err(Rejection::bad("Noncontiguous transition window").into());
+            }
+            match (entry.raw_payload, entry.aux) {
+                (Some(raw_payload), Some(aux)) => {
+                    let StateLeaf::AuthorityGov {
+                        auth_seq,
+                        payload_digest,
+                        ..
+                    } = &leaf
+                    else {
+                        return Err(Rejection::bad("Expected governance leaf").into());
+                    };
+                    let record: AuthorityGovRecord =
+                        decode_verified_json_payload(raw_payload, payload_digest)?;
+                    if let AuthorityGovPayload::SetAdminSet { new_admin_set, .. } = &record.payload
+                    {
+                        let value = record.signing_value(&s.deployment_id, &leaf, s.auth_seq)?;
+                        if s.seen_gov_nonces.contains(&record.nonce) {
+                            return Err(Rejection::bad("Repeated governance nonce").into());
+                        }
+                        decode_gov_auth(aux, |auth| match auth {
+                            GovAuthorization::Quorum(cert) => {
+                                verify_admin_quorum_cert(cert, &s.admin_set, &value)
+                            }
+                            _ => Err(Rejection::bad("Incorrect governance authorization")),
+                        })?;
+                        validate_admin_notes_rotation(&s.admin_set, new_admin_set)?;
+                        s.admin_set.clone_from(new_admin_set);
+                    } else {
+                        decode_gov_auth(aux, |auth| {
+                            s.governance(&leaf, &record, auth, TimeCheck::HistoricalReplay)
+                        })?;
+                    }
+                    s.auth_seq = *auth_seq;
+                    s.seen_gov_nonces.insert(record.nonce);
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(Rejection::bad("Incomplete governance evidence").into());
+                }
+                (None, None) => {
+                    if let StateLeaf::AuthorityGov { auth_seq, .. } = &leaf {
+                        s.auth_seq = *auth_seq;
+                    }
+                }
+            }
+            let next_heads = step_type_heads(&s.type_heads, &leaf)?;
+            let leaf_hash = tlog::rfc6962_leaf_hash(entry.raw_leaf);
+            Arc::make_mut(&mut s.heads_history).push(s.type_heads);
+            s.type_heads = next_heads;
+            s.tree.push(leaf_hash)?;
+            Arc::make_mut(&mut s.leaf_hashes).push(leaf_hash);
+        }
+        Ok(ClientTrustAnchor {
+            origin: s.origin,
+            coord_pk: s.coord_checkpoint_pk,
+            witnesses: s.witnesses,
+        })
+    }
 }
 
 // Ed25519 keys are unique within each validated roster. Comparing the values
@@ -2159,7 +2608,7 @@ mod tests {
         let fixture: Value =
             serde_json::from_str(include_str!("../../../../interop/v2/vectors.json")).unwrap();
         let bytes = hex::decode(fixture["leaves"][4]["wire"].as_str().unwrap()).unwrap();
-        let leaf = super::super::state_log::decode_state_leaf(&bytes).unwrap();
+        let leaf = decode_state_leaf(&bytes).unwrap();
         let StateLeaf::PersonaClaim {
             epoch,
             slot,

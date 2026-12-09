@@ -523,6 +523,91 @@ pub enum HandleStatus {
     },
 }
 
+/// Resolves handle owners from committed name ciphertexts filtered to `<= through_epoch`
+/// by back-chaining epoch keys starting from `through_epoch`'s `board_key`.
+///
+/// # Errors
+/// Rejects unknown epochs, missing/corrupt back-chain wraps, incomplete name coverage, or a digest mismatch.
+pub fn resolve_handles_from_board_key(
+    state: &V2ProtocolState,
+    through_epoch: Epoch,
+    board_key: &[u8; 32],
+    name_ciphertexts: &BTreeMap<LogSeq, Vec<u8>>,
+) -> Result<ResolvedHandles, Rejection> {
+    if state.epoch(through_epoch).is_none() {
+        return Err(Rejection::bad("Unknown naming epoch"));
+    }
+    let eligible: Vec<_> = state
+        .names
+        .iter()
+        .filter(|(_, name)| name.claim_epoch <= through_epoch)
+        .collect();
+    if name_ciphertexts.len() != eligible.len() {
+        return Err(Rejection::bad("Incorrect PersonaName ciphertext count"));
+    }
+    if eligible.is_empty() {
+        return resolve_handle_entries(state, &eligible, name_ciphertexts, &BTreeMap::new());
+    }
+    let oldest = eligible
+        .iter()
+        .map(|(_, name)| name.claim_epoch.get())
+        .min()
+        .unwrap_or_else(|| through_epoch.get());
+    let mut persona_log_keys = BTreeMap::new();
+    let mut key = *board_key;
+    for at in (oldest..=through_epoch.get()).rev() {
+        let epoch_at = Epoch::new(at)?;
+        persona_log_keys.insert(
+            epoch_at,
+            crypto::derive_persona_log_key(&key, state.deployment_id(), epoch_at)?,
+        );
+        if at == oldest {
+            break;
+        }
+        let prev_wrap = state
+            .epoch(epoch_at)
+            .ok_or(Rejection::bad("Unknown naming epoch"))?
+            .prev_key_wrap
+            .ok_or(Rejection::bad("Missing previous key wrap"))?;
+        let wrap_key = crypto::derive_backchain_wrap_key(&key, state.deployment_id(), epoch_at)?;
+        key = crypto::open_prev_key_wrap(&wrap_key, &prev_wrap, state.deployment_id(), epoch_at)?;
+        let prev_epoch = Epoch::new(at - 1)?;
+        let expected_commit = state
+            .epoch(prev_epoch)
+            .ok_or(Rejection::bad("Unknown naming epoch"))?
+            .epoch_key_commit;
+        if payloads::epoch_key_commit_e(state.deployment_id(), prev_epoch, &key) != expected_commit
+        {
+            return Err(Rejection::bad("Previous key commitment mismatch"));
+        }
+    }
+    resolve_handle_entries(state, &eligible, name_ciphertexts, &persona_log_keys)
+}
+
+/// Resolves handle owners from committed name ciphertexts filtered to `<= through_epoch`.
+///
+/// # Errors
+/// Rejects unknown epochs, missing epoch keys, incomplete name coverage or a digest mismatch.
+pub fn resolve_handles_through_epoch(
+    state: &V2ProtocolState,
+    through_epoch: Epoch,
+    name_ciphertexts: &BTreeMap<LogSeq, Vec<u8>>,
+    persona_log_keys: &BTreeMap<Epoch, [u8; 32]>,
+) -> Result<ResolvedHandles, Rejection> {
+    if state.epoch(through_epoch).is_none() {
+        return Err(Rejection::bad("Unknown naming epoch"));
+    }
+    let eligible: Vec<_> = state
+        .names
+        .iter()
+        .filter(|(_, name)| name.claim_epoch <= through_epoch)
+        .collect();
+    if name_ciphertexts.len() != eligible.len() {
+        return Err(Rejection::bad("Incorrect PersonaName ciphertext count"));
+    }
+    resolve_handle_entries(state, &eligible, name_ciphertexts, persona_log_keys)
+}
+
 /// Resolves handle owners from all committed name ciphertexts in log order.
 ///
 /// # Errors
@@ -535,9 +620,19 @@ pub fn resolve_handles(
     if name_ciphertexts.len() != state.names.len() {
         return Err(Rejection::bad("Incorrect PersonaName ciphertext count"));
     }
+    let eligible: Vec<_> = state.names.iter().collect();
+    resolve_handle_entries(state, &eligible, name_ciphertexts, persona_log_keys)
+}
+
+fn resolve_handle_entries(
+    state: &V2ProtocolState,
+    entries: &[(&LogSeq, &super::state::StoredPersonaName)],
+    name_ciphertexts: &BTreeMap<LogSeq, Vec<u8>>,
+    persona_log_keys: &BTreeMap<Epoch, [u8; 32]>,
+) -> Result<ResolvedHandles, Rejection> {
     let mut owners = BTreeMap::new();
     let mut by_name_leaf = BTreeMap::new();
-    for (&owner_name_seq, name) in &state.names {
+    for &(&owner_name_seq, name) in entries {
         let raw = name_ciphertexts
             .get(&owner_name_seq)
             .ok_or(Rejection::bad("Missing PersonaName ciphertext"))?;

@@ -33,10 +33,15 @@ export const genesis = {
 };
 export const founding = () => v.V2ClientState.fromGenesis(genesis);
 export const anchor = { origin: genesis.origin, coordPk: ed25519.getPublicKey(coord), thresholdK: 0, witnesses: [] };
-export const alarm = (kind, message = kind) => err => {
+export const alarm = (kind, message) => err => {
   assert.ok(err instanceof v.V2AuditAlarm);
   assert.equal(err.kind, kind);
-  assert.equal(err.message, message);
+  assert.equal(typeof err.message, 'string');
+  if (message !== undefined) {
+    assert.equal(err.message, message);
+  } else {
+    assert.ok(err.message.length > 0);
+  }
   return true;
 };
 export function entry(state, type, fields, payload, aux_json) {

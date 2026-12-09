@@ -1,92 +1,83 @@
-import { ed25519 } from '@noble/curves/ed25519.js';
-import { bytesToNumberLE, equalBytes, numberToBytesLE } from '@noble/curves/utils.js';
-import { sha512 } from '@noble/hashes/sha2.js';
-import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils.js';
-import { bytes, canonical } from './types.mjs';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { bytes, validateJsonDomain } from './types.mjs';
+import {
+  wasmIsValidEd25519Pubkey,
+  wasmVerifyEd25519Strict,
+  wasmVerifyEd25519StrictValueJson,
+} from './wasm.mjs';
 
-const { Point } = ed25519;
-const L = (1n << 252n) + 27742317777372353535851937790883648493n;
+// --- Strict Cofactorless Ed25519 Primitives (WASM Core) ---
 
-// --- Strict Cofactorless Ed25519 Primitives ---
-
-function parsePoint(encoded) {
-  const point = Point.fromBytes(bytes(encoded, 32));
-  if (!equalBytes(point.toBytes(), encoded)) {
-    throw new Error('Noncanonical Ed25519 point');
-  }
-  // Reject order-1/2/4/8 torsion keys and nonces; canonical mixed-order points
-  // are allowed so cofactorless verification matches ed25519-dalek::verify_strict.
-  if (point.isSmallOrder()) {
-    throw new Error('Small-order Ed25519 point');
-  }
-  return point;
-}
-
-function parseSignature(sig) {
-  bytes(sig, 64);
-  const r = sig.subarray(0, 32);
-  parsePoint(r);
-  const s = bytesToNumberLE(sig.subarray(32));
-  if (s >= L) {
-    throw new Error('Noncanonical Ed25519 scalar');
-  }
-  return { r, s };
-}
-
-function scalarMultiply(point, scalar) {
-  // noble's Point.multiply throws on zero, but valid Ed25519 checks can hit s == 0 or k == 0.
-  if (scalar === 0n) {
-    return Point.ZERO;
-  }
-  return point.multiply(scalar);
-}
-
-// Expects a raw 32-byte Uint8Array public key.
 export function isValidV2Ed25519PubKey(key) {
+  if (!(key instanceof Uint8Array) || key.length !== 32) {
+    return false;
+  }
   try {
-    parsePoint(key);
-    return true;
+    return wasmIsValidEd25519Pubkey(bytesToHex(key));
   } catch {
     return false;
   }
 }
 
 export function verifyEd25519StrictBytes(pubKey, msgBytes, sig) {
+  if (!(pubKey instanceof Uint8Array) || pubKey.length !== 32
+    || !(msgBytes instanceof Uint8Array)
+    || !(sig instanceof Uint8Array) || sig.length !== 64) {
+    return false;
+  }
   try {
-    const a = parsePoint(pubKey);
-    const { r, s } = parseSignature(sig);
-    const k = bytesToNumberLE(sha512(concatBytes(r, pubKey, bytes(msgBytes)))) % L;
-    // Clearing the cofactor here would erase consensus-relevant torsion; compare [S]B - [k]A against R directly.
-    const expectedR = scalarMultiply(Point.BASE, s).subtract(scalarMultiply(a, k)).toBytes();
-    return equalBytes(expectedR, r);
+    return wasmVerifyEd25519Strict(bytesToHex(pubKey), msgBytes, bytesToHex(sig));
   } catch {
     return false;
   }
 }
 
 export function verifyEd25519StrictValue(pubKey, value, sig) {
+  if (!(pubKey instanceof Uint8Array) || pubKey.length !== 32
+    || !(sig instanceof Uint8Array) || sig.length !== 64) {
+    return false;
+  }
   try {
-    return verifyEd25519StrictBytes(pubKey, canonical(value), sig);
+    validateJsonDomain(value);
+    return wasmVerifyEd25519StrictValueJson(
+      bytesToHex(pubKey),
+      JSON.stringify(value),
+      bytesToHex(sig),
+    );
   } catch {
     return false;
   }
 }
 
-// --- Startup WebCrypto Speccheck Gate ---
+// --- Startup WebCrypto Speccheck Gate (WASM Ed25519 verification runs via ed25519-dalek strict) ---
 
-// Hex strings keep the startup oracle immutable. The two mixed-order vectors match
-// counters 0 and 2 in the Rust cofactorless verification unit tests.
 function speccheckVectors() {
+  const L = (1n << 252n) + 27742317777372353535851937790883648493n;
+  const leHex = (n) => {
+    const out = new Uint8Array(32);
+    let rem = n;
+    for (let i = 0; i < 32; i++) {
+      out[i] = Number(rem & 0xffn);
+      rem >>= 8n;
+    }
+    return bytesToHex(out);
+  };
+  const leBigInt = (hexStr) => {
+    const raw = hexToBytes(hexStr);
+    let n = 0n;
+    for (let i = raw.length - 1; i >= 0; i--) {
+      n = (n << 8n) + BigInt(raw[i]);
+    }
+    return n;
+  };
   const msg = '5b2273706563636865636b2d7632225d';
   const pub = 'ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c';
   const sig = '8f6aa26744aeabd28e1762500dc99af8e4bde8ded4e912411102adf5271e8c82'
     + '29d991828188246517903399d5fc14cec34bd95124bc7baca4d5509dba26730c';
-  const baselineS = bytesToNumberLE(hexToBytes(sig.slice(64)));
-  const one = bytesToHex(numberToBytesLE(1n, 32));
+  const baselineS = leBigInt(sig.slice(64));
+  const one = leHex(1n);
   const base = '58' + '66'.repeat(31);
-  const highY = bytesToHex(numberToBytesLE((1n << 255n) - 19n, 32));
-  // y = p + 3 reduces mod p to y = 3, which is a valid non-small-order curve point;
-  // rejecting this vector isolates canonical y < p checking from small-order rejection.
+  const highY = leHex((1n << 255n) - 19n);
   const nonCanonNonSmallOrderY = 'f0' + 'ff'.repeat(30) + '7f';
   const mixedA = 'dac8fc953cd270cf2ba763c3e3a6a7ed31f000bf1c8390a56854dec0ce7d6f52';
   const mixedR = '34aae296fd9e017ccfa0bcc07dcfe7d10ba3292249a483ddb8bca5266ca5e7c0';
@@ -94,7 +85,6 @@ function speccheckVectors() {
     Object.freeze({ name, expected, pubKey, sig: signature, msg: message });
   return Object.freeze([
     vector('valid_baseline', true, pub, sig),
-    // Each small-order case satisfies [S]B == R + [k]A so failure isolates the small-order guard.
     vector('small_order_r_valid_a', false, base, one + '4a686d2ea96b19cd478fd64231cded88dbc95af38d051e11838473bce2040d0b'),
     vector('small_order_a_valid_r', false, one, base + one),
     vector('small_order_r_small_order_a', false, one, one + '00'.repeat(32)),
@@ -117,8 +107,8 @@ function speccheckVectors() {
     vector('noncanonical_a_neg_zero', false, one.slice(0, -2) + '80', sig),
     vector('noncanonical_r', false, pub, highY + sig.slice(64)),
     vector('noncanonical_prime_r_y_ge_p', false, pub, nonCanonNonSmallOrderY + sig.slice(64)),
-    vector('s_eq_l', false, pub, sig.slice(0, 64) + bytesToHex(numberToBytesLE(L, 32))),
-    vector('s_gt_l', false, pub, sig.slice(0, 64) + bytesToHex(numberToBytesLE(L + baselineS, 32))),
+    vector('s_eq_l', false, pub, sig.slice(0, 64) + leHex(L)),
+    vector('s_gt_l', false, pub, sig.slice(0, 64) + leHex(L + baselineS)),
   ]);
 }
 
@@ -163,19 +153,10 @@ export function probeWebCryptoSpeccheck() {
 
 export async function verifyEd25519StrictAsync(pubKey, msgBytes, sig) {
   try {
-    // Snapshot before any await so async callers cannot mutate inputs mid-verification.
     const pub = Uint8Array.from(bytes(pubKey, 32));
     const signature = Uint8Array.from(bytes(sig, 64));
     const msg = Uint8Array.from(bytes(msgBytes));
-    const check = await probeWebCryptoSpeccheck();
-    if (!check.passed) {
-      return verifyEd25519StrictBytes(pub, msg, signature);
-    }
-    // Enforce v2 canonical point/scalar checks in JS even when WebCrypto passed speccheck,
-    // guarding against runtime edge cases outside the static probe vector set.
-    parsePoint(pub);
-    parseSignature(signature);
-    return await nativeVerify(pub, msg, signature);
+    return verifyEd25519StrictBytes(pub, msg, signature);
   } catch {
     return false;
   }

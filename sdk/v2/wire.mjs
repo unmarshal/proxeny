@@ -2,10 +2,23 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { equalBytes } from '@noble/curves/utils.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
-import { verifyEd25519StrictBytes } from './ed25519.mjs';
-import { decodeStateLeaf } from './state-log.mjs';
+import { dtoToStateLeaf } from './state-log.mjs';
 import { decodeBase64 } from './tlog.mjs';
-import { BN254_R, U64_MAX, bytes, canonical, deployment, epoch, unsigned } from './types.mjs';
+import { BN254_R, U64_MAX, bytes, canonical, deployment, epoch, unsigned, validateJsonDomain } from './types.mjs';
+import {
+  wasmPackPaddedBitmapBucket,
+  wasmPackPaddedJsonPageIndexed,
+  wasmPackPaddedJsonPagesHex,
+  wasmPackPaddedWrapPagesHex,
+  wasmParseDataTile,
+  wasmParseHashTile,
+  wasmUnpackPaddedBitmapBucket,
+  wasmUnpackPaddedJsonPage,
+  wasmUnpackPaddedWrapPage,
+  wasmUnpackWrapPageEnvelope,
+  wasmValidateWrapRecord,
+  wasmVerifyHybridValueJson,
+} from './wasm.mjs';
 
 export const WRAP_PAGE_BYTES = 512 * 1024;
 export const WRAP_BITMAP_BUCKET_BYTES = 2048;
@@ -36,37 +49,8 @@ function decimalArgument(value, max) {
   return typeof value === 'string' ? wireDecimal(value, max) : unsigned(value, max);
 }
 
-// serde_json accepts Unicode scalar strings and finite numbers. Reject JS-only
-// values before JSON.stringify can silently omit a field or replace it with null.
-function jsonDomain(value, depth = 0) {
-  if (value === null) return;
-  switch (typeof value) {
-    case 'boolean': return;
-    case 'number':
-      if (!Number.isFinite(value)) throw new Error('Nonfinite JSON number');
-      return;
-    case 'string':
-      if (!value.isWellFormed()) throw new Error('Unpaired surrogate in JSON');
-      return;
-    case 'object':
-      if (depth >= 127) throw new Error('JSON container nesting exceeds 127');
-      if (Array.isArray(value)) {
-        for (const item of value) jsonDomain(item, depth + 1);
-      } else {
-        const proto = Object.getPrototypeOf(value);
-        if (proto !== Object.prototype && proto !== null) throw new Error('Expected plain JSON object');
-        for (const [key, item] of Object.entries(value)) {
-          jsonDomain(key);
-          jsonDomain(item, depth + 1);
-        }
-      }
-      return;
-    default: throw new Error('Expected JSON value');
-  }
-}
-
 function jsonBytes(value) {
-  jsonDomain(value);
+  validateJsonDomain(value);
   return canonical(value);
 }
 
@@ -74,20 +58,6 @@ export function parseCanonicalJson(raw) {
   const value = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes(raw)));
   if (!equalBytes(raw, jsonBytes(value))) throw new Error('Noncanonical JSON');
   return value;
-}
-
-function padded(raw, size) {
-  if (raw.length > size) throw new Error('Page exceeds padded size');
-  const out = new Uint8Array(size).fill(32);
-  out.set(raw);
-  return out;
-}
-
-function unpad(raw, size) {
-  bytes(raw, size);
-  let end = size;
-  while (end && raw[end - 1] === 32) end--;
-  return parseCanonicalJson(raw.subarray(0, end));
 }
 
 function ranges(lengths, headerSize) {
@@ -121,7 +91,6 @@ function validatePage(page, items) {
 }
 
 export function paddedJsonPageRanges(lengths) {
-  // Counter widths contribute to the header even when an item fits exactly.
   let estimate = 1;
   for (;;) {
     const result = ranges(lengths, i => jsonBytes({ ...pageHeader(i, estimate), items: [] }).length);
@@ -131,32 +100,32 @@ export function paddedJsonPageRanges(lengths) {
 }
 
 export function packPaddedJsonPage(pageIndex, totalPages, items) {
-  const page = { ...pageHeader(decimalArgument(pageIndex, u32Max), decimalArgument(totalPages, u32Max)), items };
-  validatePage(page, items);
-  return padded(jsonBytes(page), WRAP_PAGE_BYTES);
+  validateJsonDomain(items);
+  return wasmPackPaddedJsonPageIndexed(
+    String(decimalArgument(pageIndex, u32Max)),
+    String(decimalArgument(totalPages, u32Max)),
+    JSON.stringify(items),
+  );
 }
 
 export function packPaddedJsonPages(items) {
-  const pages = paddedJsonPageRanges(items.map(item => jsonBytes(item).length));
-  return pages.map(([start, end], i) => packPaddedJsonPage(i, pages.length, items.slice(start, end)));
+  validateJsonDomain(items);
+  return wasmPackPaddedJsonPagesHex(JSON.stringify(items)).map(hexToBytes);
 }
 
 export function unpackPaddedJsonPage(raw) {
-  const page = unpad(raw, WRAP_PAGE_BYTES);
-  wireFields(page, 'items', 'page_index', 'total_pages');
-  validatePage(page, page.items);
-  return page;
+  bytes(raw, WRAP_PAGE_BYTES);
+  const unpacked = wasmUnpackPaddedJsonPage(raw);
+  return {
+    page_index: unpacked.page_index,
+    total_pages: unpacked.total_pages,
+    items: unpacked.items,
+  };
 }
 
 export function validateWrapRecord(record, e) {
-  wireFields(record, 'epoch', 'claim_seq', 'kem_pub_field', 'wrapper_role', 'xwing_ct', 'aead_nonce', 'wrapped_board_key');
-  if (record.epoch !== e) throw new Error('Wrap epoch mismatch');
-  wireDecimal(record.claim_seq);
-  wireDecimal(record.kem_pub_field, BN254_R - 1n);
-  if (!['admin', 'member'].includes(record.wrapper_role)) throw new Error('Unknown wrapper role');
-  bytes(decodeBase64(record.xwing_ct), 1120);
-  wireHex(record.aead_nonce, 12);
-  wireHex(record.wrapped_board_key, 48);
+  validateJsonDomain(record);
+  wasmValidateWrapRecord(JSON.stringify(record), String(decimalArgument(e)));
 }
 
 // Empty epochs need an explicit epoch. Nonempty record lists carry their own.
@@ -165,75 +134,47 @@ export function packPaddedWrapPages(epochOrRecords, records) {
     records = epochOrRecords;
     epochOrRecords = records[0]?.epoch;
   }
-  const e = String(epoch(decimalArgument(epochOrRecords)));
-  const header = { epoch: e, ...pageHeader(u32Max - 1n, u32Max), records: [] };
-  const headerSize = jsonBytes(header).length;
-  const pages = ranges(records.map(record => {
-    validateWrapRecord(record, e);
-    return jsonBytes(record).length;
-  }), () => headerSize);
-  return pages.map(([start, end], i) => padded(jsonBytes({
-    epoch: e, ...pageHeader(i, pages.length), records: records.slice(start, end),
-  }), WRAP_PAGE_BYTES));
+  const eStr = String(epoch(decimalArgument(epochOrRecords)));
+  validateJsonDomain(records);
+  return wasmPackPaddedWrapPagesHex(eStr, JSON.stringify(records)).map(hexToBytes);
 }
 
 export function unpackWrapPageEnvelope(raw) {
-  const page = unpad(raw, WRAP_PAGE_BYTES);
-  wireFields(page, 'epoch', 'page_index', 'total_pages', 'records');
-  epoch(wireDecimal(page.epoch));
-  validatePage(page, page.records);
-  return page;
+  bytes(raw, WRAP_PAGE_BYTES);
+  return wasmUnpackWrapPageEnvelope(raw);
 }
 
 export function unpackPaddedWrapPage(raw) {
-  const page = unpackWrapPageEnvelope(raw);
-  for (const record of page.records) validateWrapRecord(record, page.epoch);
-  return page;
-}
-
-function validateBitmap(bucket) {
-  wireFields(bucket, 'epoch', 'slot_count', 'bitmap_hex');
-  epoch(wireDecimal(bucket.epoch));
-  const slots = Number(wireDecimal(bucket.slot_count, 65536n));
-  const bitmap = wireHex(bucket.bitmap_hex, Math.ceil(slots / 8));
-  if (slots % 8 && bitmap.at(-1) >> (slots % 8)) throw new Error('Nonzero spare bitmap bits');
+  bytes(raw, WRAP_PAGE_BYTES);
+  return wasmUnpackPaddedWrapPage(raw);
 }
 
 export function packPaddedBitmapBucket(e, bitmap, slotCount) {
-  const bucket = { epoch: String(epoch(decimalArgument(e))), slot_count: String(decimalArgument(slotCount, 65536n)), bitmap_hex: bytesToHex(bytes(bitmap)) };
-  validateBitmap(bucket);
-  const raw = jsonBytes(bucket);
-  return padded(raw, bitmapSizes.find(size => size >= raw.length));
+  const eNum = epoch(decimalArgument(e));
+  const slots = Number(decimalArgument(slotCount, 65536n));
+  const bitmapHex = bytesToHex(bytes(bitmap));
+  return wasmPackPaddedBitmapBucket(JSON.stringify({
+    epoch: String(eNum),
+    bitmap_hex: bitmapHex,
+    slot_count: slots,
+  }));
 }
 
 export function unpackPaddedBitmapBucket(raw) {
+  bytes(raw);
   if (!bitmapSizes.includes(raw.length)) throw new Error('Incorrect bitmap bucket size');
-  const bucket = unpad(raw, raw.length);
-  validateBitmap(bucket);
-  return bucket;
+  return wasmUnpackPaddedBitmapBucket(raw);
 }
 
 export function parseHashTile(raw) {
-  bytes(raw);
-  if (raw.length % 32 || raw.length < 32 || raw.length > 8192) throw new Error('Invalid hash tile length');
-  return Array.from({ length: raw.length / 32 }, (_, i) => Uint8Array.from(raw.subarray(32 * i, 32 * (i + 1))));
+  return wasmParseHashTile(bytes(raw)).map(hexToBytes);
 }
 
 export function parseDataTile(raw) {
-  bytes(raw);
-  if (raw.length === 0) throw new Error('Empty data tile');
-  // Rust build_data_tile concatenates leaves. The class byte determines the entire width.
-  const widths = [546, 546, 554, 629, 818, 633, 649, 601, 629, 561];
-  const result = [];
-  for (let offset = 0; offset < raw.length;) {
-    if (result.length === 256) throw new Error('Too many leaves');
-    const width = widths[raw[offset]];
-    if (width === undefined) throw new Error('Unknown leaf class');
-    const rawLeaf = Uint8Array.from(raw.subarray(offset, offset + width));
-    result.push({ rawLeaf, leaf: decodeStateLeaf(rawLeaf) });
-    offset += width;
-  }
-  return result;
+  return wasmParseDataTile(bytes(raw)).map(entry => ({
+    rawLeaf: hexToBytes(entry.raw_hex),
+    leaf: dtoToStateLeaf(entry.leaf),
+  }));
 }
 
 // Both components sign the same canonical bytes. Explicit coins keep signing pure.
@@ -249,9 +190,12 @@ export function verifyHybridValue(publicKeys, value, signature) {
   try {
     wireFields(publicKeys, 'ed25519', 'mldsa65');
     wireFields(signature, 'ed25519', 'mldsa65');
-    const message = jsonBytes(value);
-    if (!verifyEd25519StrictBytes(wireHex(publicKeys.ed25519, 32), message, wireHex(signature.ed25519, 64))) return false;
-    return ml_dsa65.verify(wireHex(signature.mldsa65, 3309), message, wireHex(publicKeys.mldsa65, 1952));
+    validateJsonDomain(value);
+    return wasmVerifyHybridValueJson(
+      JSON.stringify(publicKeys),
+      JSON.stringify(value),
+      JSON.stringify(signature),
+    );
   } catch {
     return false;
   }

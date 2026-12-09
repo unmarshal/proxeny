@@ -84,7 +84,7 @@ async function verifyMigration(prior) {
   assert.deepEqual(update.pin.coordPk, ed25519.getPublicKey(seed));
   const damaged = structuredClone(envelope.authorization);
   damaged[3] = damaged[1]; // Valid governance quorum, wrong signature domain for the new origin.
-  await assert.rejects(() => sdk.syncStateLog({ ...options, evidence: new Map([[0n, damaged]]) }), /hybrid signature/i);
+  await assert.rejects(() => sdk.syncStateLog({ ...options, evidence: new Map([[0n, damaged]]) }), /Invalid Ed25519 signature/i);
   assert.equal(prior.pin.origin, origin);
   assert.equal(prior.state.treeSize, 0n);
 }

@@ -458,6 +458,64 @@ pub fn verify_pow_submission(
     })
 }
 
+/// Mines a `PoW` solution starting from `template.solution_nonce` using precomputed canonical JSON prefix bytes.
+///
+/// # Errors
+/// Rejects out-of-range difficulty, scope/target mismatches, or nonce exhaustion.
+pub fn solve_pow_submission(template: &PowSubmission) -> Result<PowSubmission, Rejection> {
+    if !(MIN_POW_BITS..=MAX_POW_BITS).contains(&template.bits) {
+        return Err(Rejection::bad("Invalid PoW difficulty"));
+    }
+    if template.target.kind() != template.scope.target_kind() {
+        return Err(Rejection::bad("PoW target mismatch"));
+    }
+    let sentinel = canonical(&json!([
+        "proxeny-pow-v2",
+        template.deployment_id.as_str(),
+        template.epoch.get().to_string(),
+        template.scope.as_str(),
+        template.target.bucket().to_string(),
+        template.target.binding(),
+        template.bits.to_string(),
+        ""
+    ]));
+    // Strip trailing `""]` (`[b'"', b'"', b']']`), keep opening `"` of the solution_nonce string.
+    let prefix = &sentinel[..sentinel.len() - 2];
+    let target_zeros = u32::from(template.bits);
+    let mut nonce = template.solution_nonce;
+    let mut nonce_buf = [0_u8; 24];
+    loop {
+        let digits = format_decimal_u64(nonce, &mut nonce_buf);
+        let mut hasher = Sha256::new();
+        hasher.update(prefix);
+        hasher.update(digits);
+        hasher.update(b"\"]");
+        let digest: [u8; 32] = hasher.finalize().into();
+        if count_leading_zero_bits(&digest) >= target_zeros {
+            let mut solved = template.clone();
+            solved.solution_nonce = nonce;
+            return Ok(solved);
+        }
+        nonce = nonce
+            .checked_add(1)
+            .ok_or(Rejection::bad("PoW nonce exhausted"))?;
+    }
+}
+
+fn format_decimal_u64(mut n: u64, buf: &mut [u8; 24]) -> &[u8] {
+    if n == 0 {
+        buf[0] = b'0';
+        return &buf[..1];
+    }
+    let mut pos = buf.len();
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        n /= 10;
+    }
+    &buf[pos..]
+}
+
 #[cfg(test)]
 pub(crate) fn solve_pow_for_test(
     mut submission: PowSubmission,
@@ -490,6 +548,11 @@ pub struct ReadTokenEpochHash {
 pub struct LiveReadTokenWindow(Vec<ReadTokenEpochHash>);
 
 impl LiveReadTokenWindow {
+    #[must_use]
+    pub fn entries(&self) -> &[ReadTokenEpochHash] {
+        &self.0
+    }
+
     pub(super) fn from_verified_state(entries: Vec<ReadTokenEpochHash>) -> Result<Self, Rejection> {
         if !u64::try_from(entries.len()).is_ok_and(|n| (1..=W_TOKEN_EPOCHS).contains(&n)) {
             return Err(Rejection::bad("Invalid read token window"));

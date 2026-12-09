@@ -28,7 +28,8 @@ let
           || lib.hasPrefix "crates/proxeny-coordinator/tests/fixtures/" relative
           || relative == "crates/proxeny-coordinator/src/v2/service/tests/proofs.json"
           || relative == "interop/v2/vectors.json"
-          || relative == "interop/v2/wire-vectors.json";
+          || relative == "interop/v2/wire-vectors.json"
+          || relative == "interop/v2/parity-corpus.json";
         schema =
           lib.hasPrefix "crates/proxeny-coordinator/src/storage/" relative
           || lib.hasPrefix "crates/proxeny-coordinator/src/v2/storage/" relative;
@@ -125,12 +126,73 @@ let
       nativeBuildInputs = [
         pkgs.wasm-bindgen-cli
         pkgs.binaryen
+        pkgs.nodejs_24
       ];
       doInstallCargoArtifacts = false;
       installPhaseCommand = ''
         mkdir -p "$out"
         wasm-bindgen --target web --out-dir "$out" \
           target/wasm32-unknown-unknown/wasm-release/proxeny_core_wasm.wasm
+        node -e '
+          const fs = require("node:fs");
+          const path = process.argv[1];
+          const src = fs.readFileSync(path, "utf8");
+          let finalizerCount = 0;
+          const withGenFinalizers = src.replace(
+            /new FinalizationRegistry\(ptr => wasm\.__wbg_([a-z0-9_]+)\(ptr, 1\)\)/g,
+            (_, fnName) => {
+              finalizerCount += 1;
+              return "__wbg_make_gen_finalization(ptr => wasm.__wbg_" + fnName + "(ptr, 1))";
+            },
+          );
+          if (finalizerCount !== 3) {
+            throw new Error("Expected 3 wasm-bindgen FinalizationRegistry entries, found " + finalizerCount);
+          }
+          const target = "export { initSync, __wbg_init as default };";
+          const parts = withGenFinalizers.split(target);
+          if (parts.length !== 2) {
+            throw new Error("Expected exact wasm-bindgen export trailer in " + path);
+          }
+          const genFinalizerHeader = [
+            "let __wbg_gen = 0;",
+            "function __wbg_make_gen_finalization(freeFn) {",
+            "    if (typeof FinalizationRegistry === \x27undefined\x27) {",
+            "        return { register: () => {}, unregister: () => {} };",
+            "    }",
+            "    const reg = new FinalizationRegistry(held => {",
+            "        if (wasm && held.gen === __wbg_gen) {",
+            "            freeFn(held.ptr);",
+            "        }",
+            "    });",
+            "    return {",
+            "        register(target, ptr, token) {",
+            "            reg.register(target, { ptr, gen: __wbg_gen }, token);",
+            "        },",
+            "        unregister(token) {",
+            "            reg.unregister(token);",
+            "        },",
+            "    };",
+            "}",
+            "",
+          ].join("\n");
+          const patched = genFinalizerHeader
+            + parts[0]
+            + "function forceInitSync(module) {\n"
+            + "    __wbg_gen += 1;\n"
+            + "    wasm = undefined;\n"
+            + "    wasmInstance = undefined;\n"
+            + "    wasmModule = undefined;\n"
+            + "    __wbg_init_promise = undefined;\n"
+            + "    cachedUint8ArrayMemory0 = null;\n"
+            + "    return initSync(module);\n"
+            + "}\n"
+            + "function currentWasmMemory() {\n"
+            + "    return wasm ? wasm.memory : null;\n"
+            + "}\n"
+            + "export { initSync, forceInitSync, currentWasmMemory, __wbg_init as default };"
+            + parts[1];
+          fs.writeFileSync(path, patched);
+        ' "$out/proxeny_core_wasm.js"
         wasm-opt -Oz \
           --enable-bulk-memory \
           --enable-nontrapping-float-to-int \

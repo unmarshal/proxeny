@@ -7,10 +7,11 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex as hex } from '@noble/hashes/utils.js';
 import { Group } from '@semaphore-protocol/group';
 import * as v from '../../sdk/v2/index.mjs';
+import * as w from '../../sdk/v2/wasm.mjs';
 import {
   activate,
-  admin,
   boardKey,
+  checkpoint,
   coord,
   d,
   e,
@@ -19,11 +20,8 @@ import {
   genesis,
   governance,
   inputs,
-  nonceAt,
   open,
-  policy,
   sign,
-  signingKeys,
   vectors,
 } from './fixtures.mjs';
 
@@ -35,137 +33,18 @@ const PKG_DIR = process.env.PROXENY_WASM_PKG_DIR
   ? resolve(process.env.PROXENY_WASM_PKG_DIR)
   : resolve(TARGET_DIR, 'wasm-pkg');
 
-const wasmMod = await import(pathToFileURL(join(PKG_DIR, 'proxeny_core_wasm.js')).href);
+const realBindings = await import(pathToFileURL(join(PKG_DIR, 'proxeny_core_wasm.js')).href);
 const wasmBytes = await readFile(join(PKG_DIR, 'proxeny_core_wasm_bg.wasm'));
-wasmMod.initSync({ module: wasmBytes });
 
 const proofs = JSON.parse(
   await readFile(
-    process.env.PROXENY_REPLAY_FIXTURE ??
-      new URL('../../crates/proxeny-coordinator/src/v2/service/tests/proofs.json', import.meta.url),
+    process.env.PROXENY_REPLAY_FIXTURE
+      ?? new URL('../../crates/proxeny-coordinator/src/v2/service/tests/proofs.json', import.meta.url),
     'utf8',
   ),
 );
 const wire = JSON.parse(await readFile(resolve(ROOT, 'interop/v2/wire-vectors.json'), 'utf8'));
 
-const vkeys = new wasmMod.WasmVerifyingKeys(
-  JSON.stringify(vectors.vkeys.join_gate),
-  JSON.stringify(vectors.vkeys.claim_gate),
-  JSON.stringify(vectors.vkeys.ban_chunk_gate),
-);
-
-let parityCasesChecked = 0;
-
-function serializeCompanions(companions = {}) {
-  const auxStr = companions.aux_json == null ? undefined : JSON.stringify(companions.aux_json);
-  const blobObj = {};
-  if (companions.blobs instanceof Map) {
-    for (const [k, bytes] of companions.blobs.entries()) {
-      blobObj[k] = hex(bytes);
-    }
-  } else if (companions.blobs && typeof companions.blobs === 'object') {
-    Object.assign(blobObj, companions.blobs);
-  }
-  return { auxStr, blobsStr: JSON.stringify(blobObj) };
-}
-
-function classifyJsError(err) {
-  if (err instanceof v.V2AuditAlarm) {
-    return { kind: 'alarm', alarm: err.kind };
-  }
-  return { kind: 'rejected' };
-}
-
-function classifyWasmError(err) {
-  const parsed = JSON.parse(err.message);
-  if (parsed.kind === 'alarm') {
-    return { kind: 'alarm', alarm: parsed.alarm };
-  }
-  return { kind: 'rejected' };
-}
-
-class PairState {
-  constructor(jsState, wasmState) {
-    this.js = jsState;
-    this.wasm = wasmState;
-  }
-
-  static fromGenesis(gen = genesis) {
-    const jsState = v.V2ClientState.fromGenesis(gen, vectors.vkeys);
-    const wasmState = new wasmMod.WasmProtocolState(JSON.stringify(gen), vkeys);
-    return new PairState(jsState, wasmState);
-  }
-
-  apply(item, label = 'step') {
-    const raw = item.raw ?? v.encodeStateLeaf(item.leaf);
-    const leaf = item.leaf ?? v.decodeStateLeaf(raw);
-    const { auxStr, blobsStr } = serializeCompanions(item.companions);
-    const nextJs = this.js.applyLeaf(leaf, raw, item.companions);
-    const nextWasm = this.wasm.clone_state();
-    try {
-      nextWasm.apply_leaf(raw, auxStr, blobsStr);
-    } catch (err) {
-      nextWasm.free();
-      throw err;
-    }
-    const summary = JSON.parse(nextWasm.summary_json());
-    assert.equal(summary.tree_size, String(nextJs.treeSize), `${label}: treeSize mismatch`);
-    assert.equal(summary.root_hash, hex(nextJs.rootHash), `${label}: rootHash mismatch`);
-    assert.equal(summary.auth_seq, String(nextJs.authSeq), `${label}: authSeq mismatch`);
-    assert.equal(
-      summary.live_epoch,
-      nextJs.liveEpoch === null ? null : String(nextJs.liveEpoch),
-      `${label}: liveEpoch mismatch`,
-    );
-    assert.equal(
-      summary.latest_epoch,
-      nextJs.latestEpoch === null ? null : String(nextJs.latestEpoch),
-      `${label}: latestEpoch mismatch`,
-    );
-    parityCasesChecked += 1;
-    return new PairState(nextJs, nextWasm);
-  }
-
-  expectParityFailure(item, expected, label = 'negative') {
-    const raw = item.raw ?? v.encodeStateLeaf(item.leaf);
-    const leaf = item.leaf ?? v.decodeStateLeaf(raw);
-    const { auxStr, blobsStr } = serializeCompanions(item.companions);
-
-    let jsErr = null;
-    try {
-      this.js.applyLeaf(leaf, raw, item.companions);
-    } catch (err) {
-      jsErr = err;
-    }
-    assert.ok(jsErr instanceof Error, `${label}: expected JS applyLeaf to throw`);
-
-    let wasmErr = null;
-    const probeWasm = this.wasm.clone_state();
-    try {
-      probeWasm.apply_leaf(raw, auxStr, blobsStr);
-    } catch (err) {
-      wasmErr = err;
-    } finally {
-      probeWasm.free();
-    }
-    assert.ok(wasmErr instanceof Error, `${label}: expected WASM apply_leaf to throw`);
-
-    const jsClass = classifyJsError(jsErr);
-    const wasmClass = classifyWasmError(wasmErr);
-    assert.deepEqual(wasmClass, jsClass, `${label}: JS ${JSON.stringify(jsClass)} vs WASM ${JSON.stringify(wasmClass)}`);
-
-    if (expected) {
-      assert.deepEqual(jsClass, expected, `${label}: unexpected classification ${JSON.stringify(jsClass)}`);
-    }
-    parityCasesChecked += 1;
-  }
-
-  free() {
-    this.wasm.free();
-  }
-}
-
-const A = v.AuditAlarmKind;
 const primary = vectors.blobDigests.personaClaimProof.value;
 const persona = v.wireHex(inputs.personaSeed);
 const standard = vectors.blobDigests.enrollmentSeal.value[0];
@@ -227,346 +106,381 @@ function claim(state, proof = primary, seed = persona, claimInputs = proof.claim
   );
 }
 
-function name(state, raw, seq, seed = persona) {
+function name(state, raw, claimSeq, epochNum = e, seed = persona) {
   const pk = ed25519.getPublicKey(seed);
   return entry(
     state,
     'PersonaName',
     {
-      claimSeq: seq,
-      claimEpoch: e,
+      claimSeq,
+      claimEpoch: epochNum,
       personaPk: pk,
-      personaSig: sign(seed, v.personaNameSigPreimage(d, v.wireHex(v.digest(pk)), seq, e, v.wireHex(v.digest(raw)))),
+      personaSig: sign(seed, v.personaNameSigPreimage(d, v.wireHex(v.digest(pk)), claimSeq, epochNum, v.wireHex(v.digest(raw)))),
     },
     { ciphertextDigest: raw },
   );
 }
 
-function admission(state, id, seed = admin.secret.ed25519) {
-  const code = fill(32, 0);
-  const kind = v.AdmitKind.DirectQr;
-  const cert = {
-    admit_kind: String(kind),
-    code_hash_or_zero: hex(code),
-    directory_id_hash: String(id),
-    e_mint: String(e),
-    valid_epochs: '1',
-    admin_pk: admin.public.ed25519,
-    admin_sig: hex(sign(seed, v.admissionCertPreimage(d, kind, code, id, e, 1))),
-  };
-  return entry(state, 'Admission', { admitKind: kind, directoryId: id }, { certDigest: cert });
-}
+test('WASM facade replays golden wire vectors, projections, multi-epoch handles, and sync verification', async () => {
+  assert.equal(v.isWasmCoreInitialized(), true);
 
-function moderation(state, action, signer, role) {
-  const nonce = nonceAt(state);
-  const kind = v.ModerationKind[action.kind];
-  const item = entry(state, 'Moderation', { epoch: e, kind, nonce }, { payloadDigest: action });
-  const msg = v.moderationSigPreimage(d, e, kind, role, item.leaf.payloadDigest, nonce);
-  const signature = v.signHybridValue(signer.secret, msg);
-  item.companions.aux_json =
-    role === 'admin'
-      ? ['admin', { signer_index: '0', signature }]
-      : ['moderator', signer.public.ed25519, signature];
-  return item;
-}
-
-const initial = PairState.fromGenesis();
-const opened = initial.apply(open(initial.js), 'open');
-const live = opened.apply(activate(opened.js), 'activate');
-const joins = proofs.extra.map(extraJoin);
-joins.splice(3, 0, standard);
-
-const seals = [live];
-for (const [idx, join] of joins.entries()) {
-  const prev = seals.at(-1);
-  seals.push(prev.apply(seal(prev.js, join), `seal-${idx}`));
-}
-const enrolled = seals.at(-1);
-const claimSeq = enrolled.js.treeSize;
-const claimed = enrolled.apply(claim(enrolled.js), 'primary-claim');
-
-test('JS-WASM parity: Groth16 gate bindings, coordinator alarms, and hybrid quorum guards match', () => {
-  live.expectParityFailure(
-    seal(live.js, { ...joins[0], proof: standard.proof }),
-    { kind: 'alarm', alarm: A.InvalidEnrollmentSeal },
-    'wrong-enrollment-proof',
-  );
-  enrolled.expectParityFailure(
-    claim(enrolled.js, { ...primary, proof: standard.proof }),
-    { kind: 'rejected' },
-    'wrong-claim-proof',
-  );
-
-  const next = live.apply(open(live.js), 'next-open');
-  const closed = next.apply(activate(next.js), 'next-activate');
-  const poll = entry(closed.js, 'PollSeal', { epoch: e, pollId: fill(32, 1), voteCount: 0 }, { sortedVotesDigest: [] });
-  poll.leaf.coordSig = sign(
-    coord,
-    v.pollSealSigPreimage(d, closed.js.treeSize, poll.leaf.pollId, e, 0, poll.leaf.sortedVotesDigest),
-  );
-  const pollApplied = closed.apply(poll, 'poll-seal-ok');
-  assert.equal(pollApplied.js.sealedPolls.size, 1);
-
-  for (const [pair, item, kind, label] of [
-    [opened, activate(opened.js), A.InvalidEpochActivate, 'bad-activate-sig'],
-    [live, seal(live.js, joins[0]), A.InvalidEnrollmentSeal, 'bad-seal-sig'],
-    [closed, poll, A.InvalidPollSeal, 'bad-poll-sig'],
-  ]) {
-    item.leaf.coordSig[0] ^= 1;
-    pair.expectParityFailure(item, { kind: 'alarm', alarm: kind }, label);
-  }
-  pollApplied.free();
-  closed.free();
-  next.free();
-
-  for (const [pair, item, label] of [
-    [enrolled, claim(enrolled.js), 'bad-claim-persona-sig'],
-    [claimed, name(claimed.js, fill(32, 1), claimSeq), 'bad-name-persona-sig'],
-  ]) {
-    item.leaf.personaSig[0] ^= 1;
-    pair.expectParityFailure(item, { kind: 'rejected' }, label);
-  }
-
-  for (const half of ['mldsa65', 'ed25519']) {
-    const item = policy(initial.js);
-    const sig = item.companions.aux_json[1].signatures[0].signature;
-    sig[half] = (sig[half].startsWith('00') ? '01' : '00') + sig[half].slice(2);
-    initial.expectParityFailure(item, { kind: 'rejected' }, `bad-hybrid-${half}`);
-  }
-
-  const second = { signing: signingKeys(2).public, admin_kem_pub: v.encodeBase64(fill(1216, 2)) };
-  const twoAdmin = PairState.fromGenesis({
-    ...genesis,
-    admin_set: { ...genesis.admin_set, members: [...genesis.admin_set.members, second], threshold_m: '2' },
-  });
-  twoAdmin.expectParityFailure(policy(twoAdmin.js), { kind: 'rejected' }, 'quorum-threshold-2');
-  twoAdmin.free();
-});
-
-test('JS-WASM parity: governance sequencing, nullifiers, claim inputs, name bounds, and type heads match', () => {
-  const afterPolicy = initial.apply(policy(initial.js), 'set-policy');
-  const payload = { kind: 'SetPolicy', ...afterPolicy.js.policy };
-  afterPolicy.expectParityFailure(
-    governance(afterPolicy.js, payload, { nonce: nonceAt(initial.js) }),
-    { kind: 'rejected' },
-    'reused-gov-nonce',
-  );
-  afterPolicy.expectParityFailure(
-    governance(afterPolicy.js, payload, { expected: 0n }),
-    { kind: 'rejected' },
-    'stale-auth-seq',
-  );
-
-  enrolled.expectParityFailure(
-    seal(enrolled.js, standard),
-    { kind: 'alarm', alarm: A.InvalidEnrollmentSeal },
-    'repeated-enrollment-link',
-  );
-  const duplicate = vectors.extraProofs.claim0DuplicateNullifier;
-  const dupProof = {
-    ...primary,
-    proof: duplicate.compact,
-    ban_chunks: duplicate.ban_chunks,
-    claim_gate_inputs: { ...primary.claim_gate_inputs, link_tag_l: duplicate.publicSignals[9] },
-  };
-  const secondClaimed = enrolled.apply(claim(enrolled.js, dupProof), 'same-epoch-distinct-nullifier');
-  assert.equal(secondClaimed.js.claims.size, 1);
-  claimed.expectParityFailure(
-    claim(claimed.js, dupProof),
-    { kind: 'rejected' },
-    'repeated-epoch-nullifier',
-  );
-  secondClaimed.free();
-
-  for (const field of ['slot', 'kem_pub_field', 'persona_pk_field']) {
-    const proof = structuredClone(primary);
-    proof.claim_gate_inputs[field] = String(BigInt(proof.claim_gate_inputs[field]) + 1n);
-    enrolled.expectParityFailure(
-      claim(enrolled.js, proof, persona, primary.claim_gate_inputs),
-      { kind: 'rejected' },
-      `claim-binds-${field}`,
-    );
-  }
-
-  const roots = enrolled.js.epochRecord(e).sealRoots;
-  const expiredClaim = claim(enrolled.js);
-  expiredClaim.leaf.merkleRootE = roots.at(-4);
-  enrolled.expectParityFailure(expiredClaim, { kind: 'rejected' }, 'expired-seal-root');
-
-  for (const size of [27, 257]) {
-    claimed.expectParityFailure(name(claimed.js, fill(size, 1), claimSeq), { kind: 'rejected' }, `name-size-${size}`);
-  }
-  for (const size of [28, 256]) {
-    const raw = fill(size, 1);
-    const named = claimed.apply(name(claimed.js, raw, claimSeq), `name-ok-${size}`);
-    named.expectParityFailure(name(named.js, raw, claimSeq), { kind: 'rejected' }, `name-repeat-${size}`);
-    named.free();
-  }
-
-  opened.expectParityFailure(
-    policy(initial.js),
-    { kind: 'alarm', alarm: A.TypeHeadsStepMismatch },
-    'stale-step-log-seq',
-  );
-  opened.expectParityFailure(
-    policy(afterPolicy.js),
-    { kind: 'alarm', alarm: A.TypeHeadsStepMismatch },
-    'wrong-chain-hash-same-counts',
-  );
-  afterPolicy.free();
-
-  initial.expectParityFailure(
-    open(initial.js, { audit_checkpoint_root: '01'.repeat(32) }),
-    { kind: 'alarm', alarm: A.AuditCheckpointMismatch },
-    'open-epoch-bad-audit-root',
-  );
-  initial.expectParityFailure(
-    open(initial.js, { ban_entries: [], ban_list_digest: v.banListDigest([]) }),
-    { kind: 'rejected' },
-    'open-epoch-tampered-bans',
-  );
-});
-
-test('JS-WASM parity: admission, moderation caps, companion digests, handles, and wire-vectors match', async () => {
-  live.expectParityFailure(admission(live.js, 77n, coord), { kind: 'rejected' }, 'admission-wrong-signer');
-  const admitted = live.apply(admission(live.js, 77n), 'admission-ok');
-  admitted.expectParityFailure(admission(admitted.js, 77n), { kind: 'rejected' }, 'admission-duplicate-id');
-  live.expectParityFailure(admission(live.js, 0n), { kind: 'rejected' }, 'admission-zero-id');
-  admitted.free();
-
-  const target = claimed.js.claims.get(claimSeq);
-  const badBan = {
-    kind: 'BanHandleTag',
-    epoch: String(e),
-    target_claim_log_seq: String(claimSeq),
-    target_tag: String(target.tag),
-    target_persona_pk_hash: target.pkHash,
-    reason: 'fixture',
-    ban_cert_sig: '00'.repeat(64),
-  };
-  claimed.expectParityFailure(
-    moderation(claimed.js, badBan, admin, 'admin'),
-    { kind: 'rejected' },
-    'ban-cert-sig',
-  );
-
-  const moderator = signingKeys(12);
-  const pk = ed25519.getPublicKey(persona);
-  const pkHash = v.wireHex(v.digest(pk));
-  const acceptMsg = v.modAcceptSigPreimage(d, pkHash, v.wireHex(v.hashValue(moderator.public)));
-  const acceptItem = entry(
-    claimed.js,
-    'ModAccept',
-    { personaPkHash: pkHash, personaSig: sign(persona, acceptMsg) },
-    { modSigningPksDigest: moderator.public, modSigsDigest: v.signHybridValue(moderator.secret, acceptMsg) },
-    hex(pk),
-  );
-  const bound = claimed.apply(acceptItem, 'mod-accept');
-  const appointed = bound.apply(
-    governance(bound.js, { kind: 'SetModeratorRoster', moderators: [moderator.public.ed25519] }),
-    'set-mod-roster',
-  );
-  const hideAction = {
-    kind: 'HideObject',
-    epoch: String(e),
-    object_kind: 'Post',
-    object_id: '11'.repeat(32),
-    reason: 'fixture',
-  };
-  const used = appointed.apply(moderation(appointed.js, hideAction, moderator, 'bound_moderator'), 'hide-1');
-  used.expectParityFailure(
-    moderation(used.js, { ...hideAction, object_id: '22'.repeat(32) }, moderator, 'bound_moderator'),
-    { kind: 'rejected' },
-    'hide-cap-exceeded',
-  );
-  used.free();
-  appointed.free();
-  bound.free();
-
-  const badBlob = policy(initial.js);
-  badBlob.companions.blobs.set(hex(badBlob.leaf.payloadDigest), v.canonical(null));
-  initial.expectParityFailure(badBlob, { kind: 'rejected' }, 'companion-digest-mismatch');
-
-  const wrongVkeyGenesis = { ...genesis, verifying_key_digests: Array(3).fill('00'.repeat(32)) };
-  assert.throws(() => v.V2ClientState.fromGenesis(wrongVkeyGenesis, vectors.vkeys));
-  assert.throws(() => new wasmMod.WasmProtocolState(JSON.stringify(wrongVkeyGenesis), vkeys));
-  parityCasesChecked += 1;
-
-  const secondSeed = fill(32, 13);
-  const second = structuredClone(primary);
-  const other = proofs.competitor;
-  for (const [i, k] of ['tag_nonce', 'persona_tag', 'nullifier', 'link_tag_l', 'persona_pk_field'].entries()) {
-    second.claim_gate_inputs[k] = other.inputs[i];
-  }
-  second.proof = other.proof;
-  second.ban_chunks[0].proof = other.chunk;
-  const competitorSeq = claimed.js.treeSize;
-  let namedPair = claimed.apply(claim(claimed.js, second, secondSeed), 'competitor-claim');
-  const ctBlobs = new Map();
-  const ctObj = {};
-  for (const [seq, seed] of [
-    [claimSeq, persona],
-    [competitorSeq, secondSeed],
-  ]) {
-    const raw = await v.sealPersonaName(
-      v.derivePersonaLogKey(boardKey, d, e),
-      'alice',
-      d,
-      e,
-      seq,
-      v.wireHex(v.digest(ed25519.getPublicKey(seed))),
-      fill(12, Number(seq)),
-    );
-    const nextPair = namedPair.apply(name(namedPair.js, raw, seq, seed), `name-${seq}`);
-    ctBlobs.set(namedPair.js.treeSize, raw);
-    ctObj[String(namedPair.js.treeSize)] = hex(raw);
-    if (namedPair !== claimed) namedPair.free();
-    namedPair = nextPair;
-  }
-  const jsHandles = await namedPair.js.resolveHandles(e, boardKey, ctBlobs);
-  const epochKeyHex = hex(v.derivePersonaLogKey(boardKey, d, e));
-  const wasmHandles = JSON.parse(
-    namedPair.wasm.resolve_handles_json(JSON.stringify(ctObj), JSON.stringify({ [String(e)]: epochKeyHex })),
-  );
-  assert.deepEqual(
-    [...jsHandles.byNameLeaf.values()].map(o => o.handle),
-    Object.values(wasmHandles.by_name_leaf).map(o => o.handle),
-  );
-  assert.equal(wasmHandles.owners.alice.owner_claim_seq, String(jsHandles.owners.get('alice').ownerClaimSeq));
-  assert.equal(wasmHandles.owners.alice.persona_pk, hex(jsHandles.owners.get('alice').personaPk));
-  parityCasesChecked += 1;
-  namedPair.free();
-
-  // Mirror interop/v2/wire-vectors.json replay side-by-side through JS and WASM.
-  let wirePair = PairState.fromGenesis(wire.replay.genesis);
+  let wireState = v.V2ClientState.fromGenesis(wire.replay.genesis, vectors.vkeys);
   for (const step of wire.replay.validSteps) {
     const raw = v.wireHex(step.leafWireHex);
     const blobs = new Map(Object.entries(step.companions.blobs ?? {}).map(([k, h]) => [k, v.wireHex(h)]));
-    const nextWire = wirePair.apply(
-      { raw, companions: { blobs, aux_json: step.companions.aux_json ?? undefined } },
-      `wire-${step.name}`,
-    );
-    wirePair.free();
-    wirePair = nextWire;
+    wireState = wireState.applyLeaf(null, raw, { blobs, aux_json: step.companions.aux_json ?? undefined });
   }
+  assert.equal(String(wireState.treeSize), wire.replay.expected.treeSize);
+  assert.equal(hex(wireState.rootHash), wire.replay.expected.rootHash);
+
   for (const neg of wire.replay.negatives) {
     const raw = v.wireHex(neg.leafWireHex);
     const blobs = new Map(Object.entries(neg.companions.blobs ?? {}).map(([k, h]) => [k, v.wireHex(h)]));
-    const expected =
-      neg.expectedClass === 'Rejected' ? { kind: 'rejected' } : { kind: 'alarm', alarm: neg.expectedClass };
-    wirePair.expectParityFailure(
-      { raw, companions: { blobs, aux_json: neg.companions.aux_json ?? undefined } },
-      expected,
-      `wire-neg-${neg.name}`,
+    assert.throws(
+      () => wireState.applyLeaf(null, raw, { blobs, aux_json: neg.companions.aux_json ?? undefined }),
+      err => {
+        if (neg.expectedClass === 'Rejected') {
+          return err instanceof Error && !(err instanceof v.V2AuditAlarm)
+            && new RegExp(neg.expectedRustMessage, 'i').test(err.message);
+        }
+        return err instanceof v.V2AuditAlarm
+          && err.kind === neg.expectedClass
+          && err.evidence !== null
+          && typeof err.evidence === 'object';
+      },
+      neg.name,
     );
   }
-  wirePair.free();
 
-  for (const s of seals) s.free();
-  claimed.free();
-  opened.free();
-  initial.free();
-  vkeys.free();
+  // Multi-epoch backchaining + projections via V2ClientState facade
+  let state = v.V2ClientState.fromGenesis(genesis, vectors.vkeys);
+  const opened = state.applyLeaf(open(state).leaf, v.encodeStateLeaf(open(state).leaf), open(state).companions);
+  const live = opened.applyLeaf(activate(opened).leaf, v.encodeStateLeaf(activate(opened).leaf), activate(opened).companions);
+  const joins = proofs.extra.map(extraJoin);
+  joins.splice(3, 0, standard);
+  let enrolled = live;
+  for (const join of joins) {
+    const item = seal(enrolled, join);
+    enrolled = enrolled.applyLeaf(item.leaf, v.encodeStateLeaf(item.leaf), item.companions);
+  }
+  const epRec = enrolled.epochRecord(e);
+  assert.equal(epRec.lifecycle, 'activated');
+  assert.equal(epRec.enrollmentMembers.length, joins.length);
+  assert.ok(epRec.adminKeyWraps.length >= 1);
+  assert.equal(typeof epRec.adminKeyWraps[0].publicKey, 'string');
+  assert.deepEqual(enrolled.admissionRoster(e).map(String), keysRosterExpected());
+  assert.equal(enrolled.readTokenWindow().length, 1);
 
-  console.log(JSON.stringify({ parityCasesChecked }));
+  const claimItem = claim(enrolled);
+  const claimed = enrolled.applyLeaf(claimItem.leaf, v.encodeStateLeaf(claimItem.leaf), claimItem.companions);
+  const claimSeq = enrolled.treeSize;
+  const ct42 = await v.sealPersonaName(
+    v.derivePersonaLogKey(boardKey, d, e),
+    'alice',
+    d,
+    e,
+    claimSeq,
+    v.wireHex(v.digest(ed25519.getPublicKey(persona))),
+    fill(12, 1),
+  );
+  const nameItem = name(claimed, ct42, claimSeq);
+  const named = claimed.applyLeaf(nameItem.leaf, v.encodeStateLeaf(nameItem.leaf), nameItem.companions);
+  const boardKey43 = fill(32, 0x55);
+  const prevWrap43 = await v.sealPrevKeyWrap(v.deriveBackchainWrapKey(boardKey43, d, e + 1n), boardKey, d, e + 1n, fill(12, 2));
+  const open43Item = open(named, {
+    epoch: String(e + 1n),
+    epoch_key_commit: v.epochKeyCommitE(d, e + 1n, boardKey43),
+    prev_key_wrap: hex(prevWrap43),
+    opens_at_secs: '20',
+  });
+  const opened43 = named.applyLeaf(open43Item.leaf, v.encodeStateLeaf(open43Item.leaf), open43Item.companions);
+  const act43Item = activate(opened43);
+  const active43 = opened43.applyLeaf(act43Item.leaf, v.encodeStateLeaf(act43Item.leaf), act43Item.companions);
+  const handles = await active43.resolveHandles(e + 1n, boardKey43, new Map([[claimed.treeSize, ct42]]));
+  assert.equal(handles.owners.get('alice').ownerClaimSeq, claimSeq);
+
+  // Sync pin round-trip & rootWithSuffix & migration authority projections
+  const pin = v.pinFromState(active43);
+  const anchor = { origin: genesis.origin, coordPk: ed25519.getPublicKey(coord), thresholdK: 0, witnesses: [] };
+  const verifiedPin = v.verifyClientSync(pin, {
+    state: active43,
+    rawCheckpoint: checkpoint(active43),
+    anchor,
+    nowSecs: 25n,
+  });
+  assert.deepEqual(verifiedPin.rootHash, active43.rootHash);
+
+  const mig = governance(active43, {
+    kind: 'SetCheckpointKey',
+    new_coord_checkpoint_pk: hex(ed25519.getPublicKey(fill(32, 9))),
+    audited_prefix_size: String(active43.treeSize),
+    audited_prefix_root: hex(active43.rootHash),
+    migration_reason: 'rotation',
+  }, { newOrigin: 'migrated-log' });
+  const migRaw = v.encodeStateLeaf(mig.leaf);
+  assert.equal(mig.leaf.header.logSeq, active43.treeSize);
+  assert.ok(active43.rootWithSuffix([migRaw]) instanceof Uint8Array);
+  const bootAuth = active43.bootstrapCheckpointAuthority([{
+    leaf: mig.leaf,
+    payload: mig.companions.blobs.get(hex(mig.leaf.payloadDigest)),
+    aux: mig.companions.aux_json,
+  }]);
+  assert.equal(bootAuth.origin, 'migrated-log');
+});
+
+function keysRosterExpected() {
+  return vectors.keys.directoryMembers;
+}
+
+test('WASM facade enforces strict typeof and byte-cap guards without hanging', () => {
+  assert.equal(typeof v.resolveHandles, 'function');
+  for (const [exportName, exportVal] of Object.entries(v)) {
+    assert.notEqual(exportVal, undefined, `Ambiguous/undefined sdk export: ${exportName}`);
+  }
+  // Guard assertWasmString directly first so WF01 fails deterministically without passing BigInt to wasm-bindgen.
+  for (const bad of [42, 42n, {}, [], null, undefined]) {
+    assert.throws(() => w.assertWasmString(bad, 'arg', 64), TypeError);
+    assert.throws(() => w.wasmCanonicalJson(bad), TypeError);
+    assert.throws(() => w.wasmParseTilePath(bad), TypeError);
+    assert.throws(() => w.wasmParseSignedNote(bad), TypeError);
+    assert.throws(() => w.wasmVerifyConsistency('0', bad, '1', '00'.repeat(32), '[]'), TypeError);
+  }
+  // toWasmDecimalString accepts non-negative safe integers, u64 BigInts, and canonical decimal strings.
+  const st = w.ManagedProtocolState.fromGenesis(JSON.stringify(genesis), vectors.vkeys);
+  try {
+    for (const badNonNum of [null, undefined, {}, []]) {
+      assert.throws(() => w.wasmTilePath(badNonNum, '0', null), TypeError);
+      assert.throws(() => w.wasmVerifyConsistency(badNonNum, '00'.repeat(32), '1', '00'.repeat(32), '[]'), TypeError);
+      assert.throws(() => st.prefixRootHex(badNonNum), TypeError);
+      assert.throws(() => st.headsAt(badNonNum), TypeError);
+    }
+    for (const badInt of [-1, -1n, 1.5, 1n << 64n, '01', 'abc', '18446744073709551616']) {
+      assert.throws(() => w.wasmTilePath(badInt, '0', null), RangeError);
+      assert.throws(() => w.wasmVerifyConsistency(badInt, '00'.repeat(32), '1', '00'.repeat(32), '[]'), RangeError);
+      assert.throws(() => st.prefixRootHex(badInt), RangeError);
+      assert.throws(() => st.headsAt(badInt), RangeError);
+    }
+    for (const validZero of [0, 0n, '0']) {
+      assert.equal(w.wasmTilePath(validZero, validZero, null), 'tile/0/000');
+      assert.ok(typeof st.prefixRootHex(validZero) === 'string');
+      assert.ok(Array.isArray(st.headsAt(validZero)));
+    }
+    // Byte caps trigger RangeError before crossing WASM.
+    assert.throws(() => st.applyLeaf(new Uint8Array(w.WASM_BYTE_CAPS.rawLeaf + 1), undefined, new Map()), RangeError);
+    assert.throws(() => st.applyLeaf(new Uint8Array(10), '"'.repeat(w.WASM_BYTE_CAPS.aux + 1), new Map()), RangeError);
+    assert.throws(() => w.wasmCanonicalJson(' '.repeat(w.WASM_BYTE_CAPS.json + 1)), RangeError);
+    assert.throws(() => w.ManagedProtocolState.fromGenesis(' '.repeat(w.WASM_BYTE_CAPS.genesis + 1), null), RangeError);
+    assert.throws(() => w.assertWasmString('é'.repeat(33), 'utf8', 64), RangeError);
+
+    // Additional boundary & pinning guards (WF07..WF14).
+    assert.throws(() => w.assertWasmBytes('not-bytes', 'bytes', 64), TypeError);
+    assert.throws(() => w.assertWasmBytes([1, 2, 3], 'bytes', 64), TypeError);
+    assert.throws(() => w.assertWasmBytes(new Uint8Array(65), 'bytes', 64), RangeError);
+    assert.throws(() => w.assertWasmOptionalString(null, 'auxJson', 64), TypeError);
+    assert.throws(() => w.assertWasmOptionalString('', 'auxJson', 64), TypeError);
+    for (const badDec of ['01', '18446744073709551616', -1n, (1n << 64n), 1.5, 'abc']) {
+      assert.throws(() => w.toWasmDecimalString(badDec, 'counter'), RangeError);
+    }
+    // Minimal 29-byte WASM module importing ambient "env"."now".
+    const ambientWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+      0x02, 0x0b, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x03, 0x6e, 0x6f, 0x77, 0x00, 0x00,
+    ]);
+    assert.throws(() => w.verifyWasmImports(new WebAssembly.Module(ambientWasm)), /Forbidden ambient WASM import/);
+    assert.throws(
+      () => w.verifyPinnedWasmSha256(new Uint8Array(4), 'ff'.repeat(32), () => '00'.repeat(32)),
+      /Pinned WASM SHA-256 mismatch/,
+    );
+    assert.throws(
+      () => w.encodeBlobsBinary(new Map([
+        ['00'.repeat(32), new Uint8Array(33 * 1024 * 1024)],
+        ['11'.repeat(32), new Uint8Array(33 * 1024 * 1024)],
+      ])),
+      err => err instanceof RangeError && /companion blobs exceed/.test(err.message),
+    );
+    assert.throws(
+      () => w.encodeBlobsBinary(new Map([
+        ['00'.repeat(32), new Uint8Array(w.WASM_BYTE_CAPS.leafBlobs - 10)],
+      ])),
+      err => err instanceof RangeError && /blobs_bin exceeds/.test(err.message),
+    );
+
+    // Hot-swapping initWasmCore without allowReinit fails closed.
+    assert.throws(() => w.initWasmCore(realBindings, wasmBytes), /already initialized/);
+
+    // Strict GenesisDto rejects missing recovery_root_pk / initial_epoch / directory / bans.
+    for (const omitted of ['recovery_root_pk', 'initial_epoch', 'directory', 'bans']) {
+      const stripped = structuredClone(genesis);
+      delete stripped[omitted];
+      assert.throws(() => v.V2ClientState.fromGenesis(stripped), err => err.status === 400);
+    }
+
+    // Falsy non-nullish verifyingKeys must reject with TypeError instead of treating as omitted.
+    for (const badVkeys of [0, 0n, false, '']) {
+      assert.throws(() => w.getOrPrepareVkeysHandle(badVkeys), TypeError);
+      assert.throws(() => w.ManagedProtocolState.fromGenesis(JSON.stringify(genesis), badVkeys), TypeError);
+      assert.throws(() => st.applyLeaf(new Uint8Array(10), undefined, new Map(), badVkeys), TypeError);
+    }
+
+    // Binding keys on an offline genesis (without verifying_key_digests) must populate verifyingKeyDigests.
+    const noDigestGenesis = { ...genesis };
+    delete noDigestGenesis.verifying_key_digests;
+    const unpinnedOnly = v.V2ClientState.fromGenesis(noDigestGenesis, null);
+    assert.equal(unpinnedOnly.verifyingKeyDigests, null);
+    const unpinnedOpen = open(unpinnedOnly);
+    assert.throws(
+      () => unpinnedOnly.applyLeaf(unpinnedOpen.leaf, v.encodeStateLeaf(unpinnedOpen.leaf), unpinnedOpen.companions, vectors.vkeys),
+      err => !(err instanceof v.V2AuditAlarm) && /independently pinned verification keys/i.test(err.message) && err.status === 400,
+    );
+
+    const offlineState = v.V2ClientState.fromGenesis(noDigestGenesis, vectors.vkeys);
+    assert.deepEqual(
+      offlineState.verifyingKeyDigests,
+      ['join_gate', 'claim_gate', 'ban_chunk_gate'].map(k => vectors.vkeyDigests[k]),
+    );
+
+    // Conflicting verifyingKeys must neither hit wrong vkeyCache entry nor bypass bind_replay_verifying_keys.
+    const altVkeys = structuredClone(vectors.vkeys);
+    altVkeys.join_gate.vk_alpha_1 = structuredClone(altVkeys.join_gate.IC[0]);
+    assert.notEqual(w.getOrPrepareVkeysHandle(vectors.vkeys), w.getOrPrepareVkeysHandle(altVkeys));
+    const item = open(offlineState);
+    assert.throws(
+      () => offlineState.applyLeaf(item.leaf, v.encodeStateLeaf(item.leaf), item.companions, altVkeys),
+      /Verifying keys differ/i,
+    );
+  } finally {
+    st.free();
+  }
+});
+
+test('REAL WebAssembly.RuntimeError trap creates a fresh WebAssembly.Instance and fails old handles loudly', () => {
+  const beforeGen = w.wasmGeneration();
+  let armed = false;
+  const trapBindings = {
+    ...realBindings,
+    canonical_json(input) {
+      if (armed) {
+        // Abort inside the instance: an allocation larger than isize::MAX makes
+        // __wbindgen_malloc hit malloc_failure(), which aborts with an immediate
+        // `unreachable` trap. Do not pass non-string arguments to the glue here:
+        // passStringToWasm0 feeds NaN lengths to __wbindgen_realloc and spins forever.
+        realBindings.initSync().__wbindgen_malloc(0xffff_fff0, 8);
+        throw new Error('expected __wbindgen_malloc to trap');
+      }
+      return realBindings.canonical_json(input);
+    },
+  };
+
+  try {
+    w.initWasmCore(trapBindings, wasmBytes, { allowReinit: true });
+    const preTrapGen = w.wasmGeneration();
+    const preTrapMem = w.wasmCurrentMemory();
+    assert.ok(preTrapMem instanceof WebAssembly.Memory);
+
+    const s0 = v.V2ClientState.fromGenesis(genesis, vectors.vkeys);
+    const item = open(s0);
+    const raw = v.encodeStateLeaf(item.leaf);
+
+    // Trigger an actual WASM `unreachable` trap (allocator abort) inside canonical_json.
+    armed = true;
+    assert.throws(
+      () => w.wasmCanonicalJson('{}'),
+      err => err instanceof w.WasmTrapResetError && /WASM execution trapped: /u.test(err.message),
+    );
+    armed = false;
+
+    const postTrapMem = w.wasmCurrentMemory();
+    assert.equal(w.wasmGeneration(), preTrapGen + 1);
+    assert.ok(postTrapMem instanceof WebAssembly.Memory);
+    assert.notEqual(postTrapMem, preTrapMem, 'trap recovery must allocate a fresh WebAssembly.Instance');
+
+    // Old surviving handles must fail closed instead of operating on stale generation.
+    assert.throws(() => s0.applyLeaf(item.leaf, raw, item.companions), w.WasmTrapResetError);
+
+    // Clean state constructed on the new instance works normally.
+    const fresh = v.V2ClientState.fromGenesis(genesis, vectors.vkeys);
+    const s1 = fresh.applyLeaf(item.leaf, raw, item.companions);
+    assert.equal(s1.treeSize, 1n);
+    assert.equal(hex(s1.prefixRoot(1n)), hex(s1.rootHash));
+    s1.free();
+    fresh.free();
+  } finally {
+    w.initWasmCore(realBindings, wasmBytes, { allowReinit: true });
+    assert.ok(w.wasmGeneration() > beforeGen);
+  }
+});
+
+test('committed parity corpus matches WASM core across all cases', async () => {
+  const corpus = JSON.parse(await readFile(resolve(ROOT, 'interop/v2/parity-corpus.json'), 'utf8'));
+  assert.ok(corpus.cases.length >= 150, `Expected >= 150 parity corpus cases, got ${corpus.cases.length}`);
+
+  const resolveBlobs = blobRefs => {
+    const out = new Map();
+    for (const [claimedDigestHex, poolKey] of Object.entries(blobRefs ?? {})) {
+      out.set(claimedDigestHex, v.wireHex(corpus.blobs[poolKey]));
+    }
+    return out;
+  };
+
+  const prefixStates = new Map();
+  try {
+    for (const p of corpus.prefixes) {
+      let cur = p.base
+        ? prefixStates.get(p.base).clone()
+        : v.V2ClientState.fromGenesis(corpus.genesis, vectors.vkeys);
+      try {
+        for (const step of p.steps) {
+          const next = cur.applyLeaf(null, v.wireHex(step.leafWireHex), {
+            blobs: resolveBlobs(step.blobRefs),
+            aux_json: step.auxJson ?? undefined,
+          });
+          cur.free();
+          cur = next;
+        }
+        prefixStates.set(p.name, cur);
+        cur = null;
+      } finally {
+        if (cur) cur.free();
+      }
+    }
+
+    for (const c of corpus.cases) {
+      const base = prefixStates.get(c.prefix);
+      assert.ok(base, `Missing prefix ${c.prefix} for ${c.id}`);
+      let next = null;
+      try {
+        next = base.applyLeaf(null, v.wireHex(c.leafWireHex), {
+          blobs: resolveBlobs(c.blobRefs),
+          aux_json: c.auxJson ?? undefined,
+        });
+        assert.equal(c.expected.verdict, 'ok', `${c.id}: expected ${c.expected.verdict}, got ok`);
+        const summary = {
+          treeSize: String(next.treeSize),
+          rootHash: hex(next.rootHash),
+          liveEpoch: next.liveEpoch === null ? null : String(next.liveEpoch),
+          authSeq: String(next.authSeq),
+          banCount: String(next.globalBans.length),
+          moderationCount: String(next.moderationLog.size),
+          gatewayConfigCount: String(next.gatewayConfigs.size),
+        };
+        assert.deepEqual(summary, c.expected.summary, `${c.id}: summary mismatch`);
+      } catch (err) {
+        if (err instanceof assert.AssertionError) throw err;
+        if (c.expected.verdict === 'alarm') {
+          assert.ok(err instanceof v.V2AuditAlarm, `${c.id}: expected V2AuditAlarm(${c.expected.alarm}), got ${err}`);
+          assert.equal(err.kind, c.expected.alarm, `${c.id}: alarm kind mismatch`);
+        } else {
+          assert.equal(c.expected.verdict, 'rejected', `${c.id}: unexpected error ${err}`);
+          assert.ok(!(err instanceof v.V2AuditAlarm), `${c.id}: expected non-alarm Rejection, got V2AuditAlarm(${err.kind})`);
+        }
+      } finally {
+        if (next) next.free();
+      }
+    }
+  } finally {
+    for (const st of prefixStates.values()) {
+      st.free();
+    }
+  }
 });

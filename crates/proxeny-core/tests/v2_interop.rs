@@ -1934,4 +1934,153 @@ mod wire_vectors {
             }
         }
     }
+
+    #[test]
+    fn v2_parity_corpus_matches_native_core() {
+        let corpus: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../interop/v2/parity-corpus.json"
+        )))
+        .unwrap();
+        let cases = list(&corpus["cases"]);
+        assert!(
+            cases.len() >= 150,
+            "expected >= 150 parity cases, got {}",
+            cases.len()
+        );
+        let prepared_keys = g::PreparedV2VerifyingKeys::from_snarkjs_values(
+            &FIXTURE["vkeys"]["join_gate"],
+            &FIXTURE["vkeys"]["claim_gate"],
+            &FIXTURE["vkeys"]["ban_chunk_gate"],
+        )
+        .unwrap();
+        let vk = verifying_keys();
+        let blob_pool = corpus["blobs"].as_object().unwrap();
+        let decode_blobs = |refs: &Value| -> std::collections::BTreeMap<Sha256Digest, Vec<u8>> {
+            let mut out = std::collections::BTreeMap::new();
+            if let Some(map) = refs.as_object() {
+                for (claimed_hex, pool_key) in map {
+                    let pool_hex = pool_key.as_str().unwrap();
+                    let raw = hex::decode(blob_pool[pool_hex].as_str().unwrap()).unwrap();
+                    out.insert(Sha256Digest::from_hex(claimed_hex).unwrap(), raw);
+                }
+            }
+            out
+        };
+
+        let mut prefix_states: std::collections::BTreeMap<String, state::V2ProtocolState> =
+            std::collections::BTreeMap::new();
+        for p in list(&corpus["prefixes"]) {
+            let name = string(&p["name"]).to_owned();
+            let mut st = if let Some(base) = p["base"].as_str() {
+                prefix_states[base].clone()
+            } else {
+                let mut root =
+                    state::V2ProtocolState::new(build_genesis(&corpus["genesis"])).unwrap();
+                root.bind_verifying_keys(&prepared_keys).unwrap();
+                root
+            };
+            for step in list(&p["steps"]) {
+                let raw_leaf = hex::decode(string(&step["leafWireHex"])).unwrap();
+                let blobs = decode_blobs(&step["blobRefs"]);
+                st.apply_wire(
+                    &raw_leaf,
+                    &blobs,
+                    &step["auxJson"],
+                    state::TimeCheck::HistoricalReplay,
+                    Some(&vk),
+                )
+                .unwrap_or_else(|err| panic!("prefix {name} step failed: {err:?}"));
+            }
+            prefix_states.insert(name, st);
+        }
+
+        let alarm_name = |alarm: &state::AuditAlarm| -> &'static str {
+            match alarm {
+                state::AuditAlarm::TypeHeadsStepMismatch { .. } => "TypeHeadsStepMismatch",
+                state::AuditAlarm::InvalidEpochActivate { .. } => "InvalidEpochActivate",
+                state::AuditAlarm::InvalidEnrollmentSeal { .. } => "InvalidEnrollmentSeal",
+                state::AuditAlarm::InvalidPollSeal { .. } => "InvalidPollSeal",
+                state::AuditAlarm::AuditCheckpointMismatch { .. } => "AuditCheckpointMismatch",
+                state::AuditAlarm::NonMonotonicAuditCheckpoint { .. } => {
+                    "NonMonotonicAuditCheckpoint"
+                }
+                state::AuditAlarm::ConsistencyProofFailed => "ConsistencyProofFailed",
+                state::AuditAlarm::ContiguousTileReplayFailed { .. } => {
+                    "ContiguousTileReplayFailed"
+                }
+                state::AuditAlarm::BelowCheckpointWalkFailed { .. } => "BelowCheckpointWalkFailed",
+                state::AuditAlarm::CheckpointKeyRollbackBelowAudit { .. } => {
+                    "CheckpointKeyRollbackBelowAudit"
+                }
+                state::AuditAlarm::StaleOpenEpochDeadline { .. } => "StaleOpenEpochDeadline",
+            }
+        };
+
+        for c in cases {
+            let id = string(&c["id"]);
+            let prefix_name = string(&c["prefix"]);
+            let mut probe = prefix_states[prefix_name].clone();
+            let raw_leaf = hex::decode(string(&c["leafWireHex"])).unwrap();
+            let blobs = decode_blobs(&c["blobRefs"]);
+            let result = probe.apply_wire(
+                &raw_leaf,
+                &blobs,
+                &c["auxJson"],
+                state::TimeCheck::HistoricalReplay,
+                Some(&vk),
+            );
+            match string(&c["expected"]["verdict"]) {
+                "ok" => {
+                    result.unwrap_or_else(|err| panic!("{id}: expected ok, got {err:?}"));
+                    let exp = &c["expected"]["summary"];
+                    assert_eq!(
+                        probe.tree_size().to_string(),
+                        string(&exp["treeSize"]),
+                        "{id}"
+                    );
+                    assert_eq!(probe.root_hash().to_hex(), string(&exp["rootHash"]), "{id}");
+                    let actual_live = probe.live_epoch().map(|e| e.get().to_string());
+                    let expected_live = exp["liveEpoch"].as_str().map(str::to_owned);
+                    assert_eq!(actual_live, expected_live, "{id}");
+                    assert_eq!(
+                        probe.auth_seq().get().to_string(),
+                        string(&exp["authSeq"]),
+                        "{id}"
+                    );
+                    assert_eq!(
+                        probe.global_bans().len().to_string(),
+                        string(&exp["banCount"]),
+                        "{id}"
+                    );
+                    assert_eq!(
+                        probe.moderation_log().len().to_string(),
+                        string(&exp["moderationCount"]),
+                        "{id}"
+                    );
+                    assert_eq!(
+                        probe.gateway_configs().count().to_string(),
+                        string(&exp["gatewayConfigCount"]),
+                        "{id}"
+                    );
+                }
+                "rejected" => match result {
+                    Err(state::ApplyError::Rejected(_)) => {}
+                    other => panic!("{id}: expected Rejected, got {other:?}"),
+                },
+                "alarm" => {
+                    let expected_alarm = string(&c["expected"]["alarm"]);
+                    match result {
+                        Err(state::ApplyError::CompromiseAlarm(alarm)) => {
+                            assert_eq!(alarm_name(&alarm), expected_alarm, "{id}: {alarm:?}");
+                        }
+                        other => panic!(
+                            "{id}: expected CompromiseAlarm({expected_alarm}), got {other:?}"
+                        ),
+                    }
+                }
+                other => panic!("{id}: unknown verdict {other}"),
+            }
+        }
+    }
 }

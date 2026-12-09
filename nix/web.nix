@@ -63,6 +63,8 @@ let
         builtins.elem relative [
           "package.json"
           "package-lock.json"
+          "nix"
+          "nix/wasm-core.sha256"
         ]
         || builtins.any within [
           "interop"
@@ -86,6 +88,8 @@ let
       pkgs.nodejs_24
       rolldown
     ];
+    PROXENY_WASM_PKG_DIR = proxeny-core-wasm;
+    PROXENY_EXPECTED_WASM_SHA256 = lib.trim (builtins.readFile ./wasm-core.sha256);
     PROXENY_ZK_ARTIFACTS = zkArtifacts;
     ROLLDOWN_BIN = lib.getExe rolldown;
     strictDeps = true;
@@ -164,14 +168,14 @@ in
         (
           webInputs
           // {
-            PROXENY_WASM_PKG_DIR = proxeny-core-wasm;
             PROXENY_REPLAY_FIXTURE = ../crates/proxeny-coordinator/src/v2/service/tests/proofs.json;
           }
         )
         ''
           ${prepareWeb}
-          node --test tests/v2/wasm_core.mjs
-          node --test tests/v2/wasm_parity.mjs
+          timeout --kill-after=10 600 node --test --test-timeout=120000 tests/v2/wasm_core.mjs
+          timeout --kill-after=10 600 node --test --test-timeout=120000 tests/v2/wasm_parity.mjs
+          timeout --kill-after=10 600 node --test --test-timeout=120000 tests/v2/wasm_scale.mjs
           touch "$out"
         '';
     v2-sdk-unit =
@@ -187,6 +191,21 @@ in
           ${prepareWeb}
           export PROXENY_REPLAY_FIXTURE=${../crates/proxeny-coordinator/src/v2/service/tests/proofs.json}
           PROXENY_SKIP_LOCAL_CIRCUITS=1 node tests/v2_sdk_unit.test.mjs
+          touch "$out"
+        '';
+    v2-serve-bootstrap =
+      pkgs.runCommand "proxeny-v2-serve-bootstrap"
+        (
+          webInputs
+          // {
+            PROXENY_COORDINATOR_BIN = "${proxeny-coordinator}/bin/proxeny-coordinator";
+            # serve-v2 binds a loopback listener on 127.0.0.1:0.
+            __darwinAllowLocalNetworking = true;
+          }
+        )
+        ''
+          ${prepareWeb}
+          node tests/v2_serve_bootstrap.test.mjs
           touch "$out"
         '';
     stewards-test =

@@ -2273,6 +2273,36 @@ pub fn unpack_padded_wrap_page(page: &[u8]) -> Result<PaddedWrapPage, Rejection>
     decode_padded(page, WRAP_PAGE_BYTES)
 }
 
+checked_wire! { "PaddedWrapPageEnvelope", [deny_unknown_fields], check validate; gate verified;
+/// Wrap page envelope retaining unparsed `records` JSON so recipient diagnosis can run after sweep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaddedWrapPageEnvelope {
+    pub epoch: Epoch,
+    #[serde(with = "decimal")]
+    pub page_index: u32,
+    #[serde(with = "decimal")]
+    pub total_pages: u32,
+    pub records: Vec<Value>,
+}
+}
+
+impl PaddedWrapPageEnvelope {
+    const fn validate(&self) -> Result<(), Rejection> {
+        if self.page_index >= self.total_pages {
+            return Err(Rejection::bad("Page index out of range"));
+        }
+        Ok(())
+    }
+}
+
+/// Decodes a padded wrap page envelope without validating individual records.
+///
+/// # Errors
+/// Rejects incorrect padding, noncanonical JSON, and invalid envelope counters or epoch.
+pub fn unpack_padded_wrap_page_envelope(page: &[u8]) -> Result<PaddedWrapPageEnvelope, Rejection> {
+    decode_padded(page, WRAP_PAGE_BYTES)
+}
+
 /// A decoded bulk response page with a zero-based index.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PaddedJsonPage<T> {

@@ -528,17 +528,131 @@ const MUTANTS = [
     id: 'CO01',
     file: 'sdk/v2/sync.mjs',
     suite: 'tests/v2/sync.mjs',
-    target: '  } else if (base > state.treeSize || !equalBytes(state.prefixRoot(base), pin.rootHash)) {',
-    replacement: '  } else if (false) {',
-    description: 'skip pinned prefix consistency check',
+    target: '    if (!equalBytes(working.rootWithSuffix(entries.map(e => e.rawLeaf)), checkpoint.rootHash)) {',
+    replacement: '    if (false) {',
+    description: 'skip rootWithSuffix checkpoint-root check before replaying companions',
   },
   {
     id: 'CO02',
     file: 'sdk/v2/sync.mjs',
     suite: 'tests/v2/sync.mjs',
-    target: '  const checkpoint = verifyNote(parseSignedNote(rawCheckpoint), next);',
-    replacement: '  const checkpoint = CheckpointBody.parseBody(parseSignedNote(rawCheckpoint).body);',
-    description: 'skip verifyClientSync checkpoint signature verification',
+    target: '    const updatedDto = state._verifySyncReplay(pinStr, rawCheckpoint, anchorStr, nowStr, bootstrapSth);\n    return pinDtoToJs(updatedDto);',
+    replacement: '    return pinDtoToJs(state._pinJson());',
+    description: 'skip verifyClientSync WASM audit verification',
+  },
+
+  // --- sdk/v2/wasm.mjs (WASM boundary facade guards) ---
+  {
+    id: 'WF01',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '  if (typeof value !== \'string\') {\n    throw new TypeError(`Expected ${label} string`);',
+    replacement: '  if (false) {\n    throw new TypeError(`Expected ${label} string`);',
+    description: 'bypass typeof string guard in assertWasmString (exposes wasm-bindgen hang on Number/BigInt)',
+  },
+  {
+    id: 'WF02',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '  if (encodedLength > maxBytes) {\n    throw new RangeError(`${label} exceeds ${maxBytes} byte cap`);',
+    replacement: '  if (false) {\n    throw new RangeError(`${label} exceeds ${maxBytes} byte cap`);',
+    description: 'bypass UTF-8 byte cap check in assertWasmString',
+  },
+  {
+    id: 'WF03',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '    if (parsed && parsed.kind === \'alarm\') {\n      throw new V2AuditAlarm(parsed.alarm, parsed.evidence ?? {}, parsed.message || parsed.alarm);',
+    replacement: '    if (false && parsed && parsed.kind === \'alarm\') {\n      throw new V2AuditAlarm(parsed.alarm, parsed.evidence ?? {}, parsed.message || parsed.alarm);',
+    description: 'misclassify BridgeError alarm as plain Error instead of V2AuditAlarm',
+  },
+  {
+    id: 'WF04',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '  if (typeof WebAssembly !== \'undefined\' && err instanceof WebAssembly.RuntimeError) {\n    recoverFromTrap();',
+    replacement: '  if (typeof WebAssembly !== \'undefined\' && err instanceof WebAssembly.RuntimeError) {',
+    description: 'skip WASM instance recovery after WebAssembly.RuntimeError trap',
+  },
+  {
+    id: 'WF05',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: 'export function getOrPrepareVkeysHandle(vkeysObj) {\n  if (vkeysObj === null || vkeysObj === undefined) return null;',
+    replacement: 'export function getOrPrepareVkeysHandle(vkeysObj) {\n  if (!vkeysObj) return null;',
+    description: 'silently ignore falsy non-nullish verifyingKeys in getOrPrepareVkeysHandle',
+  },
+  {
+    id: 'WF06',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '        if (suppliedVkHandle) {\n          next.bind_replay_verifying_keys(suppliedVkHandle);',
+    replacement: '        if (false && suppliedVkHandle) {\n          next.bind_replay_verifying_keys(suppliedVkHandle);',
+    description: 'ignore conflicting verifyingKeys passed to applyLeaf after genesis bind',
+  },
+  {
+    id: 'WF07',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '  if (!(value instanceof Uint8Array)) {\n    throw new TypeError(`Expected ${label} Uint8Array`);',
+    replacement: '  if (false) {\n    throw new TypeError(`Expected ${label} Uint8Array`);',
+    description: 'bypass instanceof Uint8Array check in assertWasmBytes',
+  },
+  {
+    id: 'WF08',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '  if (value.byteLength > maxBytes) {\n    throw new RangeError(`${label} exceeds ${maxBytes} byte cap`);',
+    replacement: '  if (false) {\n    throw new RangeError(`${label} exceeds ${maxBytes} byte cap`);',
+    description: 'bypass byteLength cap check in assertWasmBytes',
+  },
+  {
+    id: 'WF09',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '  if (value === null || value === \'\') {\n    throw new TypeError(`Expected non-empty ${label} string or undefined`);',
+    replacement: '  if (false) {\n    throw new TypeError(`Expected non-empty ${label} string or undefined`);',
+    description: 'bypass null/empty check in assertWasmOptionalString',
+  },
+  {
+    id: 'WF10',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '  if (!CANONICAL_DECIMAL_RE.test(text) || BigInt(text) > U64_MAX) {\n    throw new RangeError(`${label} must be a canonical u64 decimal string`);',
+    replacement: '  if (false) {\n    throw new RangeError(`${label} must be a canonical u64 decimal string`);',
+    description: 'bypass canonical decimal and u64 range check in toWasmDecimalString',
+  },
+  {
+    id: 'WF11',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '    if (imp.module !== \'./proxeny_core_wasm_bg.js\' || !ALLOWED_WASM_IMPORTS.some(re => re.test(imp.name))) {\n      throw new Error(`Forbidden ambient WASM import: ${imp.module}.${imp.name}`);',
+    replacement: '    if (false) {\n      throw new Error(`Forbidden ambient WASM import: ${imp.module}.${imp.name}`);',
+    description: 'bypass forbidden ambient import check in verifyWasmImports',
+  },
+  {
+    id: 'WF12',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '  const cacheKey = `${joinStr}\\n${claimStr}\\n${banStr}`;',
+    replacement: '  const cacheKey = \'fixed-collision\';',
+    description: 'collapse vkeyCache key so conflicting verifyingKeys reuse cached handle',
+  },
+  {
+    id: 'WF13',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '    if (totalBlobBytes > WASM_BYTE_CAPS.leafBlobs) {\n      throw new RangeError(`companion blobs exceed ${WASM_BYTE_CAPS.leafBlobs} byte cap`);',
+    replacement: '    if (false) {\n      throw new RangeError(`companion blobs exceed ${WASM_BYTE_CAPS.leafBlobs} byte cap`);',
+    description: 'bypass cumulative leafBlobs byte cap check in collectBlobEntries',
+  },
+  {
+    id: 'WF14',
+    file: 'sdk/v2/wasm.mjs',
+    suite: 'tests/v2/wasm_parity.mjs',
+    target: '  if (actual !== expected) {\n    throw new Error(`Pinned WASM SHA-256 mismatch: expected ${expected}, got ${actual}`);',
+    replacement: '  if (false) {\n    throw new Error(`Pinned WASM SHA-256 mismatch: expected ${expected}, got ${actual}`);',
+    description: 'bypass pinned WASM SHA-256 verification in verifyPinnedWasmSha256',
   },
 
   // --- pwa/v2/alarm.mjs ---
@@ -956,6 +1070,24 @@ const MUTANTS = [
     replacement: '      if (false) {}',
     description: 'uploadMemberWrapBatch skips <1 wrap check before recording peer wraps',
   },
+
+  // --- scripts/mutation-check.mjs ---
+  {
+    id: 'MC01',
+    file: 'scripts/mutation-check.mjs',
+    suite: 'tests/v2/mutation_gate.mjs',
+    target: '  try {\n    process.kill(-pid, signal);',
+    replacement: '  try {\n    process.kill(pid, signal);',
+    description: 'kill only top-level child pid instead of entire process group on timeout',
+  },
+  {
+    id: 'MC02',
+    file: 'scripts/mutation-check.mjs',
+    suite: 'tests/v2/mutation_gate.mjs',
+    target: '        detached: process.platform !== \'win32\',',
+    replacement: '        detached: false,',
+    description: 'spawn test runner without detached process group',
+  },
 ];
 
 function createWorkspace() {
@@ -972,6 +1104,8 @@ function createWorkspace() {
       },
     });
   }
+  mkdirSync(join(dir, 'nix'), { recursive: true });
+  cpSync(join(root, 'nix', 'wasm-core.sha256'), join(dir, 'nix', 'wasm-core.sha256'));
   symlinkSync(join(root, 'node_modules'), join(dir, 'node_modules'), 'dir');
   if (existsSync(join(root, 'pwa/artifacts'))) {
     symlinkSync(join(root, 'pwa/artifacts'), join(dir, 'pwa/artifacts'), 'dir');
@@ -1022,30 +1156,137 @@ export function classifyMutantRun({ code, output, baselineTests }) {
   return report.realTestFailures >= 1 ? 'KILLED' : 'ERROR';
 }
 
-function runSuite(cwd, suite, extraEnv = {}) {
+const activeChildPids = new Set();
+
+export function killProcessGroup(pid, signal = 'SIGKILL') {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return;
+  }
+  if (process.platform === 'win32') {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Process may already have exited.
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, signal);
+  } catch (err) {
+    if (err && err.code === 'ESRCH') {
+      try {
+        process.kill(pid, signal);
+      } catch {
+        // Process and group already exited.
+      }
+      return;
+    }
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Process may already have exited.
+    }
+  }
+}
+
+function killAllActiveProcessGroups() {
+  for (const pid of activeChildPids) {
+    killProcessGroup(pid, 'SIGKILL');
+  }
+  activeChildPids.clear();
+}
+
+process.on('exit', killAllActiveProcessGroups);
+
+export function runSuite(cwd, suite, extraEnv = {}, { timeoutMs = 120_000 } = {}) {
   return new Promise(resolveRun => {
-    const childEnv = { ...process.env, ...extraEnv };
+    const targetDir = process.env.CARGO_TARGET_DIR
+      ? resolve(root, process.env.CARGO_TARGET_DIR)
+      : resolve(root, 'target');
+    const wasmPkgDir = process.env.PROXENY_WASM_PKG_DIR
+      ? resolve(process.env.PROXENY_WASM_PKG_DIR)
+      : resolve(targetDir, 'wasm-pkg');
+    const replayFixture = process.env.PROXENY_REPLAY_FIXTURE
+      ? resolve(process.env.PROXENY_REPLAY_FIXTURE)
+      : resolve(root, 'crates/proxeny-coordinator/src/v2/service/tests/proofs.json');
+    const childEnv = {
+      ...process.env,
+      PROXENY_WASM_PKG_DIR: wasmPkgDir,
+      PROXENY_REPLAY_FIXTURE: replayFixture,
+      ...extraEnv,
+    };
     delete childEnv.NODE_TEST_CONTEXT;
     const child = spawn(
       process.execPath,
       ['--experimental-test-module-mocks', '--test', `--test-reporter=${reporterUrl}`, suite],
       {
         cwd,
+        detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
         env: childEnv,
       },
     );
+    const childPid = child.pid ?? null;
+    if (childPid) {
+      activeChildPids.add(childPid);
+    }
     let stdout = '';
     let stderr = '';
+    let settled = false;
+    let timedOut = false;
+    let settleTimer = null;
+
     child.stdout.on('data', chunk => { stdout += chunk; });
     child.stderr.on('data', chunk => { stderr += chunk; });
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      resolveRun({ code: 124, stdout, stderr: stderr + '\nTimeout' });
-    }, 120_000);
-    child.on('exit', code => {
+
+    function finish(result) {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      resolveRun({ code: code ?? 1, stdout, stderr });
+      if (settleTimer) clearTimeout(settleTimer);
+      if (childPid) activeChildPids.delete(childPid);
+      resolveRun(result);
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessGroup(childPid, 'SIGKILL');
+      settleTimer = setTimeout(() => {
+        finish({
+          code: 124,
+          timedOut: true,
+          pid: childPid,
+          stdout,
+          stderr: stderr + '\nTimeout',
+        });
+      }, 500);
+      settleTimer.unref?.();
+    }, timeoutMs);
+
+    child.on('close', code => {
+      killProcessGroup(childPid, 'SIGKILL');
+      if (timedOut) {
+        finish({
+          code: 124,
+          timedOut: true,
+          pid: childPid,
+          stdout,
+          stderr: stderr + '\nTimeout',
+        });
+        return;
+      }
+      finish({ code: code ?? 1, timedOut: false, pid: childPid, stdout, stderr });
+    });
+
+    child.on('error', err => {
+      killProcessGroup(childPid, 'SIGKILL');
+      finish({
+        code: 1,
+        timedOut: false,
+        pid: childPid,
+        stdout,
+        stderr: `${stderr}\n${err?.stack || String(err)}`,
+      });
     });
   });
 }
@@ -1062,6 +1303,27 @@ async function main() {
   // Group by file/suite order and run across worker temp copies so real repo files are never touched.
   const workerCount = Math.min(4, Math.max(1, Math.min(os.cpus().length, Math.ceil(selected.length / 4))));
   const workspaces = Array.from({ length: workerCount }, () => createWorkspace());
+  const cleanupWorkspaces = () => {
+    for (const workDir of workspaces) {
+      try {
+        rmSync(workDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup on signal/exit.
+      }
+    }
+  };
+  const onSigint = () => {
+    killAllActiveProcessGroups();
+    cleanupWorkspaces();
+    process.exit(130);
+  };
+  const onSigterm = () => {
+    killAllActiveProcessGroups();
+    cleanupWorkspaces();
+    process.exit(143);
+  };
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
   let cursor = 0;
   const results = new Array(selected.length);
   const baselineTests = new Map();
@@ -1132,9 +1394,10 @@ async function main() {
 
     await Promise.all(workspaces.map(workDir => worker(workDir)));
   } finally {
-    for (const workDir of workspaces) {
-      rmSync(workDir, { recursive: true, force: true });
-    }
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    killAllActiveProcessGroups();
+    cleanupWorkspaces();
   }
 
   const badStatuses = results.filter(r => r.status !== 'KILLED');

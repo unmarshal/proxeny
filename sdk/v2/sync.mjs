@@ -1,44 +1,118 @@
 import { equalBytes } from '@noble/curves/utils.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { digest } from './crypto.mjs';
-import { isValidV2Ed25519PubKey } from './ed25519.mjs';
 import { AuditAlarmKind as Alarm, V2AuditAlarm } from './state.mjs';
-import { LeafHeader, decodeStateLeaf } from './state-log.mjs';
+import { decodeStateLeaf } from './state-log.mjs';
+import { dataTilePath } from './tlog.mjs';
 import { AuthorityGovKind as Gov, StateLeafClass as Class, bytes, unsigned } from './types.mjs';
-import { CheckpointBody, EMPTY_TREE_ROOT, dataTilePath, parseSignedNote, verifyWitnessedCheckpoint } from './tlog.mjs';
-import { parseDataTile, wireDecimal, wireHex } from './wire.mjs';
+import { wasmAuthenticateCheckpointHead, wasmParseClientSyncPin } from './wasm.mjs';
+import { parseDataTile, wireHex } from './wire.mjs';
 
-const index = n => typeof n === 'string' ? wireDecimal(n) : unsigned(n);
-const digestBytes = value => typeof value === 'string' ? wireHex(value, 32) : Uint8Array.from(bytes(value, 32));
+function alarm(kind, rawCheckpoint, pin, message = kind, extra = {}) {
+  return new V2AuditAlarm(
+    kind,
+    { ...extra, rawCheckpoint, localSize: pin.treeSize, localRoot: pin.rootHash.slice() },
+    message,
+  );
+}
 
-function publicKey(value) {
-  const pk = digestBytes(value);
-  if (!isValidV2Ed25519PubKey(pk)) throw new Error('Invalid checkpoint or witness key');
-  return pk;
+function pinDtoToJs(dto) {
+  return {
+    origin: dto.origin,
+    coordPk: hexToBytes(dto.coordPk),
+    treeSize: BigInt(dto.treeSize),
+    rootHash: hexToBytes(dto.rootHash),
+    latestAuditTreeSize: BigInt(dto.latestAuditTreeSize),
+    latestAuditRoot: hexToBytes(dto.latestAuditRoot),
+    latestAuditTypeHeads: dto.latestAuditTypeHeads.map(
+      ([count, lastSeq, chainHash]) => ({
+        count: BigInt(count),
+        lastSeq: BigInt(lastSeq),
+        chainHash: hexToBytes(chainHash),
+      }),
+    ),
+    thresholdK: dto.thresholdK,
+    witnesses: dto.witnesses.map(w => ({ name: w.name, pubKey: hexToBytes(w.pubKey) })),
+  };
+}
+
+function hexOrBytesToHex(val, expectedLen, label) {
+  if (typeof val === 'string') return val;
+  return bytesToHex(bytes(val, expectedLen, label));
+}
+
+function serializeHeads(heads) {
+  if (!Array.isArray(heads)) return heads;
+  return heads.map(h => {
+    if (Array.isArray(h)) {
+      return [
+        String(typeof h[0] === 'bigint' ? h[0] : h[0]),
+        String(typeof h[1] === 'bigint' ? h[1] : h[1]),
+        h[2] instanceof Uint8Array ? bytesToHex(h[2]) : h[2],
+      ];
+    }
+    return [
+      String(h.count),
+      String(h.lastSeq ?? h.last_seq),
+      h.chainHash instanceof Uint8Array
+        ? bytesToHex(h.chainHash)
+        : (h.chainHash ?? h.chain_hash),
+    ];
+  });
+}
+
+function pinInputToWireObject(raw) {
+  const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('Expected pin object or JSON string');
+  }
+  return {
+    origin: value.origin,
+    coordPk: value.coordPk instanceof Uint8Array ? bytesToHex(value.coordPk) : value.coordPk,
+    treeSize: typeof value.treeSize === 'bigint' ? String(value.treeSize) : value.treeSize,
+    rootHash: value.rootHash instanceof Uint8Array ? bytesToHex(value.rootHash) : value.rootHash,
+    latestAuditTreeSize: typeof value.latestAuditTreeSize === 'bigint'
+      ? String(value.latestAuditTreeSize)
+      : value.latestAuditTreeSize,
+    latestAuditRoot: value.latestAuditRoot instanceof Uint8Array
+      ? bytesToHex(value.latestAuditRoot)
+      : value.latestAuditRoot,
+    latestAuditTypeHeads: serializeHeads(value.latestAuditTypeHeads),
+    thresholdK: typeof value.thresholdK === 'bigint' ? Number(value.thresholdK) : value.thresholdK,
+    witnesses: Array.isArray(value.witnesses)
+      ? value.witnesses.map(w => ({
+        name: w?.name,
+        pubKey: (w?.pubKey ?? w?.pub_key) instanceof Uint8Array
+          ? bytesToHex(w.pubKey ?? w.pub_key)
+          : (w?.pubKey ?? w?.pub_key),
+      }))
+      : value.witnesses,
+  };
+}
+
+function anchorToJson(anchor) {
+  if (!anchor || typeof anchor !== 'object') {
+    throw new Error('Missing trusted community anchor');
+  }
+  return JSON.stringify({
+    origin: anchor.origin,
+    coordPk: hexOrBytesToHex(anchor.coordPk, 32),
+    thresholdK: typeof anchor.thresholdK === 'bigint' ? Number(anchor.thresholdK) : anchor.thresholdK,
+    witnesses: (anchor.witnesses ?? []).map(w => ({
+      name: w?.name,
+      pubKey: hexOrBytesToHex(w?.pubKey ?? w?.pub_key, 32),
+    })),
+  });
 }
 
 function trustTuple(anchor) {
-  if (!anchor) throw new Error('Missing trusted community anchor');
-  const { origin, witnesses } = anchor;
-  new CheckpointBody(origin, 0n, EMPTY_TREE_ROOT);
-  const thresholdK = Number(index(anchor.thresholdK));
-  if (!Array.isArray(witnesses) || witnesses.length > 64 || thresholdK > witnesses.length) throw new Error('Invalid witness threshold');
-  const names = new Set();
-  const keys = new Set();
-  const parsed = witnesses.map(({ name, pubKey, pub_key }) => {
-    if (typeof name !== 'string' || !name || /[\p{White_Space}\p{Cc}\p{Cs}+]/u.test(name)) throw new Error('Invalid witness name');
-    const key = publicKey(pubKey ?? pub_key);
-    if (names.has(name) || keys.has(bytesToHex(key))) throw new Error('Duplicate witness');
-    names.add(name);
-    keys.add(bytesToHex(key));
-    return { name, pubKey: key };
-  });
-  return { origin, coordPk: publicKey(anchor.coordPk), witnesses: parsed, thresholdK };
-}
-
-function stateTrust(state) {
-  const set = state.witnesses;
-  return trustTuple({ origin: state.origin, coordPk: state.coordCheckpointPk, witnesses: set.witnesses, thresholdK: set.threshold_k });
+  const parsed = JSON.parse(anchorToJson(anchor));
+  return {
+    origin: parsed.origin,
+    coordPk: hexToBytes(parsed.coordPk),
+    thresholdK: Number(unsigned(BigInt(parsed.thresholdK), 255n)),
+    witnesses: parsed.witnesses.map(w => ({ name: w.name, pubKey: hexToBytes(w.pubKey) })),
+  };
 }
 
 function sameIdentity(a, b) {
@@ -46,20 +120,22 @@ function sameIdentity(a, b) {
 }
 
 function sameWitnesses(a, b) {
-  return a.thresholdK === b.thresholdK && a.witnesses.length === b.witnesses.length &&
-    a.witnesses.every((w, i) => w.name === b.witnesses[i].name && equalBytes(w.pubKey, b.witnesses[i].pubKey));
+  return a.thresholdK === b.thresholdK && a.witnesses.length === b.witnesses.length
+    && a.witnesses.every((w, i) => w.name === b.witnesses[i].name && equalBytes(w.pubKey, b.witnesses[i].pubKey));
 }
 
 function sameTrust(a, b) {
   return sameIdentity(a, b) && sameWitnesses(a, b);
 }
 
-function verifyNote(note, { origin, coordPk, witnesses, thresholdK }) {
-  return verifyWitnessedCheckpoint({ note, expectedOrigin: origin, coordPk, witnesses, thresholdK }).body;
-}
-
-function headsWire(heads) {
-  return heads.map(h => [String(h.count), String(h.lastSeq), bytesToHex(h.chainHash)]);
+function stateTrust(state) {
+  const set = state.witnesses;
+  return trustTuple({
+    origin: state.origin,
+    coordPk: state.coordCheckpointPk,
+    witnesses: set.witnesses,
+    thresholdK: set.threshold_k,
+  });
 }
 
 /** @typedef {{ origin: string, coordPk: Uint8Array, treeSize: bigint, rootHash: Uint8Array,
@@ -68,91 +144,33 @@ function headsWire(heads) {
 
 /** @returns {ClientSyncPin} */
 export function pinFromState(state) {
-  const size = state.auditFloor() ?? 0n;
-  return { ...stateTrust(state), treeSize: state.treeSize, rootHash: state.rootHash, latestAuditTreeSize: size,
-    latestAuditRoot: state.prefixRoot(size), latestAuditTypeHeads: state.headsAt(size) };
+  return pinDtoToJs(state._pinJson());
 }
 
 export function serializePin(pin) {
-  return JSON.stringify({ ...pin, coordPk: bytesToHex(pin.coordPk), treeSize: String(pin.treeSize),
-    rootHash: bytesToHex(pin.rootHash), latestAuditTreeSize: String(pin.latestAuditTreeSize),
-    latestAuditRoot: bytesToHex(pin.latestAuditRoot), latestAuditTypeHeads: headsWire(pin.latestAuditTypeHeads),
-    witnesses: pin.witnesses.map(w => ({ name: w.name, pubKey: bytesToHex(w.pubKey) })) });
+  return JSON.stringify(pinInputToWireObject(pin));
 }
 
 export function parsePin(raw) {
-  const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
-  const treeSize = index(value.treeSize);
-  const size = index(value.latestAuditTreeSize);
-  if (size > treeSize || value.latestAuditTypeHeads.length !== 10) throw new Error('Invalid pinned audit floor');
-  const heads = value.latestAuditTypeHeads.map(head => {
-    const [count, seq, hash] = Array.isArray(head) ? head : [head.count, head.lastSeq, head.chainHash];
-    return { count: index(count), lastSeq: index(seq), chainHash: digestBytes(hash) };
-  });
-  new LeafHeader(size, heads);
-  return { ...trustTuple(value), treeSize, rootHash: digestBytes(value.rootHash), latestAuditTreeSize: size,
-    latestAuditRoot: digestBytes(value.latestAuditRoot), latestAuditTypeHeads: heads };
+  const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  const wireStr = JSON.stringify(pinInputToWireObject(obj));
+  return pinDtoToJs(wasmParseClientSyncPin(wireStr));
 }
 
-function alarm(kind, rawCheckpoint, pin, message) {
-  return new V2AuditAlarm(kind, { rawCheckpoint, localSize: pin.treeSize, localRoot: pin.rootHash.slice() }, message);
-}
-
-function auditFloor(state, pin, migrations, rawCheckpoint) {
-  const previous = pin.latestAuditTreeSize;
-  let size = state.auditFloor() ?? 0n;
-  const last = [...migrations.keys()].at(-1);
-  const latest = state.latestEpoch;
-  if (last !== undefined && last >= previous && (latest === null || state.epochRecord(latest).openSeq < last)) {
-    if (previous > size) size = previous;
-  }
-  if (size < previous) throw alarm(Alarm.NonMonotonicAuditCheckpoint, rawCheckpoint, pin);
-  if (!equalBytes(state.prefixRoot(previous), pin.latestAuditRoot)) throw alarm(Alarm.AuditCheckpointMismatch, rawCheckpoint, pin);
-  if (JSON.stringify(headsWire(state.headsAt(previous))) !== JSON.stringify(headsWire(pin.latestAuditTypeHeads))) {
-    throw alarm(Alarm.TypeHeadsStepMismatch, rawCheckpoint, pin);
-  }
-  return size;
-}
-
-// Full canonical replay supplies every prefix root and every adjacent type-head step.
 export function verifyClientSync(pin, { state, rawCheckpoint, anchor, nowSecs, bootstrapSth }) {
-  const next = stateTrust(state);
-  if (!sameTrust(next, trustTuple(anchor))) throw new Error('Replay differs from trusted community anchor');
-  const checkpoint = verifyNote(parseSignedNote(rawCheckpoint), next);
-  if (checkpoint.treeSize !== state.treeSize) throw alarm(Alarm.ContiguousTileReplayFailed, rawCheckpoint, pin);
-  if (!equalBytes(checkpoint.rootHash, state.rootHash)) throw alarm(Alarm.AuditCheckpointMismatch, rawCheckpoint, pin, 'Checkpoint root conflicts with replay');
-  const migrations = state.migrations;
-  let base = pin.treeSize;
-  if (!sameIdentity(next, pin)) {
-    const migration = [...migrations].findLast(([, replaced]) => sameIdentity(replaced, pin));
-    if (!migration) throw new Error('Missing migration replacing pinned checkpoint key');
-    base = migration[0];
-    if (base < pin.latestAuditTreeSize) throw alarm(Alarm.CheckpointKeyRollbackBelowAudit, rawCheckpoint, pin);
-  } else if (base > state.treeSize || !equalBytes(state.prefixRoot(base), pin.rootHash)) {
-    throw alarm(Alarm.ConsistencyProofFailed, rawCheckpoint, pin, 'Checkpoint rollback or inconsistent pinned prefix');
+  const parsedPin = parsePin(pin);
+  const nowStr = String(unsigned(nowSecs));
+  const pinStr = serializePin(parsedPin);
+  const anchorStr = anchorToJson(anchor);
+  try {
+    const updatedDto = state._verifySyncReplay(pinStr, rawCheckpoint, anchorStr, nowStr, bootstrapSth);
+    return pinDtoToJs(updatedDto);
+  } catch (err) {
+    if (err instanceof V2AuditAlarm) {
+      throw alarm(err.kind, rawCheckpoint, parsedPin, err.message, err.evidence ?? {});
+    }
+    throw err;
   }
-  if (!sameWitnesses(next, pin) && !state.witnessChangeAfter(base)) throw new Error('Missing witness transition after consistency base');
-  const size = auditFloor(state, pin, migrations, rawCheckpoint);
-  const deadline = state.latestEpoch === null ? null : state.epochRecord(state.latestEpoch).nextOpenDeadlineSecs;
-  const stale = next.thresholdK === 0 && deadline !== null && unsigned(nowSecs) > deadline;
-  if (next.thresholdK === 0 && bootstrapSth != null) {
-    let published;
-    try {
-      published = verifyNote(parseSignedNote(bootstrapSth), next);
-    } catch (error) {
-      if (stale) throw alarm(Alarm.StaleOpenEpochDeadline, rawCheckpoint, pin, 'Stale OpenEpoch deadline');
-      throw error;
-    }
-    if (published.treeSize <= state.treeSize && !equalBytes(state.prefixRoot(published.treeSize), published.rootHash)) {
-      throw alarm(Alarm.AuditCheckpointMismatch, bootstrapSth, pin, 'Bootstrap checkpoint conflicts with replay');
-    }
-    if (published.treeSize > state.treeSize && !stale) {
-      throw new Error('Checkpoint predates the signed bootstrap checkpoint');
-    }
-  }
-  if (stale) throw alarm(Alarm.StaleOpenEpochDeadline, rawCheckpoint, pin, 'Stale OpenEpoch deadline');
-  return { ...next, treeSize: state.treeSize, rootHash: state.rootHash, latestAuditTreeSize: size,
-    latestAuditRoot: state.prefixRoot(size), latestAuditTypeHeads: state.headsAt(size) };
 }
 
 async function dataTile(transport, offset, size) {
@@ -174,13 +192,14 @@ async function readTail(transport, start, end, snapshotSize = end) {
   return entries;
 }
 
+function headsKey(heads) {
+  return JSON.stringify(serializeHeads(heads));
+}
+
 async function migrationReplayBase(transport, state, size) {
   if (state.treeSize === 0n || size <= state.treeSize) return state.foundingState();
-  // All ten class chains commit to their leaves and global sequence positions.
-  // A matching boundary lets a forward migration reuse the verified snapshot.
   const [first] = await dataTile(transport, state.treeSize, size);
-  const pre = first.leaf.header.typeHeadsPre;
-  if (JSON.stringify(headsWire(pre)) === JSON.stringify(headsWire(state.typeHeads))) return state;
+  if (headsKey(first.leaf.header.typeHeadsPre) === headsKey(state.typeHeads)) return state;
   return state.foundingState();
 }
 
@@ -251,17 +270,26 @@ function companions(transport, bootstrap, evidence, blobCredential) {
       publicBlobs.set(key, payload);
       return { payload, aux: await aux(entry) };
     },
-    async replay(state, entry, verifyingKeys) {
+    async fetchCompanions(entry) {
       const aux_json = await aux(entry);
       const blobs = new Map();
       for (const expected of blobDigests(entry.leaf)) {
         const key = bytesToHex(expected);
         blobs.set(key, await blob(key, blobCredential));
       }
-      return state.applyLeaf(entry.leaf, entry.rawLeaf, { aux_json, blobs, verifyingKeys });
+      return { aux_json, blobs };
     },
   };
 }
+
+function companionByteSize(blobs) {
+  let total = 0;
+  for (const raw of blobs.values()) total += raw.byteLength;
+  return total;
+}
+
+const MAX_REPLAY_BATCH_LEAVES = 256;
+const MAX_REPLAY_BATCH_BYTES = 16 * 1024 * 1024;
 
 const trustKinds = new Set([Gov.SetCheckpointKey, Gov.SetWitnesses, Gov.SetAdminSet, Gov.SetRecoveryRoot,
   Gov.RecoveryPropose, Gov.RecoveryCancel, Gov.RecoveryExecute]);
@@ -278,8 +306,7 @@ async function authenticateTransition(state, entries, reads, anchor) {
   if (!sameTrust(stateTrust(next), anchor)) throw new Error('Missing authorized checkpoint transition');
 }
 
-// Only the first four tiles may be used to find a rotation. Once its public
-// quorum certificates authorize the trust tuple, normal authenticated sync resumes.
+// Only the first four tiles may be used to find a rotation.
 const TRANSITION_TILES = 4n;
 
 async function candidateEntries(transport, state, checkpoint, reads, rotation) {
@@ -298,49 +325,57 @@ async function candidateEntries(transport, state, checkpoint, reads, rotation) {
   return window.concat(await readTail(transport, end, checkpoint.treeSize));
 }
 
-function authenticateHead(note, current, trusted) {
-  let currentHead;
-  try {
-    currentHead = verifyNote(note, current);
-  } catch (error) {
-    if (sameTrust(current, trusted)) throw error;
-    if (!['Checkpoint origin mismatch', 'Missing valid Coordinator checkpoint signature',
-      'Insufficient witness cosignatures'].includes(error.message)) throw error;
-    // The independent community anchor authenticates a candidate before transition discovery.
-    return { checkpoint: verifyNote(note, trusted), rotation: trusted };
-  }
-  return { checkpoint: sameTrust(current, trusted) ? currentHead : verifyNote(note, trusted) };
-}
-
 export async function syncStateLog({ transport, pin, state, anchor, bootstrap, blobCredential, evidence,
   nowSecs, bootstrapSth, verifyingKeys }) {
   const trusted = trustTuple(anchor);
   const readAuthority = pin == null && state.treeSize === 0n ? trusted : null;
   pin = pin == null ? pinFromState(state) : parsePin(pin);
-  if (state.treeSize !== 0n && (state.treeSize !== pin.treeSize || !equalBytes(state.rootHash, pin.rootHash) ||
-      !sameTrust(stateTrust(state), pin))) throw new Error('State differs from pinned prefix');
+  if (state.treeSize !== 0n && (state.treeSize !== pin.treeSize || !equalBytes(state.rootHash, pin.rootHash)
+    || !sameTrust(stateTrust(state), pin))) throw new Error('State differs from pinned prefix');
   const { raw: rawCheckpoint, controlSeq } = (readAuthority ?? pin).thresholdK === 0 ? await transport.checkpointHead()
     : { raw: await transport.checkpoint(), controlSeq: null };
-  const note = parseSignedNote(rawCheckpoint);
-  const { checkpoint, rotation } = authenticateHead(note, pin, trusted);
+  const headAuth = wasmAuthenticateCheckpointHead(rawCheckpoint, anchorToJson(pin), anchorToJson(trusted));
+  const checkpoint = {
+    origin: headAuth.checkpoint.origin,
+    treeSize: BigInt(headAuth.checkpoint.tree_size),
+    rootHash: hexToBytes(headAuth.checkpoint.root_hash),
+  };
+  const rotation = headAuth.rotation ? trusted : undefined;
   const identityChanged = !sameIdentity(pin, trusted);
   if (!identityChanged && checkpoint.treeSize < pin.treeSize) {
     throw alarm(Alarm.ConsistencyProofFailed, rawCheckpoint, pin, 'Checkpoint rollback');
   }
-  if (identityChanged) state = await migrationReplayBase(transport, state, checkpoint.treeSize);
+  const baseState = identityChanged ? await migrationReplayBase(transport, state, checkpoint.treeSize) : state;
   const reads = companions(transport, bootstrap, evidence, blobCredential);
+  const working = baseState.clone();
   let entries;
   try {
-    entries = await candidateEntries(transport, state, checkpoint, reads, rotation);
-    if (!equalBytes(state.rootWithSuffix(entries.map(e => e.rawLeaf)), checkpoint.rootHash)) {
+    entries = await candidateEntries(transport, working, checkpoint, reads, rotation);
+    if (!equalBytes(working.rootWithSuffix(entries.map(e => e.rawLeaf)), checkpoint.rootHash)) {
       throw alarm(Alarm.AuditCheckpointMismatch, rawCheckpoint, pin, 'Checkpoint root conflicts with replay');
     }
-    for (const entry of entries) state = await reads.replay(state, entry, verifyingKeys);
+    let batch = [];
+    let batchBytes = 0;
+    for (const entry of entries) {
+      const entryCompanions = await reads.fetchCompanions(entry);
+      const entryBytes = companionByteSize(entryCompanions.blobs);
+      if (batch.length > 0 && (batch.length >= MAX_REPLAY_BATCH_LEAVES || batchBytes + entryBytes > MAX_REPLAY_BATCH_BYTES)) {
+        working.applyLeavesInPlace(batch, verifyingKeys);
+        batch = [];
+        batchBytes = 0;
+      }
+      batch.push({ leaf: entry.leaf, rawLeaf: entry.rawLeaf, companions: entryCompanions });
+      batchBytes += entryBytes;
+    }
+    if (batch.length > 0) {
+      working.applyLeavesInPlace(batch, verifyingKeys);
+    }
+    const next = verifyClientSync(pin, { state: working, rawCheckpoint, anchor: trusted, bootstrapSth,
+      nowSecs: nowSecs ?? Math.floor(Date.now() / 1000) });
+    return { state: working, checkpoint, rawCheckpoint, controlSeq, anchor: trusted, pin: next, newLeaves: entries.map(e => e.leaf) };
   } catch (error) {
-    if (error instanceof V2AuditAlarm) throw alarm(error.kind, rawCheckpoint, pin, error.message);
+    working.free();
+    if (error instanceof V2AuditAlarm) throw alarm(error.kind, rawCheckpoint, pin, error.message, error.evidence ?? {});
     throw error;
   }
-  const next = verifyClientSync(pin, { state, rawCheckpoint, anchor: trusted, bootstrapSth,
-    nowSecs: nowSecs ?? Math.floor(Date.now() / 1000) });
-  return { state, checkpoint, rawCheckpoint, controlSeq, anchor: trusted, pin: next, newLeaves: entries.map(e => e.leaf) };
 }

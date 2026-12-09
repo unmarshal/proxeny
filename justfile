@@ -38,6 +38,7 @@ web-build:
 
 e2e:
     just build
+    just wasm-build
     node tests/stewards.test.mjs
     node tests/e2e.mjs
     node tests/v2_sdk.test.mjs
@@ -72,12 +73,17 @@ check:
     just clippy
     just test
     cargo test --locked -p proxeny-core --no-default-features
-    bash interop/v2/check.sh
-    node tests/v2_sdk_unit.test.mjs
     just wasm-purity
     just wasm-build
-    node --test tests/v2/wasm_core.mjs
-    node --test tests/v2/wasm_parity.mjs
+    bash interop/v2/check.sh
+    node tests/v2_sdk_unit.test.mjs
+    # A hung WASM call blocks the event loop, so --test-timeout alone cannot fire;
+    # the outer `timeout` kills the whole run so a hang fails the gate instead of stalling it.
+    timeout --kill-after=10 600 node --test --test-timeout=120000 tests/v2/wasm_core.mjs
+    timeout --kill-after=10 600 node --test --test-timeout=120000 tests/v2/wasm_parity.mjs
+    timeout --kill-after=10 600 node --test --test-timeout=120000 tests/v2/wasm_scale.mjs
+    just build
+    node tests/v2_serve_bootstrap.test.mjs
     just lint
 
 check-nix:

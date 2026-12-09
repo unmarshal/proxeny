@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
+};
 
 use proxeny_core::{
     Rejection,
@@ -8,15 +11,16 @@ use proxeny_core::{
         crypto::NameDecryption,
         groth16::PreparedV2VerifyingKeys,
         payloads::{
-            AdminSetConfig, PaddedJsonPage, PaddedWrapBitmap, PaddedWrapPage, Policy,
-            TransportMode, WitnessSetPayload, WrapRecord, canonical_json_bytes,
-            pack_padded_bitmap_bucket, pack_padded_json_page, unpack_padded_bitmap_bucket,
-            unpack_padded_json_page, unpack_padded_wrap_page,
+            AdminSetConfig, GatewayConfigPayload, ModerationPayload, PaddedJsonPage,
+            PaddedWrapBitmap, PaddedWrapPage, Policy, PollSealBlob, TransportMode, WitnessEntry,
+            WitnessSetPayload, WrapRecord, canonical_json_bytes, pack_padded_bitmap_bucket,
+            pack_padded_json_page, unpack_padded_bitmap_bucket, unpack_padded_json_page,
+            unpack_padded_wrap_page,
         },
         pow::{PowScope, PowSubmission},
         state::{ApplyError, AuditAlarm, EpochLifecycle, GenesisConfig, V2ProtocolState},
         state_log::{LeafHeader, StateLeaf, TypeHead},
-        tlog::{SignedNote, VerifiedCheckpoint, WitnessKey},
+        tlog::{CheckpointBody, SignedNote, VerifiedCheckpoint, WitnessKey},
         types::{
             AdmitKind, AuthSeq, AuthorityGovKind, BanEntry, Bn254Scalar, Ed25519PubKeyBytes,
             Ed25519SigBytes, Epoch, LogSeq, ModerationKind, PersonaSlot, Sha256Digest,
@@ -24,7 +28,48 @@ use proxeny_core::{
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+
+pub const MAX_GENESIS_JSON_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_VKEY_JSON_BYTES: usize = 256 * 1024;
+pub const MAX_RAW_LEAF_BYTES: usize = 1024;
+pub const MAX_AUX_JSON_BYTES: usize = 1024 * 1024;
+pub const MAX_BLOBS_JSON_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CHECKPOINT_BYTES: usize = 64 * 1024;
+pub const MAX_TILE_BYTES: usize = 512 * 1024;
+pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_JSON_ARG_BYTES: usize = 8 * 1024 * 1024;
+
+// Binary boundary caps derived from protocol maxima (5k-member EnrollmentSeal/PollSeal blobs
+// exceed the legacy 8 MiB hex-JSON cap because hex doubles size; binary framing keeps 64 MiB).
+pub const MAX_BLOBS_PER_LEAF: usize = 16;
+pub const MAX_LEAF_BLOBS_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BATCH_LEAVES: usize = 512;
+pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_SUFFIX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_HANDLE_CIPHERTEXTS_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn check_byte_cap(bytes: &[u8], cap: usize, label: &str) -> Result<(), BridgeError> {
+    if bytes.len() > cap {
+        return Err(BridgeError::bad(format!(
+            "{label} exceeds maximum byte cap ({cap} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+pub fn check_str_cap(text: &str, cap: usize, label: &str) -> Result<(), BridgeError> {
+    check_byte_cap(text.as_bytes(), cap, label)
+}
+
+pub fn deserialize_bounded_json<'a, T: Deserialize<'a>>(
+    input: &'a str,
+    cap: usize,
+    label: &str,
+) -> Result<T, BridgeError> {
+    check_str_cap(input, cap, label)?;
+    serde_json::from_str(input).map_err(BridgeError::from)
+}
 
 /// Structured boundary error serialized into `JsError.message` JSON.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +78,7 @@ pub enum BridgeError {
     Alarm {
         alarm: &'static str,
         message: String,
+        evidence: Value,
     },
     Rejected {
         status: u16,
@@ -69,11 +115,33 @@ impl From<Rejection> for BridgeError {
 impl From<AuditAlarm> for BridgeError {
     fn from(alarm: AuditAlarm) -> Self {
         let kind = alarm_kind(&alarm);
-        let message = format!("{alarm:?}");
+        let message = alarm_message(&alarm).to_owned();
+        let evidence = alarm_evidence(&alarm);
         Self::Alarm {
             alarm: kind,
             message,
+            evidence,
         }
+    }
+}
+
+/// Stable human-readable summary message for every `AuditAlarm` variant.
+#[must_use]
+pub const fn alarm_message(alarm: &AuditAlarm) -> &'static str {
+    match alarm {
+        AuditAlarm::AuditCheckpointMismatch { .. } => "Audit checkpoint root conflicts with replay",
+        AuditAlarm::ConsistencyProofFailed => "Checkpoint rollback or inconsistent pinned prefix",
+        AuditAlarm::ContiguousTileReplayFailed { .. } => "Contiguous tile replay failed",
+        AuditAlarm::TypeHeadsStepMismatch { .. } => "Type head completeness chain mismatch",
+        AuditAlarm::NonMonotonicAuditCheckpoint { .. } => "Non-monotonic audit checkpoint",
+        AuditAlarm::CheckpointKeyRollbackBelowAudit { .. } => {
+            "Checkpoint key rollback below latest audit"
+        }
+        AuditAlarm::BelowCheckpointWalkFailed { .. } => "Below-checkpoint per-type walk failed",
+        AuditAlarm::StaleOpenEpochDeadline { .. } => "Stale OpenEpoch deadline",
+        AuditAlarm::InvalidEpochActivate { .. } => "Invalid EpochActivate leaf",
+        AuditAlarm::InvalidEnrollmentSeal { .. } => "Invalid EnrollmentSeal leaf",
+        AuditAlarm::InvalidPollSeal { .. } => "Invalid PollSeal leaf",
     }
 }
 
@@ -110,23 +178,88 @@ pub const fn alarm_kind(alarm: &AuditAlarm) -> &'static str {
     }
 }
 
+/// Maps every `AuditAlarm` variant into structured JSON evidence for telemetry and alarm persistence.
+#[must_use]
+pub fn alarm_evidence(alarm: &AuditAlarm) -> Value {
+    match alarm {
+        AuditAlarm::TypeHeadsStepMismatch { log_seq }
+        | AuditAlarm::BelowCheckpointWalkFailed { log_seq } => json!({
+            "log_seq": log_seq.get().to_string(),
+        }),
+        AuditAlarm::InvalidEpochActivate { log_seq, epoch }
+        | AuditAlarm::InvalidEnrollmentSeal { log_seq, epoch } => json!({
+            "log_seq": log_seq.get().to_string(),
+            "epoch": epoch.get().to_string(),
+        }),
+        AuditAlarm::InvalidPollSeal {
+            log_seq,
+            poll_id,
+            epoch,
+        } => json!({
+            "log_seq": log_seq.get().to_string(),
+            "poll_id": poll_id.to_hex(),
+            "epoch": epoch.get().to_string(),
+        }),
+        AuditAlarm::AuditCheckpointMismatch { expected, observed } => json!({
+            "expected": expected.to_hex(),
+            "observed": observed.to_hex(),
+        }),
+        AuditAlarm::NonMonotonicAuditCheckpoint {
+            prev_size,
+            next_size,
+        } => json!({
+            "prev_size": prev_size.to_string(),
+            "next_size": next_size.to_string(),
+        }),
+        AuditAlarm::ConsistencyProofFailed => json!({}),
+        AuditAlarm::ContiguousTileReplayFailed { at_seq } => json!({
+            "at_seq": at_seq.to_string(),
+        }),
+        AuditAlarm::CheckpointKeyRollbackBelowAudit {
+            rollback_size,
+            audit_size,
+        } => json!({
+            "rollback_size": rollback_size.to_string(),
+            "audit_size": audit_size.to_string(),
+        }),
+        AuditAlarm::StaleOpenEpochDeadline {
+            epoch,
+            deadline_secs,
+            now_secs,
+        } => json!({
+            "epoch": epoch.get().to_string(),
+            "deadline_secs": deadline_secs.to_string(),
+            "now_secs": now_secs.to_string(),
+        }),
+    }
+}
+
 pub fn serialize_json<T: Serialize>(value: &T) -> Result<String, BridgeError> {
     serde_json::to_string(value).map_err(BridgeError::from)
 }
 
 pub fn deserialize_json<'a, T: Deserialize<'a>>(input: &'a str) -> Result<T, BridgeError> {
-    serde_json::from_str(input).map_err(BridgeError::from)
+    deserialize_bounded_json(input, MAX_JSON_ARG_BYTES, "JSON input")
 }
 
 pub fn parse_sha256_hex(hex_str: &str) -> Result<Sha256Digest, BridgeError> {
+    if hex_str.len() != 64 {
+        return Err(BridgeError::bad(String::from("Invalid hex length")));
+    }
     Sha256Digest::from_hex(hex_str).map_err(BridgeError::from)
 }
 
 pub fn parse_ed25519_pk_hex(hex_str: &str) -> Result<Ed25519PubKeyBytes, BridgeError> {
+    if hex_str.len() != 64 {
+        return Err(BridgeError::bad(String::from("Invalid hex length")));
+    }
     Ed25519PubKeyBytes::from_hex(hex_str).map_err(BridgeError::from)
 }
 
 pub fn parse_ed25519_sig_hex(hex_str: &str) -> Result<Ed25519SigBytes, BridgeError> {
+    if hex_str.len() != 128 {
+        return Err(BridgeError::bad(String::from("Invalid hex length")));
+    }
     Ed25519SigBytes::from_hex(hex_str).map_err(BridgeError::from)
 }
 
@@ -135,12 +268,12 @@ pub fn parse_hex_digest_list(json: &str) -> Result<Vec<Sha256Digest>, BridgeErro
     items.iter().map(|s| parse_sha256_hex(s)).collect()
 }
 
-pub fn parse_decimal_u64(s: &str, label: &str) -> Result<u64, BridgeError> {
+pub fn parse_decimal_u64(s: &str, _label: &str) -> Result<u64, BridgeError> {
     if !proxeny_core::crypto::canonical_decimal(s) {
-        return Err(BridgeError::bad(format!("Noncanonical {label}")));
+        return Err(BridgeError::bad(String::from("Expected canonical decimal")));
     }
     s.parse()
-        .map_err(|_| BridgeError::bad(format!("Invalid {label}")))
+        .map_err(|_| BridgeError::bad(String::from("Expected canonical decimal")))
 }
 
 pub fn parse_decimal_u16(s: &str, label: &str) -> Result<u16, BridgeError> {
@@ -153,8 +286,174 @@ pub fn parse_decimal_u8(s: &str, label: &str) -> Result<u8, BridgeError> {
     u8::try_from(n).map_err(|_| BridgeError::bad(format!("{label} out of u8 range")))
 }
 
+pub fn parse_blobs_binary(
+    blobs_bin: &[u8],
+) -> Result<BTreeMap<Sha256Digest, Vec<u8>>, BridgeError> {
+    check_byte_cap(blobs_bin, MAX_LEAF_BLOBS_BYTES, "blobs_bin")?;
+    let mut cursor = blobs_bin;
+    let map = parse_blobs_from_cursor(&mut cursor, MAX_LEAF_BLOBS_BYTES)?;
+    if !cursor.is_empty() {
+        return Err(BridgeError::bad(String::from(
+            "Trailing bytes in binary blob map",
+        )));
+    }
+    Ok(map)
+}
+
+pub type DecodedBatchLeaf = (Vec<u8>, Value, BTreeMap<Sha256Digest, Vec<u8>>);
+
+pub fn parse_leaves_batch_binary(batch_bin: &[u8]) -> Result<Vec<DecodedBatchLeaf>, BridgeError> {
+    check_byte_cap(batch_bin, MAX_BATCH_BYTES, "batch_bin")?;
+    let mut cursor = batch_bin;
+    let leaf_count = read_u32_le(&mut cursor, "batch leaf count")?;
+    if leaf_count > MAX_BATCH_LEAVES {
+        return Err(BridgeError::bad(format!(
+            "Batch leaf count {leaf_count} exceeds {MAX_BATCH_LEAVES}"
+        )));
+    }
+    let mut out = Vec::with_capacity(leaf_count);
+    for _ in 0..leaf_count {
+        let leaf_len = read_u32_le(&mut cursor, "raw_leaf length")?;
+        if leaf_len > MAX_RAW_LEAF_BYTES {
+            return Err(BridgeError::bad(format!(
+                "raw_leaf exceeds maximum byte cap ({MAX_RAW_LEAF_BYTES} bytes)"
+            )));
+        }
+        let raw_leaf = read_exact_slice(&mut cursor, leaf_len, "raw_leaf")?.to_vec();
+        let has_aux = read_u8(&mut cursor, "aux presence flag")?;
+        let aux = match has_aux {
+            0 => Value::Null,
+            1 => {
+                let aux_len = read_u32_le(&mut cursor, "aux_json length")?;
+                if aux_len > MAX_AUX_JSON_BYTES {
+                    return Err(BridgeError::bad(format!(
+                        "aux_json exceeds maximum byte cap ({MAX_AUX_JSON_BYTES} bytes)"
+                    )));
+                }
+                let aux_bytes = read_exact_slice(&mut cursor, aux_len, "aux_json")?;
+                let aux_str = std::str::from_utf8(aux_bytes)
+                    .map_err(|_| BridgeError::bad(String::from("Invalid UTF-8 in aux_json")))?;
+                parse_optional_aux(Some(aux_str))?
+            }
+            _ => {
+                return Err(BridgeError::bad(String::from("Invalid aux presence flag")));
+            }
+        };
+        let blobs = parse_blobs_from_cursor(&mut cursor, MAX_LEAF_BLOBS_BYTES)?;
+        out.push((raw_leaf, aux, blobs));
+    }
+    if !cursor.is_empty() {
+        return Err(BridgeError::bad(String::from(
+            "Trailing bytes in leaf batch",
+        )));
+    }
+    Ok(out)
+}
+
+pub fn parse_name_ciphertexts_binary(bin: &[u8]) -> Result<BTreeMap<LogSeq, Vec<u8>>, BridgeError> {
+    check_byte_cap(bin, MAX_HANDLE_CIPHERTEXTS_BYTES, "ciphertexts_bin")?;
+    let mut cursor = bin;
+    let count = read_u32_le(&mut cursor, "ciphertext count")?;
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let seq = LogSeq::new(read_u64_le(&mut cursor, "name log_seq")?);
+        let len = read_u32_le(&mut cursor, "ciphertext length")?;
+        let bytes = read_exact_slice(&mut cursor, len, "ciphertext")?.to_vec();
+        if out.insert(seq, bytes).is_some() {
+            return Err(BridgeError::bad(String::from(
+                "Duplicate name leaf sequence",
+            )));
+        }
+    }
+    if !cursor.is_empty() {
+        return Err(BridgeError::bad(String::from(
+            "Trailing bytes in ciphertexts input",
+        )));
+    }
+    Ok(out)
+}
+
+pub fn parse_blobs_from_cursor(
+    cursor: &mut &[u8],
+    max_total_bytes: usize,
+) -> Result<BTreeMap<Sha256Digest, Vec<u8>>, BridgeError> {
+    let count = read_u32_le(cursor, "blob count")?;
+    if count > MAX_BLOBS_PER_LEAF {
+        return Err(BridgeError::bad(format!(
+            "Companion blob count {count} exceeds {MAX_BLOBS_PER_LEAF}"
+        )));
+    }
+    let mut map = BTreeMap::new();
+    let mut total_bytes = 0_usize;
+    for _ in 0..count {
+        let digest_bytes = read_exact_slice(cursor, 32, "blob digest")?;
+        let digest = Sha256Digest::from_bytes(
+            digest_bytes
+                .try_into()
+                .map_err(|_| BridgeError::bad(String::from("Invalid blob digest length")))?,
+        );
+        let blob_len = read_u32_le(cursor, "blob length")?;
+        total_bytes = total_bytes.checked_add(blob_len).ok_or_else(|| {
+            BridgeError::bad(format!(
+                "companion blobs exceed maximum byte cap ({max_total_bytes} bytes)"
+            ))
+        })?;
+        if total_bytes > max_total_bytes {
+            return Err(BridgeError::bad(format!(
+                "companion blobs exceed maximum byte cap ({max_total_bytes} bytes)"
+            )));
+        }
+        let body = read_exact_slice(cursor, blob_len, "companion blob")?.to_vec();
+        if map.insert(digest, body).is_some() {
+            return Err(BridgeError::bad(String::from(
+                "Duplicate companion blob digest",
+            )));
+        }
+    }
+    Ok(map)
+}
+
+pub fn read_u8(cursor: &mut &[u8], label: &str) -> Result<u8, BridgeError> {
+    let Some((&first, rest)) = cursor.split_first() else {
+        return Err(BridgeError::bad(format!("Truncated binary {label}")));
+    };
+    *cursor = rest;
+    Ok(first)
+}
+
+pub fn read_u32_le(cursor: &mut &[u8], label: &str) -> Result<usize, BridgeError> {
+    let raw = read_exact_slice(cursor, 4, label)?;
+    let arr: [u8; 4] = raw
+        .try_into()
+        .map_err(|_| BridgeError::bad(format!("Truncated binary {label}")))?;
+    let val = u32::from_le_bytes(arr);
+    usize::try_from(val).map_err(|_| BridgeError::bad(format!("{label} exceeds address space")))
+}
+
+pub fn read_u64_le(cursor: &mut &[u8], label: &str) -> Result<u64, BridgeError> {
+    let raw = read_exact_slice(cursor, 8, label)?;
+    let arr: [u8; 8] = raw
+        .try_into()
+        .map_err(|_| BridgeError::bad(format!("Truncated binary {label}")))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+pub fn read_exact_slice<'a>(
+    cursor: &mut &'a [u8],
+    len: usize,
+    label: &str,
+) -> Result<&'a [u8], BridgeError> {
+    if cursor.len() < len {
+        return Err(BridgeError::bad(format!("Truncated binary {label}")));
+    }
+    let (head, tail) = cursor.split_at(len);
+    *cursor = tail;
+    Ok(head)
+}
+
 pub fn parse_blobs_map(blobs_json: &str) -> Result<BTreeMap<Sha256Digest, Vec<u8>>, BridgeError> {
-    let raw_map: BTreeMap<String, String> = deserialize_json(blobs_json)?;
+    let raw_map: BTreeMap<String, String> =
+        deserialize_bounded_json(blobs_json, MAX_BLOBS_JSON_BYTES, "blobs_json")?;
     raw_map
         .into_iter()
         .map(|(digest_hex, body_hex)| {
@@ -166,11 +465,16 @@ pub fn parse_blobs_map(blobs_json: &str) -> Result<BTreeMap<Sha256Digest, Vec<u8
 }
 
 pub fn parse_optional_aux(aux_json: Option<&str>) -> Result<Value, BridgeError> {
-    match aux_json {
-        None => Ok(Value::Null),
-        Some(raw) if raw.trim().is_empty() => Ok(Value::Null),
-        Some(raw) => deserialize_json(raw),
+    let Some(raw) = aux_json else {
+        return Ok(Value::Null);
+    };
+    let value: Value = deserialize_bounded_json(raw, MAX_AUX_JSON_BYTES, "aux_json")?;
+    if value.is_null() {
+        return Err(BridgeError::bad(String::from(
+            "aux_json cannot be empty or null",
+        )));
     }
+    Ok(value)
 }
 
 pub fn parse_epoch_decimal(s: &str) -> Result<Epoch, BridgeError> {
@@ -188,20 +492,34 @@ struct GenesisDto {
     policy: Policy,
     witnesses: WitnessSetPayload,
     transport_mode: TransportMode,
-    #[serde(default)]
     recovery_root_pk: Option<proxeny_core::v2::payloads::HybridPubKey>,
-    #[serde(default)]
     initial_epoch: Option<Epoch>,
-    #[serde(default)]
     directory: Vec<Bn254Scalar>,
-    #[serde(default)]
     bans: Vec<BanEntry>,
     #[serde(default)]
     verifying_key_digests: Option<[Sha256Digest; 3]>,
 }
 
 pub fn parse_genesis_json(json: &str) -> Result<GenesisConfig, BridgeError> {
-    let dto: GenesisDto = deserialize_json(json)?;
+    let raw: Value = deserialize_bounded_json(json, MAX_GENESIS_JSON_BYTES, "genesis JSON")?;
+    let Some(obj) = raw.as_object() else {
+        return Err(BridgeError::bad(String::from(
+            "Expected genesis JSON object",
+        )));
+    };
+    for required in ["recovery_root_pk", "initial_epoch", "directory", "bans"] {
+        if !obj.contains_key(required) {
+            return Err(BridgeError::bad(format!(
+                "Missing required genesis field: {required}"
+            )));
+        }
+    }
+    if obj.get("verifying_key_digests").is_some_and(Value::is_null) {
+        return Err(BridgeError::bad(String::from(
+            "verifying_key_digests cannot be null",
+        )));
+    }
+    let dto: GenesisDto = serde_json::from_value(raw)?;
     Ok(GenesisConfig {
         deployment_id: dto.deployment_id,
         origin: dto.origin,
@@ -223,9 +541,11 @@ pub fn parse_vkeys_json(
     claim_json: &str,
     ban_chunk_json: &str,
 ) -> Result<PreparedV2VerifyingKeys, BridgeError> {
-    let join: Value = deserialize_json(join_json)?;
-    let claim: Value = deserialize_json(claim_json)?;
-    let ban_chunk: Value = deserialize_json(ban_chunk_json)?;
+    let join: Value = deserialize_bounded_json(join_json, MAX_VKEY_JSON_BYTES, "join_gate vkey")?;
+    let claim: Value =
+        deserialize_bounded_json(claim_json, MAX_VKEY_JSON_BYTES, "claim_gate vkey")?;
+    let ban_chunk: Value =
+        deserialize_bounded_json(ban_chunk_json, MAX_VKEY_JSON_BYTES, "ban_chunk_gate vkey")?;
     PreparedV2VerifyingKeys::from_snarkjs_values(&join, &claim, &ban_chunk)
         .map_err(BridgeError::from)
 }
@@ -257,15 +577,64 @@ impl TypeHeadDto {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TypeHeadCamelDto {
+    count: Value,
+    last_seq: Value,
+    chain_hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum PinTypeHeadInput {
+    Tuple([Value; 3]),
+    Camel(TypeHeadCamelDto),
+    Snake(TypeHeadDto),
+}
+
+fn parse_pin_counter(value: &Value, label: &str) -> Result<u64, BridgeError> {
+    match value {
+        Value::String(s) => parse_decimal_u64(s, label),
+        Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| BridgeError::bad(String::from("Expected canonical decimal"))),
+        _ => Err(BridgeError::bad(String::from("Expected canonical decimal"))),
+    }
+}
+
+impl PinTypeHeadInput {
+    fn into_core(self) -> Result<TypeHead, BridgeError> {
+        match self {
+            Self::Tuple([count, last_seq, chain_hash]) => {
+                let hash_str = chain_hash
+                    .as_str()
+                    .ok_or_else(|| BridgeError::bad(String::from("Invalid hex length")))?;
+                Ok(TypeHead {
+                    count: parse_pin_counter(&count, "type head count")?,
+                    last_seq: parse_pin_counter(&last_seq, "type head lastSeq")?,
+                    chain_hash: parse_sha256_hex(hash_str)?,
+                })
+            }
+            Self::Camel(dto) => Ok(TypeHead {
+                count: parse_pin_counter(&dto.count, "type head count")?,
+                last_seq: parse_pin_counter(&dto.last_seq, "type head lastSeq")?,
+                chain_hash: parse_sha256_hex(&dto.chain_hash)?,
+            }),
+            Self::Snake(dto) => dto.into_core(),
+        }
+    }
+}
+
 pub fn type_heads_to_dto(heads: &[TypeHead; 10]) -> Vec<TypeHeadDto> {
     heads.iter().copied().map(TypeHeadDto::from_core).collect()
 }
 
 pub fn parse_type_heads_vec(items: Vec<TypeHeadDto>) -> Result<[TypeHead; 10], BridgeError> {
     if items.len() != 10 {
-        return Err(BridgeError::bad(
-            "Expected exactly 10 type heads".to_owned(),
-        ));
+        return Err(BridgeError::bad(String::from(
+            "Expected exactly 10 type heads",
+        )));
     }
     let mut out = TypeHead::genesis_array();
     for (slot, item) in out.iter_mut().zip(items) {
@@ -274,65 +643,219 @@ pub fn parse_type_heads_vec(items: Vec<TypeHeadDto>) -> Result<[TypeHead; 10], B
     Ok(out)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClientSyncPinDto {
-    pub origin: String,
-    pub coord_pk: Ed25519PubKeyBytes,
-    pub tree_size: String,
-    pub root_hash: Sha256Digest,
-    pub latest_audit_tree_size: String,
-    pub latest_audit_root: Sha256Digest,
-    pub latest_audit_type_heads: Vec<TypeHeadDto>,
-    pub witnesses: WitnessSetPayload,
+fn validate_origin(origin: &str) -> Result<(), BridgeError> {
+    const EMPTY_ROOT_B64: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let probe = format!("{origin}\n0\n{EMPTY_ROOT_B64}\n");
+    CheckpointBody::parse_body(&probe)
+        .map(|_| ())
+        .map_err(BridgeError::from)
 }
 
-impl ClientSyncPinDto {
+fn parse_threshold_k(value: &Value, witness_len: usize) -> Result<u8, BridgeError> {
+    let raw = match value {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => Some(parse_decimal_u64(s, "thresholdK")?),
+        _ => None,
+    }
+    .ok_or_else(|| BridgeError::bad(String::from("Invalid witness threshold")))?;
+    let k = u8::try_from(raw)
+        .map_err(|_| BridgeError::bad(String::from("Invalid witness threshold")))?;
+    if usize::from(k) > witness_len || witness_len > 64 {
+        return Err(BridgeError::bad(String::from("Invalid witness threshold")));
+    }
+    Ok(k)
+}
+
+fn build_witness_set(
+    witnesses: Vec<WitnessEntryDto>,
+    threshold_k: &Value,
+) -> Result<WitnessSetPayload, BridgeError> {
+    let k = parse_threshold_k(threshold_k, witnesses.len())?;
+    let mut seen_names = BTreeSet::new();
+    let mut seen_keys = BTreeSet::new();
+    let mut entries = Vec::with_capacity(witnesses.len());
+    for entry in witnesses {
+        let pub_key = parse_ed25519_pk_hex(&entry.pub_key)?;
+        if !seen_names.insert(entry.name.clone()) || !seen_keys.insert(pub_key) {
+            return Err(BridgeError::bad(String::from("Duplicate witness")));
+        }
+        entries.push(WitnessEntry {
+            name: entry.name,
+            pub_key,
+        });
+    }
+    WitnessSetPayload::new(entries, k).map_err(BridgeError::from)
+}
+
+fn validate_pin_headers(size: u64, heads: &[TypeHead; 10]) -> Result<(), BridgeError> {
+    let mut total = 0_u64;
+    for head in heads {
+        if head.count == 0 {
+            if head.last_seq != u64::MAX || head.chain_hash != Sha256Digest::ZERO {
+                return Err(BridgeError::bad(String::from("Invalid empty type head")));
+            }
+        } else if head.last_seq >= size {
+            return Err(BridgeError::bad(String::from(
+                "Invalid non-empty type head sequence",
+            )));
+        }
+        total = total
+            .checked_add(head.count)
+            .ok_or_else(|| BridgeError::bad(String::from("Invalid pinned audit floor")))?;
+    }
+    if total != size {
+        return Err(BridgeError::bad(String::from(
+            "Type head counts do not sum to logSeq",
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct WitnessEntryDto {
+    pub name: String,
+    #[serde(alias = "pub_key")]
+    pub pub_key: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSyncPinOutDto {
+    pub origin: String,
+    pub coord_pk: String,
+    pub tree_size: String,
+    pub root_hash: String,
+    pub latest_audit_tree_size: String,
+    pub latest_audit_root: String,
+    pub latest_audit_type_heads: Vec<[String; 3]>,
+    pub threshold_k: u8,
+    pub witnesses: Vec<WitnessEntryDto>,
+}
+
+impl ClientSyncPinOutDto {
     #[must_use]
     pub fn from_core(pin: &ClientSyncPin) -> Self {
         Self {
             origin: pin.origin.clone(),
-            coord_pk: pin.coord_pk,
+            coord_pk: pin.coord_pk.to_hex(),
             tree_size: pin.tree_size.to_string(),
-            root_hash: pin.root_hash,
+            root_hash: pin.root_hash.to_hex(),
             latest_audit_tree_size: pin.latest_audit_tree_size.to_string(),
-            latest_audit_root: pin.latest_audit_root,
-            latest_audit_type_heads: type_heads_to_dto(&pin.latest_audit_type_heads),
-            witnesses: pin.witnesses.clone(),
+            latest_audit_root: pin.latest_audit_root.to_hex(),
+            latest_audit_type_heads: pin
+                .latest_audit_type_heads
+                .iter()
+                .map(|h| {
+                    [
+                        h.count.to_string(),
+                        h.last_seq.to_string(),
+                        h.chain_hash.to_hex(),
+                    ]
+                })
+                .collect(),
+            threshold_k: pin.witnesses.threshold_k(),
+            witnesses: pin
+                .witnesses
+                .witnesses()
+                .iter()
+                .map(|w| WitnessEntryDto {
+                    name: w.name.clone(),
+                    pub_key: w.pub_key.to_hex(),
+                })
+                .collect(),
         }
-    }
-
-    pub fn into_core(self) -> Result<ClientSyncPin, BridgeError> {
-        Ok(ClientSyncPin {
-            origin: self.origin,
-            coord_pk: self.coord_pk,
-            tree_size: parse_decimal_u64(&self.tree_size, "pin tree_size")?,
-            root_hash: self.root_hash,
-            latest_audit_tree_size: parse_decimal_u64(
-                &self.latest_audit_tree_size,
-                "pin latest_audit_tree_size",
-            )?,
-            latest_audit_root: self.latest_audit_root,
-            latest_audit_type_heads: parse_type_heads_vec(self.latest_audit_type_heads)?,
-            witnesses: self.witnesses,
-        })
     }
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClientTrustAnchorDto {
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ClientSyncPinInDto {
     origin: String,
-    coord_pk: Ed25519PubKeyBytes,
-    witnesses: WitnessSetPayload,
+    coord_pk: String,
+    tree_size: Value,
+    root_hash: String,
+    latest_audit_tree_size: Value,
+    latest_audit_root: String,
+    latest_audit_type_heads: Vec<PinTypeHeadInput>,
+    threshold_k: Value,
+    witnesses: Vec<WitnessEntryDto>,
+}
+
+pub fn parse_client_sync_pin(json: &str) -> Result<ClientSyncPin, BridgeError> {
+    let dto: ClientSyncPinInDto = deserialize_json(json)?;
+    validate_origin(&dto.origin)?;
+    let tree_size = parse_pin_counter(&dto.tree_size, "treeSize")?;
+    let latest_audit_tree_size =
+        parse_pin_counter(&dto.latest_audit_tree_size, "latestAuditTreeSize")?;
+    if latest_audit_tree_size > tree_size || dto.latest_audit_type_heads.len() != 10 {
+        return Err(BridgeError::bad(String::from("Invalid pinned audit floor")));
+    }
+    let mut latest_audit_type_heads = TypeHead::genesis_array();
+    for (slot, item) in latest_audit_type_heads
+        .iter_mut()
+        .zip(dto.latest_audit_type_heads)
+    {
+        *slot = item.into_core()?;
+    }
+    validate_pin_headers(latest_audit_tree_size, &latest_audit_type_heads)?;
+    Ok(ClientSyncPin {
+        origin: dto.origin,
+        coord_pk: parse_ed25519_pk_hex(&dto.coord_pk)?,
+        tree_size,
+        root_hash: parse_sha256_hex(&dto.root_hash)?,
+        latest_audit_tree_size,
+        latest_audit_root: parse_sha256_hex(&dto.latest_audit_root)?,
+        latest_audit_type_heads,
+        witnesses: build_witness_set(dto.witnesses, &dto.threshold_k)?,
+    })
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientTrustAnchorOutDto {
+    pub origin: String,
+    pub coord_pk: String,
+    pub threshold_k: u8,
+    pub witnesses: Vec<WitnessEntryDto>,
+}
+
+impl ClientTrustAnchorOutDto {
+    #[must_use]
+    pub fn from_core(anchor: &ClientTrustAnchor) -> Self {
+        Self {
+            origin: anchor.origin.clone(),
+            coord_pk: anchor.coord_pk.to_hex(),
+            threshold_k: anchor.witnesses.threshold_k(),
+            witnesses: anchor
+                .witnesses
+                .witnesses()
+                .iter()
+                .map(|w| WitnessEntryDto {
+                    name: w.name.clone(),
+                    pub_key: w.pub_key.to_hex(),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ClientTrustAnchorInDto {
+    origin: String,
+    coord_pk: String,
+    threshold_k: Value,
+    witnesses: Vec<WitnessEntryDto>,
 }
 
 pub fn parse_trust_anchor_json(json: &str) -> Result<ClientTrustAnchor, BridgeError> {
-    let dto: ClientTrustAnchorDto = deserialize_json(json)?;
+    let dto: ClientTrustAnchorInDto = deserialize_json(json)?;
+    validate_origin(&dto.origin)?;
     Ok(ClientTrustAnchor {
         origin: dto.origin,
-        coord_pk: dto.coord_pk,
-        witnesses: dto.witnesses,
+        coord_pk: parse_ed25519_pk_hex(&dto.coord_pk)?,
+        witnesses: build_witness_set(dto.witnesses, &dto.threshold_k)?,
     })
 }
 
@@ -991,6 +1514,7 @@ pub fn verify_checkpoint_to_json(
     coord_pk_hex: &str,
     witnesses_json: &str,
 ) -> Result<String, BridgeError> {
+    check_str_cap(raw_note, MAX_CHECKPOINT_BYTES, "raw_note")?;
     let note = proxeny_core::v2::tlog::parse_signed_note(raw_note)?;
     let coord_pk = parse_ed25519_pk_hex(coord_pk_hex)?;
     let set: WitnessSetPayload = deserialize_json(witnesses_json)?;
@@ -1046,6 +1570,7 @@ struct ClaimSummaryDto {
     persona_pk: String,
     kem_pub_field: Bn254Scalar,
     wrap_owner_pk_e: Option<String>,
+    kem_pub_e: Option<String>,
     ban_entry: BanEntry,
 }
 
@@ -1065,10 +1590,24 @@ struct MigrationSummaryDto {
 }
 
 #[derive(Serialize)]
+struct PendingRecoverySummaryDto {
+    digest: String,
+    seq: String,
+    at: String,
+    next: AdminSetConfig,
+    lock: String,
+}
+
+#[derive(Serialize)]
 struct StateSummaryDto {
     deployment_id: String,
     origin: String,
     coord_checkpoint_pk: String,
+    admin_set: AdminSetConfig,
+    policy: Policy,
+    transport_mode: TransportMode,
+    recovery_root_pk: Option<proxeny_core::v2::payloads::HybridPubKey>,
+    verifying_key_digests: Option<[String; 3]>,
     tree_size: String,
     root_hash: String,
     type_heads: Vec<TypeHeadDto>,
@@ -1080,9 +1619,16 @@ struct StateSummaryDto {
     last_witness_change: Option<String>,
     relay_url: Option<String>,
     gateway_digest: Option<String>,
+    directory: Vec<Bn254Scalar>,
+    global_bans: Vec<BanEntry>,
     ban_count: String,
     moderation_count: String,
     gateway_config_count: String,
+    active_moderators: BTreeMap<String, String>,
+    moderation_log: BTreeMap<String, ModerationPayload>,
+    gateway_configs: BTreeMap<String, GatewayConfigPayload>,
+    sealed_polls: BTreeMap<String, PollSealBlob>,
+    pending_recovery: Option<PendingRecoverySummaryDto>,
     witnesses: WitnessSetPayload,
     migrations: Vec<MigrationSummaryDto>,
     claims: BTreeMap<String, ClaimSummaryDto>,
@@ -1090,8 +1636,8 @@ struct StateSummaryDto {
     epochs: BTreeMap<String, EpochSummaryDto>,
 }
 
-pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeError> {
-    let epochs = state
+fn summarize_epochs(state: &V2ProtocolState) -> BTreeMap<String, EpochSummaryDto> {
+    state
         .epochs()
         .iter()
         .map(|(epoch, rec)| {
@@ -1115,9 +1661,11 @@ pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeEr
                 },
             )
         })
-        .collect();
+        .collect()
+}
 
-    let claims = state
+fn summarize_claims(state: &V2ProtocolState) -> BTreeMap<String, ClaimSummaryDto> {
+    state
         .claims()
         .iter()
         .map(|(seq, claim)| {
@@ -1129,13 +1677,19 @@ pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeEr
                     persona_pk: claim.persona_pk.to_hex(),
                     kem_pub_field: claim.kem_pub_field,
                     wrap_owner_pk_e: claim.wrap_owner_pk_e.map(|pk| pk.to_hex()),
+                    kem_pub_e: claim
+                        .kem_pub_e
+                        .as_ref()
+                        .map(|pk| proxeny_core::v2::tlog::encode_base64(&pk.0[..])),
                     ban_entry: claim.ban_entry,
                 },
             )
         })
-        .collect();
+        .collect()
+}
 
-    let names = state
+fn summarize_names(state: &V2ProtocolState) -> BTreeMap<String, NameSummaryDto> {
+    state
         .names()
         .iter()
         .map(|(seq, name)| {
@@ -1149,8 +1703,10 @@ pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeEr
                 },
             )
         })
-        .collect();
+        .collect()
+}
 
+pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeError> {
     let migrations = state
         .migrations()
         .iter()
@@ -1160,7 +1716,35 @@ pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeEr
             coord_pk: pk.to_hex(),
         })
         .collect();
-
+    let active_moderators = state
+        .active_moderators()
+        .iter()
+        .map(|(pk, bound)| (pk.to_hex(), bound.bound_persona_pk_hash.to_hex()))
+        .collect();
+    let moderation_log = state
+        .moderation_log()
+        .iter()
+        .map(|(seq, payload)| (seq.get().to_string(), payload.clone()))
+        .collect();
+    let gateway_configs = state
+        .gateway_configs_map()
+        .iter()
+        .map(|(seq, cfg)| (seq.get().to_string(), cfg.clone()))
+        .collect();
+    let sealed_polls = state
+        .sealed_polls()
+        .iter()
+        .map(|(id, blob)| (id.to_hex(), blob.clone()))
+        .collect();
+    let pending_recovery = state
+        .pending_recovery()
+        .map(|pending| PendingRecoverySummaryDto {
+            digest: pending.proposal_digest.to_hex(),
+            seq: pending.propose_seq.get().to_string(),
+            at: pending.proposed_at_secs.to_string(),
+            next: pending.admins().clone(),
+            lock: pending.lock_secs().to_string(),
+        });
     let latest_epoch = state
         .epochs()
         .keys()
@@ -1170,6 +1754,13 @@ pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeEr
         deployment_id: state.deployment_id().as_str().to_owned(),
         origin: state.origin().to_owned(),
         coord_checkpoint_pk: state.coord_checkpoint_pk().to_hex(),
+        admin_set: state.admin_set().clone(),
+        policy: state.policy().clone(),
+        transport_mode: state.transport_mode(),
+        recovery_root_pk: state.recovery_root_pk().cloned(),
+        verifying_key_digests: state
+            .verifying_key_digests()
+            .map(|digests| digests.map(|d| d.to_hex())),
         tree_size: state.tree_size().to_string(),
         root_hash: state.root_hash().to_hex(),
         type_heads: type_heads_to_dto(&state.type_heads()),
@@ -1181,14 +1772,21 @@ pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeEr
         last_witness_change: state.last_witness_change().map(|n| n.to_string()),
         relay_url: state.relay_url().map(str::to_owned),
         gateway_digest: state.gateway_digest().map(|d| d.to_hex()),
+        directory: state.directory().to_vec(),
+        global_bans: state.global_bans().to_vec(),
         ban_count: state.global_bans().len().to_string(),
         moderation_count: state.moderation_log().len().to_string(),
         gateway_config_count: state.gateway_configs().count().to_string(),
+        active_moderators,
+        moderation_log,
+        gateway_configs,
+        sealed_polls,
+        pending_recovery,
         witnesses: state.witnesses().clone(),
         migrations,
-        claims,
-        names,
-        epochs,
+        claims: summarize_claims(state),
+        names: summarize_names(state),
+        epochs: summarize_epochs(state),
     };
     serialize_json(&dto)
 }
@@ -1311,6 +1909,7 @@ pub fn pack_padded_bitmap_bucket_json(input_json: &str) -> Result<Vec<u8>, Bridg
 }
 
 pub fn unpack_padded_bitmap_bucket_to_json(bucket: &[u8]) -> Result<String, BridgeError> {
+    check_byte_cap(bucket, MAX_PAGE_BYTES, "bitmap bucket")?;
     let unpacked: PaddedWrapBitmap = unpack_padded_bitmap_bucket(bucket)?;
     serialize_json(&unpacked)
 }
@@ -1328,6 +1927,7 @@ struct PaddedJsonPageDto {
 }
 
 pub fn unpack_padded_json_page_to_json(page: &[u8]) -> Result<String, BridgeError> {
+    check_byte_cap(page, MAX_PAGE_BYTES, "padded JSON page")?;
     let unpacked: PaddedJsonPage<Value> = unpack_padded_json_page(page)?;
     serialize_json(&PaddedJsonPageDto {
         page_index: unpacked.page_index.to_string(),
@@ -1337,6 +1937,7 @@ pub fn unpack_padded_json_page_to_json(page: &[u8]) -> Result<String, BridgeErro
 }
 
 pub fn unpack_padded_wrap_page_to_json(page: &[u8]) -> Result<String, BridgeError> {
+    check_byte_cap(page, MAX_PAGE_BYTES, "padded wrap page")?;
     let unpacked: PaddedWrapPage = unpack_padded_wrap_page(page)?;
     serialize_json(&unpacked)
 }
@@ -1358,6 +1959,7 @@ pub fn canonicalize_json_str(input: &str) -> Result<String, BridgeError> {
 }
 
 pub fn parse_hash_tile_to_json(tile: &[u8]) -> Result<String, BridgeError> {
+    check_byte_cap(tile, MAX_TILE_BYTES, "hash tile")?;
     if tile.is_empty() || !tile.len().is_multiple_of(32) || tile.len() > 256 * 32 {
         return Err(BridgeError::bad("Invalid hash tile length".to_owned()));
     }
@@ -1366,6 +1968,7 @@ pub fn parse_hash_tile_to_json(tile: &[u8]) -> Result<String, BridgeError> {
 }
 
 pub fn parse_signed_note_checked(raw: &str) -> Result<SignedNote, BridgeError> {
+    check_str_cap(raw, MAX_CHECKPOINT_BYTES, "signed note")?;
     proxeny_core::v2::tlog::parse_signed_note(raw).map_err(BridgeError::from)
 }
 

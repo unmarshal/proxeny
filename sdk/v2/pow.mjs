@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
-import { bytes, canonical, deployment, epoch, field, unsigned, U64_MAX } from './types.mjs';
+import { bytes, canonical, deployment, epoch, field, unsigned } from './types.mjs';
+import { wasmSolvePow, wasmVerifyPowSubmission } from './wasm.mjs';
 
 export const MIN_POW_BITS = 18;
 export const MAX_POW_BITS = 24;
@@ -20,7 +21,7 @@ export const PowScope = Object.freeze({
 
 function exactFields(object, keys) {
   if (!object || typeof object !== 'object' || Array.isArray(object)
-      || Object.keys(object).length !== keys.length || !keys.every(k => Object.hasOwn(object, k))) {
+    || Object.keys(object).length !== keys.length || !keys.every(k => Object.hasOwn(object, k))) {
     throw new TypeError('Invalid PoW fields');
   }
 }
@@ -32,7 +33,7 @@ function decimal(text) {
   return BigInt(text);
 }
 
-// Parse the Rust PowSubmission JSON representation once, including for the mining loop.
+// Parse the Rust PowSubmission JSON representation once for the mining loop.
 function parseWork(submission) {
   exactFields(submission, ['deployment_id', 'epoch', 'scope', 'target', 'bits', 'solution_nonce']);
   const { deployment_id, scope, target } = submission;
@@ -49,7 +50,8 @@ function parseWork(submission) {
   }
   const fields = [deployment(deployment_id), String(epoch(decimal(submission.epoch))), scope, String(bucket), binding];
   return {
-    fields, bucket, proof,
+    fields,
+    proof,
     bits: Number(unsigned(decimal(submission.bits), 255n)),
     nonce: unsigned(decimal(submission.solution_nonce)),
   };
@@ -89,32 +91,33 @@ function difficulty(bits) {
 }
 
 export function verifyPowSubmission(submission, expectedDeployment, expectedEpoch, expectedScope, requiredBits, nowSecs) {
-  const work = parseWork(submission);
-  if (difficulty(work.bits) < difficulty(requiredBits)) throw new Error('PoW difficulty below required minimum');
-  if (submission.deployment_id !== deployment(expectedDeployment)) throw new Error('PoW deployment mismatch');
-  if (submission.epoch !== String(epoch(expectedEpoch))) throw new Error('PoW epoch mismatch');
-  if (submission.scope !== expectedScope) throw new Error('PoW scope mismatch');
-
-  const proof = expectedScope === PowScope.ProofSubmit;
-  if (work.proof !== proof) throw new Error('PoW target mismatch');
-  const seconds = BigInt(proof ? PROOF_BUCKET_SECS : WRAP_BUCKET_SECS);
-  const window = proof ? 2n : 5n;
-  const current = unsigned(nowSecs) / seconds;
-  if (work.bucket > current) throw new Error('Future PoW bucket');
-  if (current >= work.bucket + window) throw new Error('Expired PoW bucket');
-  const expiresAt = unsigned((work.bucket + window) * seconds);
-  if (countLeadingZeroBits(workHash(work, work.nonce)) < work.bits) throw new Error('Insufficient PoW');
-  return { pow_id: replayId(work), scope: expectedScope, bits: work.bits, expires_at_secs: expiresAt };
+  if (!submission || typeof submission !== 'object' || Array.isArray(submission)) {
+    throw new TypeError('Invalid PoW fields');
+  }
+  if (!Object.values(PowScope).includes(expectedScope)) {
+    throw new RangeError('Unknown PoW scope');
+  }
+  const bits = difficulty(requiredBits);
+  const res = wasmVerifyPowSubmission(
+    JSON.stringify(submission),
+    deployment(expectedDeployment),
+    String(epoch(expectedEpoch)),
+    JSON.stringify(expectedScope),
+    String(bits),
+    String(unsigned(nowSecs)),
+  );
+  return {
+    pow_id: res.pow_id,
+    scope: res.scope,
+    bits: res.bits,
+    expires_at_secs: BigInt(res.expires_at_secs),
+  };
 }
 
 export function solvePow(submissionTemplate) {
-  const work = parseWork({ solution_nonce: '0', ...submissionTemplate });
+  const candidate = { solution_nonce: '0', ...submissionTemplate };
+  const work = parseWork(candidate);
   difficulty(work.bits);
   if (work.proof !== (submissionTemplate.scope === PowScope.ProofSubmit)) throw new Error('PoW target mismatch');
-  for (let nonce = work.nonce; nonce <= U64_MAX; nonce++) {
-    if (countLeadingZeroBits(workHash(work, nonce)) >= work.bits) {
-      return { ...submissionTemplate, solution_nonce: String(nonce) };
-    }
-  }
-  throw new RangeError('PoW nonce exhausted');
+  return wasmSolvePow(JSON.stringify(candidate));
 }

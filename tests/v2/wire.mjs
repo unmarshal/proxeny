@@ -21,10 +21,10 @@ test('padded content pages enforce wire shape, size, padding and index', () => {
   assert.deepEqual(v.unpackPaddedJsonPage(raw), page);
   assert.throws(() => v.unpackPaddedJsonPage(raw.slice(1)), { message: 'Invalid byte length' });
   assert.throws(() => v.unpackPaddedJsonPage(padded({ ...page, extra: null })),
-    { message: 'Unexpected or missing fields, expected items, page_index, total_pages' });
-  assert.throws(() => v.unpackPaddedJsonPage(padded({ ...page, page_index: '1' })), { message: 'Page index out of range' });
+    { message: 'Invalid bulk page' });
+  assert.throws(() => v.unpackPaddedJsonPage(padded({ ...page, page_index: '1' })), { message: 'Invalid bulk page index' });
   raw[raw.length - 1] = 9;
-  assert.throws(() => v.unpackPaddedJsonPage(raw), { message: 'Noncanonical JSON' });
+  assert.throws(() => v.unpackPaddedJsonPage(raw), { message: 'Noncanonical JSON payload' });
 });
 test('bitmap size, space padding and spare bits', () => {
   const bucket = { epoch: '42', slot_count: '1', bitmap_hex: '01' };
@@ -33,22 +33,22 @@ test('bitmap size, space padding and spare bits', () => {
   const raw = padded(bucket, 2048);
   assert.deepEqual(v.unpackPaddedBitmapBucket(raw), bucket);
   raw[2047] = 10;
-  assert.throws(() => v.unpackPaddedBitmapBucket(raw), { message: 'Noncanonical JSON' });
+  assert.throws(() => v.unpackPaddedBitmapBucket(raw), { message: 'Noncanonical JSON payload' });
 });
 test('wrap envelope validates records on read', () => {
   const record = vectors.blobDigests.wrapRecord.value;
   const page = r => padded({ epoch: record.epoch, page_index: '0', total_pages: '1', records: [r] });
   assert.deepEqual(v.unpackPaddedWrapPage(page(record)).records, [record]);
-  for (const [change, message] of [[{ wrapper_role: 'other' }, 'Unknown wrapper role'],
-    [{ epoch: '1' }, 'Wrap epoch mismatch'], [{ claim_seq: '01' }, 'Expected canonical decimal'],
-    [{ aead_nonce: '' }, 'Invalid hex length'], [{ wrapped_board_key: '' }, 'Invalid hex length'],
-    [{ xwing_ct: '' }, 'Invalid byte length']]) {
+  for (const [change, message] of [[{ wrapper_role: 'other' }, 'Invalid typed payload'],
+    [{ epoch: '1' }, 'Wrap page epoch mismatch'], [{ claim_seq: '01' }, 'Invalid typed payload'],
+    [{ aead_nonce: '' }, 'Invalid typed payload'], [{ wrapped_board_key: '' }, 'Invalid typed payload'],
+    [{ xwing_ct: '' }, 'Invalid typed payload']]) {
     assert.throws(() => v.unpackPaddedWrapPage(page({ ...record, ...change })), { message });
   }
 });
 test('data tile capacity and whole-hash boundaries', () => {
   const raw = v.wireHex(vectors.leaves[0].wire);
-  assert.throws(() => v.parseDataTile(concatBytes(...Array(257).fill(raw))), { message: 'Too many leaves' });
+  assert.throws(() => v.parseDataTile(concatBytes(...Array(257).fill(raw))), { message: 'Too many leaves in data tile' });
   const a = fill(32, 1), b = fill(32, 2);
   assert.deepEqual(v.parseHashTile(concatBytes(a, b)), [a, b]);
   assert.equal(v.parseHashTile(fill(8192, 0)).length, 256);
@@ -68,14 +68,18 @@ test('checkpoint origin, cosignature key ID and duplicate witness', () => {
   const keyId = line.keyId.slice();
   keyId[0] ^= 1;
   assert.throws(() => verify([coordinator, { ...line, keyId }]), { message: 'Insufficient witness cosignatures' });
-  assert.throws(() => verify([coordinator, line, v.signCosignatureV1(witness.name, seed, 101, body)]), { message: 'Duplicate witness cosignature' });
+  assert.throws(() => v.verifyWitnessedCheckpoint({ note: { body: body.formatBody(), signatures: [coordinator, line, v.signCosignatureV1(witness.name, seed, 101, body)] },
+    expectedOrigin: anchor.origin, coordPk: anchor.coordPk, witnesses: [witness], thresholdK: 1 }), { message: 'Duplicate signer in signed note' });
 });
 test('checkpoint verification enforces speccheck at both entry points', () => {
-  for (const name of ['small_order_r_small_order_a', 'noncanonical_r']) {
+  for (const [name, expectedMessage] of [
+    ['small_order_r_small_order_a', 'Invalid Ed25519 public key'],
+    ['noncanonical_r', 'Missing valid Coordinator checkpoint signature'],
+  ]) {
     const vector = vectors.speccheck.find(s => s.name === name);
     const pk = v.wireHex(vector.pubKey);
     const invalid = { name: anchor.origin, keyId: v.ed25519NoteKeyId(anchor.origin, pk), signature: v.wireHex(vector.sig) };
     assert.equal(v.verifyCheckpointEd25519(anchor.origin, pk, body, invalid), false);
-    assert.throws(() => verify([invalid], { coordPk: pk, witnesses: [], thresholdK: 0 }), { message: 'Missing valid Coordinator checkpoint signature' });
+    assert.throws(() => verify([invalid], { coordPk: pk, witnesses: [], thresholdK: 0 }), { message: expectedMessage });
   }
 });

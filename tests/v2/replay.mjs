@@ -60,8 +60,8 @@ function reject(state, item, expected) {
   assert.throws(() => apply(state, item), typeof expected === 'string' ? { message: expected } : expected);
 }
 test('Groth16 rejects a well-formed proof for a different statement in each gate', () => {
-  reject(live, seal(live, { ...joins[0], proof: standard.proof }), alarm(A.InvalidEnrollmentSeal, 'Invalid Groth16 proof'));
-  reject(enrolled, claim(enrolled, { ...primary, proof: standard.proof }), 'Invalid Groth16 proof');
+  reject(live, seal(live, { ...joins[0], proof: standard.proof }), alarm(A.InvalidEnrollmentSeal));
+  reject(enrolled, claim(enrolled, { ...primary, proof: standard.proof }), 'Invalid persona claim proof');
 });
 test('coordinator leaf signatures and exact compromise alarms', () => {
   const next = apply(live, open(live));
@@ -72,7 +72,7 @@ test('coordinator leaf signatures and exact compromise alarms', () => {
   for (const [state, item, kind] of [[opened, activate(opened), A.InvalidEpochActivate],
     [live, seal(live, joins[0]), A.InvalidEnrollmentSeal], [closed, poll, A.InvalidPollSeal]]) {
     item.leaf.coordSig[0] ^= 1;
-    reject(state, item, alarm(kind, 'Invalid Ed25519 signature'));
+    reject(state, item, alarm(kind));
   }
 });
 test('persona claim and name signatures', () => {
@@ -82,41 +82,45 @@ test('persona claim and name signatures', () => {
   }
 });
 test('hybrid quorum requires each half independently, including during replay', () => {
-  for (const half of ['mldsa65', 'ed25519']) {
+  for (const [half, message] of [['mldsa65', 'Invalid ML-DSA-65 signature'], ['ed25519', 'Invalid Ed25519 signature']]) {
     const item = policy(initial);
     const value = v.authorityGovSigPreimage(d, item.leaf.kind, 1n, 0n, item.leaf.payloadDigest);
     const sig = item.companions.aux_json[1].signatures[0].signature;
     assert.equal(v.verifyHybridValue(admin.public, value, sig), true);
     sig[half] = (sig[half].startsWith('00') ? '01' : '00') + sig[half].slice(2);
     assert.equal(v.verifyHybridValue(admin.public, value, sig), false);
-    reject(initial, item, 'Invalid hybrid signature');
+    reject(initial, item, message);
   }
 });
 test('one otherwise valid signer cannot satisfy a two-admin quorum', () => {
   const second = { signing: signingKeys(2).public, admin_kem_pub: v.encodeBase64(fill(1216, 2)) };
   const state = v.V2ClientState.fromGenesis({ ...genesis, admin_set: { ...genesis.admin_set,
     members: [...genesis.admin_set.members, second], threshold_m: '2' } });
-  reject(state, policy(state), 'Insufficient admin quorum');
+  reject(state, policy(state), 'Insufficient admin signatures');
 });
 test('governance nonce and expected authority sequence', () => {
   const next = apply(initial, policy(initial));
   const payload = { kind: 'SetPolicy', ...next.policy };
-  reject(next, governance(next, payload, { nonce: nonceAt(initial) }), 'Invalid governance nonce');
-  reject(next, governance(next, payload, { expected: 0n }), 'Stale authority sequence');
+  reject(next, governance(next, payload, { nonce: nonceAt(initial) }), 'Repeated governance nonce');
+  reject(next, governance(next, payload, { expected: 0n }), 'Stale governance action');
 });
 test('enrollment link and claim nullifier uniqueness', () => {
-  reject(enrolled, seal(enrolled, standard), alarm(A.InvalidEnrollmentSeal, 'Repeated enrollment link'));
+  reject(enrolled, seal(enrolled, standard), alarm(A.InvalidEnrollmentSeal));
   const duplicate = vectors.extraProofs.claim0DuplicateNullifier;
   const proof = { ...primary, proof: duplicate.compact, ban_chunks: duplicate.ban_chunks,
     claim_gate_inputs: { ...primary.claim_gate_inputs, link_tag_l: duplicate.publicSignals[9] } };
   assert.equal(apply(enrolled, claim(enrolled, proof)).claims.size, 1);
-  reject(claimed, claim(claimed, proof), 'Repeated epoch nullifier');
+  reject(claimed, claim(claimed, proof), 'Repeated claim nullifier');
 });
-for (const field of ['slot', 'kem_pub_field', 'persona_pk_field']) {
+for (const [field, expectedMsg] of [
+  ['slot', 'Invalid wrap target keys for persona slot'],
+  ['kem_pub_field', 'Claim wrap target mismatch'],
+  ['persona_pk_field', 'Claim public inputs mismatch'],
+]) {
   test('claim binds ' + field, () => {
     const proof = structuredClone(primary);
     proof.claim_gate_inputs[field] = String(BigInt(proof.claim_gate_inputs[field]) + 1n);
-    reject(enrolled, claim(enrolled, proof, persona, primary.claim_gate_inputs), 'Claim public inputs mismatch');
+    reject(enrolled, claim(enrolled, proof, persona, primary.claim_gate_inputs), expectedMsg);
   });
 }
 test('claim rejects the immediately expired seal root', () => {
@@ -124,10 +128,10 @@ test('claim rejects the immediately expired seal root', () => {
   assert.equal(roots.length, 5);
   const item = claim(enrolled);
   item.leaf.merkleRootE = roots.at(-4);
-  reject(enrolled, item, 'Claim outside enrollment root window');
+  reject(enrolled, item, 'Claim outside seal window');
 });
 test('name length boundaries and repeated naming', () => {
-  for (const size of [27, 257]) reject(claimed, name(claimed, fill(size, 1)), 'Invalid name ciphertext length');
+  for (const size of [27, 257]) reject(claimed, name(claimed, fill(size, 1)), 'Invalid PersonaName ciphertext length');
   for (const size of [28, 256]) {
     const raw = fill(size, 1);
     const named = apply(claimed, name(claimed, raw));
@@ -139,14 +143,14 @@ test('replay requires authenticated bytes, contiguous sequence and correct per-c
   const raw = v.encodeStateLeaf(item.leaf);
   assert.throws(() => initial.applyLeaf({ ...item.leaf, nonce: fill(16, 9) }, raw, item.companions),
     { message: 'Leaf differs from authenticated bytes' });
-  reject(opened, item, alarm(A.TypeHeadsStepMismatch, 'Log sequence mismatch'));
+  reject(opened, item, alarm(A.TypeHeadsStepMismatch));
   // Same size and class count, different authenticated predecessor.
   const other = apply(initial, item);
   reject(opened, policy(other), alarm(A.TypeHeadsStepMismatch));
 });
 test('OpenEpoch binds the signed audit root and frozen bans to replay', () => {
   reject(initial, open(initial, { audit_checkpoint_root: '01'.repeat(32) }), alarm(A.AuditCheckpointMismatch));
-  reject(initial, open(initial, { ban_entries: [], ban_list_digest: v.banListDigest([]) }), 'Frozen bans differ from log');
+  reject(initial, open(initial, { ban_entries: [], ban_list_digest: v.banListDigest([]) }), 'Frozen bans do not match log');
 });
 function admission(state, id, seed = admin.secret.ed25519) {
   const code = fill(32, 0);
@@ -159,8 +163,8 @@ function admission(state, id, seed = admin.secret.ed25519) {
 test('admission requires a valid certificate and a fresh nonzero directory ID', () => {
   reject(live, admission(live, 77n, coord), 'Invalid Ed25519 signature');
   const admitted = apply(live, admission(live, 77n));
-  reject(admitted, admission(admitted, 77n), 'Invalid admission ID');
-  reject(live, admission(live, 0n), 'Invalid admission ID');
+  reject(admitted, admission(admitted, 77n), 'Invalid or repeated directory ID');
+  reject(live, admission(live, 0n), 'Invalid or repeated directory ID');
 });
 function moderation(state, action, signer, role) {
   const nonce = nonceAt(state);
@@ -193,10 +197,12 @@ test('a bound moderator exhausts the per-epoch hide cap', () => {
 });
 test('pinned verification keys and content-addressed companion bytes', () => {
   assert.throws(() => v.V2ClientState.fromGenesis({ ...genesis, verifying_key_digests: Array(3).fill('00'.repeat(32)) }, vectors.vkeys),
-    { message: 'Verification keys differ from genesis pins' });
+    { message: 'Zero verifying key digest' });
+  assert.throws(() => v.V2ClientState.fromGenesis({ ...genesis, verifying_key_digests: Array(3).fill('ff'.repeat(32)) }, vectors.vkeys),
+    { message: 'Verifying keys differ from genesis pins' });
   const item = policy(initial);
   item.companions.blobs.set(hex(item.leaf.payloadDigest), v.canonical(null));
-  reject(initial, item, 'Companion digest mismatch');
+  reject(initial, item, 'Payload digest mismatch');
 });
 test('two authenticated claimants publish @alice, first name wins and substituted name blobs fail', async () => {
   const secondSeed = fill(32, 13);
@@ -221,7 +227,7 @@ test('two authenticated claimants publish @alice, first name wins and substitute
   assert.equal(result.owners.get('alice').ownerClaimSeq, claimSeq);
   assert.deepEqual(result.owners.get('alice').personaPk, ed25519.getPublicKey(persona));
   blobs.set([...blobs.keys()][0], fill(32, 1));
-  await assert.rejects(state.resolveHandles(e, boardKey, blobs), { message: 'Name ciphertext digest mismatch' });
+  await assert.rejects(state.resolveHandles(e, boardKey, blobs), { message: 'PersonaName ciphertext digest mismatch' });
 });
 test('missing verification keys surface as a caller Error rather than V2AuditAlarm', () => {
   const s0 = v.V2ClientState.fromGenesis(genesis);

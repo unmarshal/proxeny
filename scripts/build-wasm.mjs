@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -63,6 +63,61 @@ execFileSync(
   'wasm-bindgen',
   ['--target', 'web', '--out-dir', OUT_DIR, RAW_WASM],
   { cwd: ROOT, stdio: 'inherit' },
+);
+
+const gluePath = join(OUT_DIR, 'proxeny_core_wasm.js');
+const glueSrc = readFileSync(gluePath, 'utf8');
+let finalizerCount = 0;
+const withGenFinalizers = glueSrc.replace(
+  /new FinalizationRegistry\(ptr => wasm\.__wbg_([a-z0-9_]+)\(ptr, 1\)\)/g,
+  (_, fnName) => {
+    finalizerCount += 1;
+    return `__wbg_make_gen_finalization(ptr => wasm.__wbg_${fnName}(ptr, 1))`;
+  },
+);
+if (finalizerCount !== 3) {
+  throw new Error(`Expected 3 wasm-bindgen FinalizationRegistry entries, found ${finalizerCount}`);
+}
+const exportTarget = 'export { initSync, __wbg_init as default };';
+const glueParts = withGenFinalizers.split(exportTarget);
+if (glueParts.length !== 2) {
+  throw new Error(`Expected exact wasm-bindgen export trailer in ${gluePath}`);
+}
+const genFinalizerHeader = `let __wbg_gen = 0;
+function __wbg_make_gen_finalization(freeFn) {
+    if (typeof FinalizationRegistry === 'undefined') {
+        return { register: () => {}, unregister: () => {} };
+    }
+    const reg = new FinalizationRegistry(held => {
+        if (wasm && held.gen === __wbg_gen) {
+            freeFn(held.ptr);
+        }
+    });
+    return {
+        register(target, ptr, token) {
+            reg.register(target, { ptr, gen: __wbg_gen }, token);
+        },
+        unregister(token) {
+            reg.unregister(token);
+        },
+    };
+}
+`;
+writeFileSync(
+  gluePath,
+  `${genFinalizerHeader}${glueParts[0]}function forceInitSync(module) {
+    __wbg_gen += 1;
+    wasm = undefined;
+    wasmInstance = undefined;
+    wasmModule = undefined;
+    __wbg_init_promise = undefined;
+    cachedUint8ArrayMemory0 = null;
+    return initSync(module);
+}
+function currentWasmMemory() {
+    return wasm ? wasm.memory : null;
+}
+export { initSync, forceInitSync, currentWasmMemory, __wbg_init as default };${glueParts[1]}`,
 );
 
 execFileSync(

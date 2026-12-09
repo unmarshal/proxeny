@@ -1,23 +1,37 @@
 #![warn(clippy::pedantic, clippy::nursery)]
 
 mod dto;
+mod projections;
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use dto::{
-    BridgeError, ClientSyncPinDto, canonicalize_json_str, deserialize_json,
-    normalize_or_validate_handle, pack_padded_bitmap_bucket_json, pack_padded_json_page_from_str,
-    pack_padded_wrap_pages_to_vec, parse_blobs_map, parse_decimal_u8, parse_decimal_u16,
-    parse_decimal_u64, parse_ed25519_pk_hex, parse_ed25519_sig_hex, parse_fixed_hex,
-    parse_genesis_json, parse_hash_tile_to_json, parse_hex_digest_list,
+    BridgeError, ClientSyncPinOutDto, MAX_RAW_LEAF_BYTES, MAX_SUFFIX_CHUNK_BYTES, MAX_TILE_BYTES,
+    canonicalize_json_str, check_byte_cap, deserialize_json, normalize_or_validate_handle,
+    pack_padded_bitmap_bucket_json, pack_padded_json_page_from_str, pack_padded_wrap_pages_to_vec,
+    parse_blobs_binary, parse_blobs_map, parse_client_sync_pin, parse_decimal_u8,
+    parse_decimal_u16, parse_decimal_u64, parse_ed25519_pk_hex, parse_ed25519_sig_hex,
+    parse_epoch_decimal, parse_fixed_hex, parse_genesis_json, parse_hash_tile_to_json,
+    parse_hex_digest_list, parse_leaves_batch_binary, parse_name_ciphertexts_binary,
     parse_name_ciphertexts_json, parse_optional_aux, parse_persona_log_keys_json, parse_sha256_hex,
     parse_signed_note_checked, parse_state_leaf_json, parse_trust_anchor_json, parse_vkeys_json,
-    resolved_handles_to_json, serialize_json, state_leaf_to_json, state_summary_to_json,
-    type_heads_to_dto, unpack_padded_bitmap_bucket_to_json, unpack_padded_json_page_to_json,
-    unpack_padded_wrap_page_to_json, verify_checkpoint_to_json, verify_pow_json,
+    read_exact_slice, read_u32_le, resolved_handles_to_json, serialize_json, state_leaf_to_json,
+    state_summary_to_json, type_heads_to_dto, unpack_padded_bitmap_bucket_to_json,
+    unpack_padded_json_page_to_json, unpack_padded_wrap_page_to_json, verify_checkpoint_to_json,
+    verify_pow_json,
+};
+use projections::{
+    admission_roster_to_json, authenticate_checkpoint_head_to_json,
+    bootstrap_checkpoint_authority_to_json, epoch_record_to_json, format_signed_note_from_json,
+    pack_padded_json_page_indexed, parse_checkpoint_body_to_json, parse_client_sync_pin_to_json,
+    parse_signed_note_to_json, pin_from_state_json, read_token_window_to_json,
+    root_with_suffix_to_hex, solve_pow_to_json, step_type_heads_bytes,
+    unpack_padded_wrap_page_envelope_to_json, validate_wrap_record_str, verify_adjacent_step_bytes,
+    verify_checkpoint_ed25519_str, verify_checkpoint_transitions_to_json,
+    verify_cosignature_v1_str,
 };
 use proxeny_core::v2::{
-    audit::{resolve_handles, verify_client_sync_replay},
+    audit::{resolve_handles, resolve_handles_from_board_key, verify_client_sync_replay},
     crypto::{verify_ed25519_strict_bytes, verify_ed25519_strict_value},
     groth16::PreparedV2VerifyingKeys,
     payloads::{HybridPubKey, HybridSignature},
@@ -27,7 +41,8 @@ use proxeny_core::v2::{
         state_leaf_hash,
     },
     tlog::{
-        parse_tile_path as core_parse_tile_path, rfc6962_merkle_root, tile_path as core_tile_path,
+        IncrementalMerkleTree, parse_tile_path as core_parse_tile_path, rfc6962_leaf_hash,
+        rfc6962_merkle_root, tile_path as core_tile_path,
         verify_consistency as core_verify_consistency, verify_inclusion as core_verify_inclusion,
     },
 };
@@ -96,11 +111,58 @@ impl WasmVerifyingKeys {
     }
 }
 
+/// Streaming incremental RFC 6962 suffix root builder cloned from a state's frontier.
+#[wasm_bindgen]
+pub struct WasmSuffixRootBuilder {
+    tree: IncrementalMerkleTree,
+}
+
+impl WasmSuffixRootBuilder {
+    /// Appends length-prefixed raw leaves (`[u32_le len][raw_leaf]*`) into the suffix tree.
+    ///
+    /// # Errors
+    /// Rejects oversized chunks, malformed framing, oversized leaves, or tree capacity overflow.
+    pub fn push_framed_slice(&mut self, framed: &[u8]) -> Result<(), BridgeError> {
+        check_byte_cap(framed, MAX_SUFFIX_CHUNK_BYTES, "suffix chunk")?;
+        let mut cursor = framed;
+        while !cursor.is_empty() {
+            let leaf_len = read_u32_le(&mut cursor, "suffix leaf length")?;
+            if leaf_len > MAX_RAW_LEAF_BYTES {
+                return Err(BridgeError::bad(format!(
+                    "raw_leaf exceeds maximum byte cap ({MAX_RAW_LEAF_BYTES} bytes)"
+                )));
+            }
+            let raw_leaf = read_exact_slice(&mut cursor, leaf_len, "suffix raw_leaf")?;
+            self.tree
+                .push(rfc6962_leaf_hash(raw_leaf))
+                .map_err(BridgeError::from)?;
+        }
+        Ok(())
+    }
+}
+
+#[wasm_bindgen]
+impl WasmSuffixRootBuilder {
+    /// Feeds a binary chunk of `[u32_le len][raw_leaf]*` frames into the Merkle frontier.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn push_leaves_framed(&mut self, framed: &[u8]) -> Result<(), JsError> {
+        self.push_framed_slice(framed).map_err(|e| to_js_err(&e))
+    }
+
+    /// Returns the lowercase 64-hex RFC 6962 root of all leaves pushed so far.
+    #[must_use]
+    pub fn root_hex(&self) -> String {
+        self.tree.root().to_hex()
+    }
+}
+
 /// Opaque verified `V2ProtocolState` handle backed directly by `proxeny_core`.
 #[wasm_bindgen]
 pub struct WasmProtocolState {
     inner: V2ProtocolState,
-    vkeys: Arc<PreparedV2VerifyingKeys>,
+    vkeys: Option<Arc<PreparedV2VerifyingKeys>>,
 }
 
 impl WasmProtocolState {
@@ -117,8 +179,44 @@ impl WasmProtocolState {
         inner.bind_verifying_keys(&vkeys.inner)?;
         Ok(Self {
             inner,
-            vkeys: Arc::clone(&vkeys.inner),
+            vkeys: Some(Arc::clone(&vkeys.inner)),
         })
+    }
+
+    /// Constructs a new protocol state from `GenesisConfig` JSON without binding proof verifying keys yet.
+    ///
+    /// # Errors
+    /// Returns a structured `BridgeError` if the genesis configuration is invalid.
+    pub fn from_genesis_only_str(genesis_json: &str) -> Result<Self, BridgeError> {
+        let genesis = parse_genesis_json(genesis_json)?;
+        let inner = V2ProtocolState::new(genesis)?;
+        Ok(Self { inner, vkeys: None })
+    }
+
+    /// Binds Groth16 verifying keys onto an existing state, verifying against any genesis digest pins.
+    ///
+    /// # Errors
+    /// Returns a structured `BridgeError` if the keys differ from genesis or prior bound keys.
+    pub fn bind_verifying_keys_inner(
+        &mut self,
+        vkeys: &WasmVerifyingKeys,
+    ) -> Result<(), BridgeError> {
+        self.inner.bind_verifying_keys(&vkeys.inner)?;
+        self.vkeys = Some(Arc::clone(&vkeys.inner));
+        Ok(())
+    }
+
+    /// Binds Groth16 verifying keys for replay only when the genesis already carries digest pins.
+    ///
+    /// # Errors
+    /// Rejects unpinned genesis configurations or mismatched keys.
+    pub fn bind_replay_verifying_keys_inner(
+        &mut self,
+        vkeys: &WasmVerifyingKeys,
+    ) -> Result<(), BridgeError> {
+        self.inner.bind_replay_verifying_keys(&vkeys.inner)?;
+        self.vkeys = Some(Arc::clone(&vkeys.inner));
+        Ok(())
     }
 
     /// Applies one serialized state leaf with its companion blobs and detached aux evidence.
@@ -131,15 +229,69 @@ impl WasmProtocolState {
         aux_json: Option<&str>,
         blobs_json: &str,
     ) -> Result<(), BridgeError> {
+        check_byte_cap(raw_leaf, MAX_RAW_LEAF_BYTES, "raw_leaf")?;
         let blobs = parse_blobs_map(blobs_json)?;
         let aux = parse_optional_aux(aux_json)?;
+        let bound_keys = self
+            .vkeys
+            .as_deref()
+            .map(PreparedV2VerifyingKeys::as_v2_keys);
         self.inner.apply_wire(
             raw_leaf,
             &blobs,
             &aux,
             TimeCheck::HistoricalReplay,
-            &self.vkeys.as_v2_keys(),
+            bound_keys.as_ref(),
         )?;
+        Ok(())
+    }
+
+    /// Applies one serialized state leaf with binary-framed companion blobs.
+    ///
+    /// # Errors
+    /// Returns a structured `BridgeError` (`alarm` or `rejected`) without mutating state.
+    pub fn apply_leaf_bin_raw(
+        &mut self,
+        raw_leaf: &[u8],
+        aux_json: Option<&str>,
+        blobs_bin: &[u8],
+    ) -> Result<(), BridgeError> {
+        check_byte_cap(raw_leaf, MAX_RAW_LEAF_BYTES, "raw_leaf")?;
+        let blobs = parse_blobs_binary(blobs_bin)?;
+        let aux = parse_optional_aux(aux_json)?;
+        let bound_keys = self
+            .vkeys
+            .as_deref()
+            .map(PreparedV2VerifyingKeys::as_v2_keys);
+        self.inner.apply_wire(
+            raw_leaf,
+            &blobs,
+            &aux,
+            TimeCheck::HistoricalReplay,
+            bound_keys.as_ref(),
+        )?;
+        Ok(())
+    }
+
+    /// Applies a binary-framed batch of leaves sequentially in place.
+    ///
+    /// # Errors
+    /// Stops at the first invalid leaf (leaving prior leaves applied) and returns `BridgeError`.
+    pub fn apply_leaves_batch_raw(&mut self, batch_bin: &[u8]) -> Result<(), BridgeError> {
+        let items = parse_leaves_batch_binary(batch_bin)?;
+        let bound_keys = self
+            .vkeys
+            .as_deref()
+            .map(PreparedV2VerifyingKeys::as_v2_keys);
+        for (raw_leaf, aux, blobs) in items {
+            self.inner.apply_wire(
+                &raw_leaf,
+                &blobs,
+                &aux,
+                TimeCheck::HistoricalReplay,
+                bound_keys.as_ref(),
+            )?;
+        }
         Ok(())
     }
 
@@ -155,15 +307,14 @@ impl WasmProtocolState {
         now_secs: &str,
         bootstrap_sth: Option<&str>,
     ) -> Result<String, BridgeError> {
-        let pin_dto: ClientSyncPinDto = deserialize_json(pin_json)?;
-        let pin = pin_dto.into_core()?;
+        let pin = parse_client_sync_pin(pin_json)?;
         let note = parse_signed_note_checked(raw_checkpoint)?;
         let anchor = parse_trust_anchor_json(anchor_json)?;
         let now = parse_decimal_u64(now_secs, "now_secs")?;
         let bootstrap = bootstrap_sth.map(parse_signed_note_checked).transpose()?;
         let updated =
             verify_client_sync_replay(&pin, &self.inner, &note, &anchor, now, bootstrap.as_ref())?;
-        serialize_json(&ClientSyncPinDto::from_core(&updated))
+        serialize_json(&ClientSyncPinOutDto::from_core(&updated))
     }
 
     /// Resolves handles across all committed `PersonaName` leaves and zeroizes decrypted key buffers.
@@ -184,6 +335,82 @@ impl WasmProtocolState {
         let resolved = res?;
         resolved_handles_to_json(&resolved)
     }
+
+    /// Resolves handles up to `through_epoch` by unwrapping back-chained epoch keys from `board_key_hex`.
+    ///
+    /// # Errors
+    /// Returns a structured `BridgeError` if epoch/wraps/ciphertexts fail verification.
+    pub fn resolve_handles_from_board_key_str(
+        &self,
+        through_epoch: &str,
+        board_key_hex: &str,
+        name_ciphertexts_json: &str,
+    ) -> Result<String, BridgeError> {
+        let epoch = parse_epoch_decimal(through_epoch)?;
+        let mut board_key = parse_fixed_hex::<32>(board_key_hex, "board_key")?;
+        let ciphertexts = parse_name_ciphertexts_json(name_ciphertexts_json)?;
+        let res = resolve_handles_from_board_key(&self.inner, epoch, &board_key, &ciphertexts);
+        board_key.zeroize();
+        let resolved = res?;
+        resolved_handles_to_json(&resolved)
+    }
+
+    /// Resolves handles from binary-framed `name_ciphertexts_bin` (`[u32 count]([u64 seq][u32 len][bytes])*`).
+    ///
+    /// # Errors
+    /// Returns a structured `BridgeError` if epoch/wraps/ciphertexts fail verification.
+    pub fn resolve_handles_from_board_key_bin_str(
+        &self,
+        through_epoch: &str,
+        board_key_hex: &str,
+        ciphertexts_bin: &[u8],
+    ) -> Result<String, BridgeError> {
+        let epoch = parse_epoch_decimal(through_epoch)?;
+        let mut board_key = parse_fixed_hex::<32>(board_key_hex, "board_key")?;
+        let ciphertexts = parse_name_ciphertexts_binary(ciphertexts_bin)?;
+        let res = resolve_handles_from_board_key(&self.inner, epoch, &board_key, &ciphertexts);
+        board_key.zeroize();
+        let resolved = res?;
+        resolved_handles_to_json(&resolved)
+    }
+
+    /// Verifies that `board_key_hex` commits to `epoch_str` and derives its committed read-token hash.
+    ///
+    /// # Errors
+    /// Returns a structured `BridgeError` on commitment mismatch or invalid epoch.
+    pub fn verify_epoch_board_key_str(
+        &self,
+        epoch_str: &str,
+        board_key_hex: &str,
+    ) -> Result<(), BridgeError> {
+        let epoch = parse_epoch_decimal(epoch_str)?;
+        let mut board_key = parse_fixed_hex::<32>(board_key_hex, "board_key")?;
+        let res = self.inner.verify_epoch_board_key(epoch, &board_key);
+        board_key.zeroize();
+        res.map_err(BridgeError::from)
+    }
+
+    /// Verifies and unwraps all back-chained prior epoch board keys starting from `epoch_str`, zeroizing stack copies.
+    ///
+    /// # Errors
+    /// Returns a structured `BridgeError` if any commitment or back-chain wrap is invalid.
+    pub fn unwrap_backchain_keys_str(
+        &self,
+        epoch_str: &str,
+        board_key_hex: &str,
+    ) -> Result<String, BridgeError> {
+        let epoch = parse_epoch_decimal(epoch_str)?;
+        let mut board_key = parse_fixed_hex::<32>(board_key_hex, "board_key")?;
+        let res = self.inner.unwrap_backchain_board_keys(epoch, &board_key);
+        board_key.zeroize();
+        let unwrapped = res?;
+        let mut dto: BTreeMap<String, String> = BTreeMap::new();
+        for (ep, mut key) in unwrapped {
+            dto.insert(ep.get().to_string(), hex::encode(key));
+            key.zeroize();
+        }
+        serialize_json(&dto)
+    }
 }
 
 #[wasm_bindgen]
@@ -197,12 +424,46 @@ impl WasmProtocolState {
         Self::from_genesis_json_str(genesis_json, vkeys).map_err(|e| to_js_err(&e))
     }
 
-    /// Clones this protocol state into an independent handle sharing the immutable prepared keys.
+    /// Initializes protocol state from a `GenesisConfig` JSON string without verifying keys yet.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn from_genesis_only(genesis_json: &str) -> Result<Self, JsError> {
+        Self::from_genesis_only_str(genesis_json).map_err(|e| to_js_err(&e))
+    }
+
+    /// Binds Groth16 verifying keys onto an already-constructed state handle.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn bind_verifying_keys(&mut self, vkeys: &WasmVerifyingKeys) -> Result<(), JsError> {
+        self.bind_verifying_keys_inner(vkeys)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Binds Groth16 verifying keys only when genesis already carries pinned digests.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn bind_replay_verifying_keys(&mut self, vkeys: &WasmVerifyingKeys) -> Result<(), JsError> {
+        self.bind_replay_verifying_keys_inner(vkeys)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Clones this protocol state into an independent handle sharing immutable history and keys.
     #[must_use]
     pub fn clone_state(&self) -> Self {
         Self {
             inner: self.inner.clone(),
-            vkeys: Arc::clone(&self.vkeys),
+            vkeys: self.vkeys.clone(),
+        }
+    }
+
+    /// Clones this state's compact Merkle frontier for streaming suffix root computation.
+    #[must_use]
+    pub fn suffix_root_builder(&self) -> WasmSuffixRootBuilder {
+        WasmSuffixRootBuilder {
+            tree: self.inner.merkle_frontier(),
         }
     }
 
@@ -224,12 +485,101 @@ impl WasmProtocolState {
             .map_err(|e| to_js_err(&e))
     }
 
+    /// Applies one raw binary state leaf, optional `aux_json`, and binary-framed companion blobs.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "wasm-bindgen requires owned Option<String> across the JS ABI"
+    )]
+    pub fn apply_leaf_bin(
+        &mut self,
+        raw_leaf: &[u8],
+        aux_json: Option<String>,
+        blobs_bin: &[u8],
+    ) -> Result<(), JsError> {
+        self.apply_leaf_bin_raw(raw_leaf, aux_json.as_deref(), blobs_bin)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Applies a binary-framed batch of leaves sequentially in place.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn apply_leaves_batch_bin(&mut self, batch_bin: &[u8]) -> Result<(), JsError> {
+        self.apply_leaves_batch_raw(batch_bin)
+            .map_err(|e| to_js_err(&e))
+    }
+
     /// Serializes a read-only summary snapshot of the current protocol state as JSON.
     ///
     /// # Errors
     /// Throws a JS Error whose message is serialized `BridgeError` JSON.
     pub fn summary_json(&self) -> Result<String, JsError> {
         state_summary_to_json(&self.inner).map_err(|e| to_js_err(&e))
+    }
+
+    /// Derives and serializes the camelCase `ClientSyncPin` snapshot from the current state.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn pin_json(&self) -> Result<String, JsError> {
+        pin_from_state_json(&self.inner).map_err(|e| to_js_err(&e))
+    }
+
+    /// Serializes the full record for `epoch_str` (including admin wraps and member lists).
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn epoch_record_json(&self, epoch_str: &str) -> Result<String, JsError> {
+        epoch_record_to_json(&self.inner, epoch_str).map_err(|e| to_js_err(&e))
+    }
+
+    /// Returns the active 4-epoch read-token hash window starting at `live_epoch`.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn read_token_window_json(&self) -> Result<String, JsError> {
+        read_token_window_to_json(&self.inner).map_err(|e| to_js_err(&e))
+    }
+
+    /// Returns the unrevoked directory member scalar roster for `epoch_str`.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn admission_roster_json(&self, epoch_str: &str) -> Result<String, JsError> {
+        admission_roster_to_json(&self.inner, epoch_str).map_err(|e| to_js_err(&e))
+    }
+
+    /// Predicts the RFC 6962 root hex after appending a JSON array of raw leaf hex strings without mutating state.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn root_with_suffix_hex(&self, raw_leaves_hex_json: &str) -> Result<String, JsError> {
+        root_with_suffix_to_hex(&self.inner, raw_leaves_hex_json).map_err(|e| to_js_err(&e))
+    }
+
+    /// Evaluates public checkpoint-authority bootstrap certificates, returning `"null"` or camelCase `ClientTrustAnchor` JSON.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn bootstrap_checkpoint_authority_json(
+        &self,
+        records_json: &str,
+    ) -> Result<String, JsError> {
+        bootstrap_checkpoint_authority_to_json(&self.inner, records_json).map_err(|e| to_js_err(&e))
+    }
+
+    /// Verifies a contiguous transition window of public trust changes, returning camelCase `ClientTrustAnchor` JSON.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn verify_checkpoint_transitions_json(
+        &self,
+        entries_json: &str,
+    ) -> Result<String, JsError> {
+        verify_checkpoint_transitions_to_json(&self.inner, entries_json).map_err(|e| to_js_err(&e))
     }
 
     /// Computes the RFC 6962 prefix root hex for canonical decimal `size` leaves in the replayed log.
@@ -295,6 +645,60 @@ impl WasmProtocolState {
         self.resolve_handles_str(name_ciphertexts_json, persona_log_keys_json)
             .map_err(|e| to_js_err(&e))
     }
+
+    /// Resolves handles through `through_epoch` by back-chaining epoch keys starting from `board_key_hex`.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn resolve_handles_from_board_key_json(
+        &self,
+        through_epoch: &str,
+        board_key_hex: &str,
+        name_ciphertexts_json: &str,
+    ) -> Result<String, JsError> {
+        self.resolve_handles_from_board_key_str(through_epoch, board_key_hex, name_ciphertexts_json)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Resolves handles through `through_epoch` from binary-framed name ciphertexts.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn resolve_handles_from_board_key_bin(
+        &self,
+        through_epoch: &str,
+        board_key_hex: &str,
+        ciphertexts_bin: &[u8],
+    ) -> Result<String, JsError> {
+        self.resolve_handles_from_board_key_bin_str(through_epoch, board_key_hex, ciphertexts_bin)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Verifies that `board_key_hex` matches the epoch key commitment and read-token hash.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn verify_epoch_board_key(
+        &self,
+        epoch_str: &str,
+        board_key_hex: &str,
+    ) -> Result<(), JsError> {
+        self.verify_epoch_board_key_str(epoch_str, board_key_hex)
+            .map_err(|e| to_js_err(&e))
+    }
+
+    /// Verifies and unwraps all back-chained epoch keys through `epoch_str` as a JSON map of epoch -> key hex.
+    ///
+    /// # Errors
+    /// Throws a JS Error whose message is serialized `BridgeError` JSON.
+    pub fn unwrap_backchain_keys_json(
+        &self,
+        epoch_str: &str,
+        board_key_hex: &str,
+    ) -> Result<String, JsError> {
+        self.unwrap_backchain_keys_str(epoch_str, board_key_hex)
+            .map_err(|e| to_js_err(&e))
+    }
 }
 
 /// Canonicalizes a JSON string according to v2 UTF-8 key-order rules.
@@ -312,6 +716,7 @@ pub fn canonical_json(input: &str) -> Result<String, JsError> {
 /// Throws a JS Error whose message is serialized `BridgeError` JSON.
 #[wasm_bindgen]
 pub fn decode_state_leaf_json(raw: &[u8]) -> Result<String, JsError> {
+    check_byte_cap(raw, MAX_RAW_LEAF_BYTES, "raw_leaf").map_err(|e| to_js_err(&e))?;
     let leaf = decode_state_leaf(raw).map_err(|r| to_js_err(&BridgeError::from(r)))?;
     state_leaf_to_json(&leaf).map_err(|e| to_js_err(&e))
 }
@@ -332,6 +737,7 @@ pub fn encode_state_leaf(leaf_json: &str) -> Result<Vec<u8>, JsError> {
 /// Throws a JS Error whose message is serialized `BridgeError` JSON.
 #[wasm_bindgen]
 pub fn state_leaf_hash_hex(raw: &[u8]) -> Result<String, JsError> {
+    check_byte_cap(raw, MAX_RAW_LEAF_BYTES, "raw_leaf").map_err(|e| to_js_err(&e))?;
     let leaf = decode_state_leaf(raw).map_err(|r| to_js_err(&BridgeError::from(r)))?;
     Ok(state_leaf_hash(&leaf).to_hex())
 }
@@ -357,6 +763,7 @@ pub fn parse_data_tile_json(tile: &[u8]) -> Result<String, JsError> {
         leaf_hash_hex: String,
         leaf: Value,
     }
+    check_byte_cap(tile, MAX_TILE_BYTES, "data tile").map_err(|e| to_js_err(&e))?;
     let leaves = parse_data_tile(tile).map_err(|r| to_js_err(&BridgeError::from(r)))?;
     let mut entries = Vec::with_capacity(leaves.len());
     for leaf in leaves {
@@ -649,6 +1056,151 @@ pub fn validate_handle(input: &str) -> bool {
     normalize_or_validate_handle(input).is_ok()
 }
 
+/// Validates and canonicalizes a serialized camelCase `ClientSyncPin` JSON object.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON if any pin field or floor invariant is invalid.
+#[wasm_bindgen]
+pub fn parse_client_sync_pin_json(raw_json: &str) -> Result<String, JsError> {
+    parse_client_sync_pin_to_json(raw_json).map_err(|e| to_js_err(&e))
+}
+
+/// Validates whether a 64-character lowercase hex string encodes a canonical cofactorless Ed25519 public key.
+#[wasm_bindgen]
+#[must_use]
+pub fn is_valid_ed25519_pubkey(pk_hex: &str) -> bool {
+    parse_ed25519_pk_hex(pk_hex).is_ok()
+}
+
+/// Packs a JSON array into one 512 KiB canonical padded page at explicit decimal `page_index` and `total_pages`.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON.
+#[wasm_bindgen]
+pub fn pack_padded_json_page_indexed_wasm(
+    page_index: &str,
+    total_pages: &str,
+    items_json: &str,
+) -> Result<Vec<u8>, JsError> {
+    pack_padded_json_page_indexed(page_index, total_pages, items_json).map_err(|e| to_js_err(&e))
+}
+
+/// Validates a serialized `WrapRecord` JSON object against the expected decimal `epoch_str`.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON if invalid.
+#[wasm_bindgen]
+pub fn validate_wrap_record_wasm(record_json: &str, epoch_str: &str) -> Result<(), JsError> {
+    validate_wrap_record_str(record_json, epoch_str).map_err(|e| to_js_err(&e))
+}
+
+/// Verifies a single C2SP Ed25519 checkpoint signature line against `body_text` using strict Ed25519.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON if inputs exceed caps or `pk_hex` is invalid.
+#[wasm_bindgen]
+pub fn verify_checkpoint_ed25519_sig(
+    name: &str,
+    pk_hex: &str,
+    body_text: &str,
+    sig_line: &str,
+) -> Result<bool, JsError> {
+    verify_checkpoint_ed25519_str(name, pk_hex, body_text, sig_line).map_err(|e| to_js_err(&e))
+}
+
+/// Verifies a C2SP `cosignature/v1` line, returning its decimal timestamp string or `"null"` if invalid.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON if inputs exceed caps or `pk_hex` is invalid.
+#[wasm_bindgen]
+pub fn verify_cosignature_v1_sig(
+    name: &str,
+    pk_hex: &str,
+    body_text: &str,
+    sig_line: &str,
+) -> Result<String, JsError> {
+    verify_cosignature_v1_str(name, pk_hex, body_text, sig_line)
+        .map(|opt| opt.unwrap_or_else(|| String::from("null")))
+        .map_err(|e| to_js_err(&e))
+}
+
+/// Advances a `[TypeHead; 10]` JSON array across one encoded wire `StateLeaf`.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON.
+#[wasm_bindgen]
+pub fn step_type_heads_json(heads_json: &str, raw_leaf: &[u8]) -> Result<String, JsError> {
+    step_type_heads_bytes(heads_json, raw_leaf).map_err(|e| to_js_err(&e))
+}
+
+/// Verifies adjacent sequence and type-head linkage between two raw encoded state leaves.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON if non-adjacent or invalid.
+#[wasm_bindgen]
+pub fn verify_adjacent_step_wasm(prev_raw: &[u8], next_raw: &[u8]) -> Result<(), JsError> {
+    verify_adjacent_step_bytes(prev_raw, next_raw).map_err(|e| to_js_err(&e))
+}
+
+/// Parses a C2SP signed note into `{ body, signatures: [{ name, key_id_hex, signature_hex }] }` JSON.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON.
+#[wasm_bindgen]
+pub fn parse_signed_note_json(raw_note: &str) -> Result<String, JsError> {
+    parse_signed_note_to_json(raw_note).map_err(|e| to_js_err(&e))
+}
+
+/// Formats and validates a C2SP signed note from `{ body, signatures: [{ name, key_id_hex, signature_hex }] }` JSON.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON.
+#[wasm_bindgen]
+pub fn format_signed_note_wasm(note_json: &str) -> Result<String, JsError> {
+    format_signed_note_from_json(note_json).map_err(|e| to_js_err(&e))
+}
+
+/// Parses a C2SP checkpoint body into `{ origin, tree_size, root_hash }` JSON.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON.
+#[wasm_bindgen]
+pub fn parse_checkpoint_body_json(body: &str) -> Result<String, JsError> {
+    parse_checkpoint_body_to_json(body).map_err(|e| to_js_err(&e))
+}
+
+/// Unpacks a 512 KiB padded wrap page envelope without validating individual records.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON.
+#[wasm_bindgen]
+pub fn unpack_padded_wrap_page_envelope_json(page: &[u8]) -> Result<String, JsError> {
+    unpack_padded_wrap_page_envelope_to_json(page).map_err(|e| to_js_err(&e))
+}
+
+/// Authenticates a signed checkpoint note against the current pin trust anchor and optional migration anchor.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON.
+#[wasm_bindgen]
+pub fn authenticate_checkpoint_head_json(
+    raw_note: &str,
+    current_anchor_json: &str,
+    trusted_anchor_json: &str,
+) -> Result<String, JsError> {
+    authenticate_checkpoint_head_to_json(raw_note, current_anchor_json, trusted_anchor_json)
+        .map_err(|e| to_js_err(&e))
+}
+
+/// Mines a `PoW` solution from a `PowSubmission` JSON template inside WASM.
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON.
+#[wasm_bindgen]
+pub fn solve_pow_wasm(template_json: &str) -> Result<String, JsError> {
+    solve_pow_to_json(template_json).map_err(|e| to_js_err(&e))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -743,7 +1295,17 @@ mod tests {
             let parsed: Value = serde_json::from_str(&err.to_json()).unwrap();
             assert_eq!(parsed["kind"], "alarm");
             assert_eq!(parsed["alarm"], expected_name);
+            assert!(parsed["evidence"].is_object());
         }
+        let poll_err = BridgeError::from(ApplyError::from(AuditAlarm::InvalidPollSeal {
+            log_seq: LogSeq::new(4),
+            poll_id: Sha256Digest::from_bytes([0x11; 32]),
+            epoch: Epoch::new(7).unwrap(),
+        }));
+        let poll_json: Value = serde_json::from_str(&poll_err.to_json()).unwrap();
+        assert_eq!(poll_json["evidence"]["log_seq"], "4");
+        assert_eq!(poll_json["evidence"]["epoch"], "7");
+        assert_eq!(poll_json["evidence"]["poll_id"], "11".repeat(32));
 
         let rej = BridgeError::from(ApplyError::from(Rejection::new(403, "Forbidden action")));
         let parsed: Value = serde_json::from_str(&rej.to_json()).unwrap();
@@ -931,5 +1493,254 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn slice_b_boundary_guards_pins_and_projections() {
+        // Explicit null verifying_key_digests and empty/null aux_json must fail closed.
+        let (wire, vkeys, genesis_str) = load_wire_vectors();
+        let mut null_vk_genesis = wire["replay"]["genesis"].clone();
+        null_vk_genesis["verifying_key_digests"] = Value::Null;
+        assert_eq!(
+            parse_genesis_json(&serde_json::to_string(&null_vk_genesis).unwrap())
+                .err()
+                .unwrap(),
+            BridgeError::bad(String::from("verifying_key_digests cannot be null"))
+        );
+        assert!(parse_optional_aux(Some("")).is_err());
+        assert!(parse_optional_aux(Some("null")).is_err());
+
+        // Byte caps trigger before decoding.
+        let big_leaf = vec![0_u8; MAX_RAW_LEAF_BYTES + 1];
+        let mut state = WasmProtocolState::from_genesis_only_str(&genesis_str).unwrap();
+        assert!(matches!(
+            state.apply_leaf_raw(&big_leaf, None, "{}"),
+            Err(BridgeError::Rejected { status: 400, .. })
+        ));
+        let big_genesis = " ".repeat(dto::MAX_GENESIS_JSON_BYTES + 1);
+        assert!(matches!(
+            parse_genesis_json(&big_genesis),
+            Err(BridgeError::Rejected { status: 400, .. })
+        ));
+
+        // Optional vkeys allow non-proof leaves before bind, then bind once for proof replay.
+        let steps = wire["replay"]["validSteps"].as_array().unwrap();
+        let open_step = &steps[0];
+        let open_wire = hex::decode(open_step["leafWireHex"].as_str().unwrap()).unwrap();
+        let open_aux = serde_json::to_string(&open_step["companions"]["aux_json"]).unwrap();
+        let open_blobs = serde_json::to_string(&open_step["companions"]["blobs"]).unwrap();
+        state
+            .apply_leaf_raw(&open_wire, Some(&open_aux), &open_blobs)
+            .unwrap();
+        state.bind_verifying_keys_inner(&vkeys).unwrap();
+        for step in &steps[1..] {
+            let raw_leaf = hex::decode(step["leafWireHex"].as_str().unwrap()).unwrap();
+            let aux_str = if step["companions"]["aux_json"].is_null() {
+                None
+            } else {
+                Some(serde_json::to_string(&step["companions"]["aux_json"]).unwrap())
+            };
+            let blobs_str = serde_json::to_string(&step["companions"]["blobs"]).unwrap();
+            state
+                .apply_leaf_raw(&raw_leaf, aux_str.as_deref(), &blobs_str)
+                .unwrap();
+        }
+
+        // Projections and camelCase ClientSyncPin validation.
+        let pin_json = pin_from_state_json(&state.inner).unwrap();
+        let pin_val: Value = serde_json::from_str(&pin_json).unwrap();
+        assert!(pin_val.get("coordPk").is_some());
+        assert!(pin_val["latestAuditTypeHeads"].as_array().unwrap()[0].is_array());
+        assert_eq!(parse_client_sync_pin_to_json(&pin_json).unwrap(), pin_json);
+
+        let mut bad_floor = pin_val.clone();
+        bad_floor["latestAuditTreeSize"] = Value::String(String::from("999"));
+        assert_eq!(
+            parse_client_sync_pin(&serde_json::to_string(&bad_floor).unwrap()).unwrap_err(),
+            BridgeError::bad(String::from("Invalid pinned audit floor"))
+        );
+        let mut bad_hex = pin_val.clone();
+        bad_hex["rootHash"] = Value::String(String::from("00"));
+        assert_eq!(
+            parse_client_sync_pin(&serde_json::to_string(&bad_hex).unwrap()).unwrap_err(),
+            BridgeError::bad(String::from("Invalid hex length"))
+        );
+        let mut bad_thresh = pin_val.clone();
+        bad_thresh["thresholdK"] = json!(5);
+        assert_eq!(
+            parse_client_sync_pin(&serde_json::to_string(&bad_thresh).unwrap()).unwrap_err(),
+            BridgeError::bad(String::from("Invalid witness threshold"))
+        );
+        let mut bad_dec = pin_val;
+        bad_dec["treeSize"] = Value::String(String::from("02"));
+        assert_eq!(
+            parse_client_sync_pin(&serde_json::to_string(&bad_dec).unwrap()).unwrap_err(),
+            BridgeError::bad(String::from("Expected canonical decimal"))
+        );
+
+        let summary: Value =
+            serde_json::from_str(&state_summary_to_json(&state.inner).unwrap()).unwrap();
+        let live = summary["live_epoch"].as_str().unwrap();
+        let rec: Value =
+            serde_json::from_str(&epoch_record_to_json(&state.inner, live).unwrap()).unwrap();
+        assert_eq!(rec["lifecycle"], "activated");
+        assert!(!rec["admin_key_wraps"].as_array().unwrap().is_empty());
+        let window: Value =
+            serde_json::from_str(&read_token_window_to_json(&state.inner).unwrap()).unwrap();
+        assert!(!window.as_array().unwrap().is_empty());
+        let roster: Value =
+            serde_json::from_str(&admission_roster_to_json(&state.inner, live).unwrap()).unwrap();
+        assert!(roster.is_array());
+        assert_eq!(
+            root_with_suffix_to_hex(&state.inner, "[]").unwrap(),
+            summary["root_hash"].as_str().unwrap()
+        );
+        let auth: Value = serde_json::from_str(
+            &bootstrap_checkpoint_authority_to_json(&state.inner, "[]").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(auth["origin"], summary["origin"]);
+    }
+
+    #[test]
+    fn binary_framing_streaming_suffix_and_codecs_work_in_pure_rust() {
+        let (wire, vkeys, genesis_str) = load_wire_vectors();
+        let steps = wire["replay"]["validSteps"].as_array().unwrap();
+
+        // Alarm messages are stable human strings (never Debug format with braces).
+        for sample_alarm in [
+            AuditAlarm::TypeHeadsStepMismatch {
+                log_seq: LogSeq::new(3),
+            },
+            AuditAlarm::ConsistencyProofFailed,
+            AuditAlarm::StaleOpenEpochDeadline {
+                epoch: Epoch::new(1).unwrap(),
+                deadline_secs: 5,
+                now_secs: 6,
+            },
+        ] {
+            let err = BridgeError::from(ApplyError::from(sample_alarm));
+            if let BridgeError::Alarm { message, .. } = err {
+                assert!(
+                    !message.contains('{') && !message.contains('}'),
+                    "{message}"
+                );
+            } else {
+                panic!("expected alarm");
+            }
+        }
+
+        // Strict GenesisDto rejects missing required fields even if null/empty previously defaulted.
+        for missing_key in ["recovery_root_pk", "initial_epoch", "directory", "bans"] {
+            let mut stripped = wire["replay"]["genesis"].clone();
+            stripped.as_object_mut().unwrap().remove(missing_key);
+            assert!(
+                parse_genesis_json(&serde_json::to_string(&stripped).unwrap()).is_err(),
+                "expected rejection when {missing_key} is omitted"
+            );
+        }
+
+        // bind_replay_verifying_keys rejects unpinned genesis.
+        let mut unpinned_g = wire["replay"]["genesis"].clone();
+        unpinned_g
+            .as_object_mut()
+            .unwrap()
+            .remove("verifying_key_digests");
+        let mut unpinned =
+            WasmProtocolState::from_genesis_only_str(&serde_json::to_string(&unpinned_g).unwrap())
+                .unwrap();
+        assert_eq!(
+            unpinned
+                .bind_replay_verifying_keys_inner(&vkeys)
+                .unwrap_err(),
+            BridgeError::bad(String::from(
+                "Replay requires independently pinned verification keys"
+            ))
+        );
+
+        // Streaming suffix builder & binary batch apply + binary blob/ciphertext decoders.
+        let mut batch_bin = Vec::new();
+        let step_count = u32::try_from(steps.len()).unwrap();
+        batch_bin.extend_from_slice(&step_count.to_le_bytes());
+        let mut framed_leaves = Vec::new();
+        for step in steps {
+            let raw_leaf = hex::decode(step["leafWireHex"].as_str().unwrap()).unwrap();
+            framed_leaves.extend_from_slice(&u32::try_from(raw_leaf.len()).unwrap().to_le_bytes());
+            framed_leaves.extend_from_slice(&raw_leaf);
+
+            batch_bin.extend_from_slice(&u32::try_from(raw_leaf.len()).unwrap().to_le_bytes());
+            batch_bin.extend_from_slice(&raw_leaf);
+            if step["companions"]["aux_json"].is_null() {
+                batch_bin.push(0);
+            } else {
+                let aux_bytes = serde_json::to_vec(&step["companions"]["aux_json"]).unwrap();
+                batch_bin.push(1);
+                batch_bin.extend_from_slice(&u32::try_from(aux_bytes.len()).unwrap().to_le_bytes());
+                batch_bin.extend_from_slice(&aux_bytes);
+            }
+            let blobs_map: BTreeMap<String, String> =
+                serde_json::from_value(step["companions"]["blobs"].clone()).unwrap();
+            batch_bin.extend_from_slice(&u32::try_from(blobs_map.len()).unwrap().to_le_bytes());
+            for (k, v) in blobs_map {
+                let digest = hex::decode(&k).unwrap();
+                let body = hex::decode(&v).unwrap();
+                batch_bin.extend_from_slice(&digest);
+                batch_bin.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+                batch_bin.extend_from_slice(&body);
+            }
+        }
+        let mut batch_state =
+            WasmProtocolState::from_genesis_json_str(&genesis_str, &vkeys).unwrap();
+        let mut suffix_builder = WasmSuffixRootBuilder {
+            tree: batch_state.inner.merkle_frontier(),
+        };
+        suffix_builder.push_framed_slice(&framed_leaves).unwrap();
+        assert_eq!(
+            suffix_builder.root_hex(),
+            wire["replay"]["expected"]["rootHash"].as_str().unwrap()
+        );
+        batch_state.apply_leaves_batch_raw(&batch_bin).unwrap();
+        assert_eq!(
+            batch_state.inner.root_hash().to_hex(),
+            wire["replay"]["expected"]["rootHash"].as_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn signed_note_envelope_and_binary_rejections_work_in_pure_rust() {
+        // Malformed binary inputs fail closed.
+        assert!(parse_blobs_binary(&[1, 0, 0, 0]).is_err());
+        assert!(parse_leaves_batch_binary(&[0, 0, 0, 0, 99]).is_err());
+        assert!(parse_name_ciphertexts_binary(&[1, 0, 0, 0]).is_err());
+
+        // Signed note, checkpoint body & wrap-page envelope codecs.
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../interop/v2/vectors.json")).unwrap();
+        let note_text = vectors["checkpoint"]["text"].as_str().unwrap();
+        let parsed_note_json = parse_signed_note_to_json(note_text).unwrap();
+        assert_eq!(
+            format_signed_note_from_json(&parsed_note_json).unwrap(),
+            note_text
+        );
+        let parsed_note: Value = serde_json::from_str(&parsed_note_json).unwrap();
+        let body_json: Value = serde_json::from_str(
+            &parse_checkpoint_body_to_json(parsed_note["body"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_json["tree_size"], "10");
+
+        let mut env_page = proxeny_core::v2::payloads::canonical_json_bytes(&json!({
+            "epoch": "42",
+            "page_index": "0",
+            "total_pages": "1",
+            "records": [{"arbitrary": true}],
+        }))
+        .unwrap();
+        env_page.resize(proxeny_core::v2::payloads::WRAP_PAGE_BYTES, b' ');
+        let env_out: Value =
+            serde_json::from_str(&unpack_padded_wrap_page_envelope_to_json(&env_page).unwrap())
+                .unwrap();
+        assert_eq!(env_out["epoch"], "42");
+        assert_eq!(env_out["records"].as_array().unwrap().len(), 1);
     }
 }

@@ -494,20 +494,23 @@ test('WasmProtocolState replays all 10 leaf classes with real Groth16 proofs, ha
     body: preBody.formatBody(),
     signatures: [sdk.signCheckpointEd25519(preSummary.origin, coordSeed, preBody)],
   });
+  const preHeads = JSON.parse(new wasm.WasmProtocolState(JSON.stringify(genesis), vkeys).heads_at_json('0'));
   const genesisPin = JSON.stringify({
     origin: genesis.origin,
-    coord_pk: genesis.coord_checkpoint_pk,
-    tree_size: '0',
-    root_hash: bytesToHex(sdk.EMPTY_TREE_ROOT),
-    latest_audit_tree_size: '0',
-    latest_audit_root: bytesToHex(sdk.EMPTY_TREE_ROOT),
-    latest_audit_type_heads: JSON.parse(new wasm.WasmProtocolState(JSON.stringify(genesis), vkeys).heads_at_json('0')),
-    witnesses: genesis.witnesses,
+    coordPk: genesis.coord_checkpoint_pk,
+    treeSize: '0',
+    rootHash: bytesToHex(sdk.EMPTY_TREE_ROOT),
+    latestAuditTreeSize: '0',
+    latestAuditRoot: bytesToHex(sdk.EMPTY_TREE_ROOT),
+    latestAuditTypeHeads: preHeads.map(h => [h.count, h.last_seq, h.chain_hash]),
+    thresholdK: Number(genesis.witnesses.threshold_k),
+    witnesses: genesis.witnesses.witnesses.map(w => ({ name: w.name, pubKey: w.pub_key })),
   });
   const anchorJson = JSON.stringify({
     origin: genesis.origin,
-    coord_pk: genesis.coord_checkpoint_pk,
-    witnesses: genesis.witnesses,
+    coordPk: genesis.coord_checkpoint_pk,
+    thresholdK: Number(genesis.witnesses.threshold_k),
+    witnesses: genesis.witnesses.witnesses.map(w => ({ name: w.name, pubKey: w.pub_key })),
   });
   const epochKeys = Object.entries(preSummary.epochs);
   const activeDeadline = BigInt(epochKeys.at(-1)[1].next_open_deadline_secs);
@@ -519,10 +522,10 @@ test('WasmProtocolState replays all 10 leaf classes with real Groth16 proofs, ha
     preNote,
   );
   const updatedPin = JSON.parse(updatedPinJson);
-  assert.equal(updatedPin.tree_size, preSummary.tree_size);
-  assert.equal(updatedPin.root_hash, preSummary.root_hash);
+  assert.equal(updatedPin.treeSize, preSummary.tree_size);
+  assert.equal(updatedPin.rootHash, preSummary.root_hash);
 
-  // Stale deadline triggers StaleOpenEpochDeadline alarm.
+  // Stale deadline triggers StaleOpenEpochDeadline alarm with structured evidence.
   const staleErr = captureBridgeError(() =>
     preRotationSnapshot.verify_sync_replay_json(
       updatedPinJson,
@@ -534,8 +537,10 @@ test('WasmProtocolState replays all 10 leaf classes with real Groth16 proofs, ha
   );
   assert.equal(staleErr.kind, 'alarm');
   assert.equal(staleErr.alarm, 'StaleOpenEpochDeadline');
+  assert.equal(staleErr.evidence.deadline_secs, String(activeDeadline));
+  assert.equal(staleErr.evidence.now_secs, String(activeDeadline + 1n));
 
-  // Tampered checkpoint root triggers AuditCheckpointMismatch alarm.
+  // Tampered checkpoint root triggers AuditCheckpointMismatch alarm with structured evidence.
   const badBody = new sdk.CheckpointBody(
     preSummary.origin,
     BigInt(preSummary.tree_size),
@@ -550,13 +555,19 @@ test('WasmProtocolState replays all 10 leaf classes with real Groth16 proofs, ha
   );
   assert.equal(rootMismatchErr.kind, 'alarm');
   assert.equal(rootMismatchErr.alarm, 'AuditCheckpointMismatch');
+  assert.equal(rootMismatchErr.evidence.observed, preSummary.root_hash);
 
   // Wrong trust anchor is rejected (not alarm).
   const badAnchorErr = captureBridgeError(() =>
     preRotationSnapshot.verify_sync_replay_json(
       genesisPin,
       preNote,
-      JSON.stringify({ origin: 'other-origin', coord_pk: coordPkHex, witnesses: genesis.witnesses }),
+      JSON.stringify({
+        origin: 'other-origin',
+        coordPk: coordPkHex,
+        thresholdK: Number(genesis.witnesses.threshold_k),
+        witnesses: genesis.witnesses.witnesses.map(w => ({ name: w.name, pubKey: w.pub_key })),
+      }),
       '5',
       undefined,
     ),
@@ -582,5 +593,109 @@ test('WasmProtocolState replays all 10 leaf classes with real Groth16 proofs, ha
 
   preRotationSnapshot.free();
   state.free();
+  vkeys.free();
+});
+
+test('Slice B WASM caps, null/empty guards, optional vkeys, pins, projections, and crypto helpers', () => {
+  const vkeys = new wasm.WasmVerifyingKeys(
+    JSON.stringify(vectors.vkeys.join_gate),
+    JSON.stringify(vectors.vkeys.claim_gate),
+    JSON.stringify(vectors.vkeys.ban_chunk_gate),
+  );
+  const genesis = wire.replay.genesis;
+
+  // verifying_key_digests: null must be rejected.
+  const nullVkeys = { ...genesis, verifying_key_digests: null };
+  assert.equal(captureBridgeError(() => new wasm.WasmProtocolState(JSON.stringify(nullVkeys), vkeys)).kind, 'rejected');
+  assert.equal(captureBridgeError(() => wasm.WasmProtocolState.from_genesis_only(JSON.stringify(nullVkeys))).kind, 'rejected');
+
+  // Byte caps trigger before decoding.
+  assert.equal(captureBridgeError(() => wasm.decode_state_leaf_json(new Uint8Array(1025))).kind, 'rejected');
+  assert.equal(captureBridgeError(() => wasm.parse_hash_tile_json(new Uint8Array(512 * 1024 + 1))).kind, 'rejected');
+  assert.equal(captureBridgeError(() => wasm.WasmProtocolState.from_genesis_only(' '.repeat(2 * 1024 * 1024 + 1))).kind, 'rejected');
+
+  // from_genesis_only + empty/null aux rejection + bind_verifying_keys
+  const lazyState = wasm.WasmProtocolState.from_genesis_only(JSON.stringify(genesis));
+  const openStep = wire.replay.validSteps[0];
+  const openWire = sdk.wireHex(openStep.leafWireHex);
+  assert.equal(captureBridgeError(() => lazyState.apply_leaf(openWire, '', '{}')).kind, 'rejected');
+  assert.equal(captureBridgeError(() => lazyState.apply_leaf(openWire, 'null', '{}')).kind, 'rejected');
+
+  lazyState.apply_leaf(openWire, JSON.stringify(openStep.companions.aux_json), JSON.stringify(openStep.companions.blobs));
+  // Missing keys reject on first proof leaf before bind_verifying_keys.
+  for (const step of wire.replay.validSteps.slice(1)) {
+    if (step.leafClass === 3) {
+      assert.equal(
+        captureBridgeError(() => lazyState.apply_leaf(sdk.wireHex(step.leafWireHex), undefined, JSON.stringify(step.companions.blobs ?? {}))).kind,
+        'rejected',
+      );
+      break;
+    }
+    const auxStr = step.companions.aux_json == null ? undefined : JSON.stringify(step.companions.aux_json);
+    lazyState.apply_leaf(sdk.wireHex(step.leafWireHex), auxStr, JSON.stringify(step.companions.blobs ?? {}));
+  }
+  lazyState.bind_verifying_keys(vkeys);
+  // Complete replay cleanly after binding.
+  const fullState = wasm.WasmProtocolState.from_genesis_only(JSON.stringify(genesis));
+  fullState.bind_verifying_keys(vkeys);
+  for (const step of wire.replay.validSteps) {
+    const auxStr = step.companions.aux_json == null ? undefined : JSON.stringify(step.companions.aux_json);
+    fullState.apply_leaf(sdk.wireHex(step.leafWireHex), auxStr, JSON.stringify(step.companions.blobs ?? {}));
+  }
+
+  // CamelCase pin_json + parse_client_sync_pin_json
+  const pinStr = fullState.pin_json();
+  const pin = JSON.parse(pinStr);
+  assert.equal(wasm.parse_client_sync_pin_json(pinStr), pinStr);
+  assert.equal(captureBridgeError(() => wasm.parse_client_sync_pin_json(JSON.stringify({ ...pin, latestAuditTreeSize: '9999' }))).message, 'Invalid pinned audit floor');
+  assert.equal(captureBridgeError(() => wasm.parse_client_sync_pin_json(JSON.stringify({ ...pin, rootHash: '00' }))).message, 'Invalid hex length');
+
+  // epoch_record_json, read_token_window_json, admission_roster_json, root_with_suffix_hex
+  const sum = JSON.parse(fullState.summary_json());
+  const epRec = JSON.parse(fullState.epoch_record_json(sum.live_epoch));
+  assert.equal(epRec.lifecycle, 'activated');
+  assert.ok(Array.isArray(epRec.admin_key_wraps) && epRec.admin_key_wraps.length >= 1);
+  assert.ok(typeof epRec.admin_key_wraps[0].public_key === 'string');
+  assert.ok(Array.isArray(JSON.parse(fullState.read_token_window_json())));
+  assert.ok(Array.isArray(JSON.parse(fullState.admission_roster_json(sum.live_epoch))));
+  assert.equal(fullState.root_with_suffix_hex('[]'), sum.root_hash);
+
+  // bootstrap_checkpoint_authority_json & verify_checkpoint_transitions_json
+  const boot = JSON.parse(fullState.bootstrap_checkpoint_authority_json('[]'));
+  assert.equal(boot.origin, sum.origin);
+  assert.equal(captureBridgeError(() => fullState.verify_checkpoint_transitions_json(JSON.stringify([{ raw_leaf_hex: '00' }]))).kind, 'rejected');
+
+  // resolve_handles_from_board_key_json with invalid key rejects cleanly
+  const nameEntries = Object.entries(sum.names);
+  const [nameSeq, nameMeta] = nameEntries[0];
+  const nameStep = wire.replay.validSteps.find(s => s.name === 'persona_name');
+  const ctHex = nameStep.companions.blobs[nameMeta.ciphertext_digest];
+  assert.equal(
+    captureBridgeError(() => fullState.resolve_handles_from_board_key_json(sum.live_epoch, 'aa'.repeat(32), JSON.stringify({ [nameSeq]: ctHex }))).kind,
+    'rejected',
+  );
+
+  // Free helpers: pubkey validation, indexed page pack, wrap validation, checkpoint/cosig verification, step helpers
+  assert.equal(wasm.is_valid_ed25519_pubkey(sum.coord_checkpoint_pk), true);
+  assert.equal(wasm.is_valid_ed25519_pubkey('01'.padEnd(64, '0')), false);
+  const packedPage = wasm.pack_padded_json_page_indexed_wasm('0', '1', '[]');
+  assert.equal(packedPage.length, 512 * 1024);
+  wasm.validate_wrap_record_wasm(JSON.stringify(wire.wrapPages.records[0]), wire.wrapPages.epoch);
+  assert.equal(captureBridgeError(() => wasm.validate_wrap_record_wasm(JSON.stringify(wire.wrapPages.records[0]), '999999')).message, 'Wrap epoch mismatch');
+
+  const bodyLines = vectors.checkpoint.text.slice(0, vectors.checkpoint.text.indexOf('\n\n') + 1);
+  const sigLines = vectors.checkpoint.text.slice(vectors.checkpoint.text.indexOf('\n\n') + 2).trimEnd().split('\n');
+  const coordPkHex = bytesToHex(ed25519.getPublicKey(hexToBytes(vectors.inputs.coordinatorSeed)));
+  const wit1PkHex = bytesToHex(ed25519.getPublicKey(hexToBytes(vectors.inputs.witnessSeed)));
+  assert.equal(wasm.verify_checkpoint_ed25519_sig(vectors.inputs.deployment, coordPkHex, bodyLines, sigLines[0]), true);
+  assert.notEqual(wasm.verify_cosignature_v1_sig('witness.example', wit1PkHex, bodyLines, sigLines[1]), 'null');
+
+  const h0 = fullState.heads_at_json('0');
+  const nextHeads = JSON.parse(wasm.step_type_heads_json(h0, openWire));
+  assert.equal(nextHeads[0].count, '1');
+  wasm.verify_adjacent_step_wasm(openWire, sdk.wireHex(wire.replay.validSteps[1].leafWireHex));
+
+  fullState.free();
+  lazyState.free();
   vkeys.free();
 });

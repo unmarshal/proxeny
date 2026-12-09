@@ -229,7 +229,7 @@ impl V2ProtocolState {
         blobs: &BTreeMap<Sha256Digest, Vec<u8>>,
         aux: &Value,
         time: TimeCheck,
-        keys: &V2VerifyingKeys<'_>,
+        keys: Option<&V2VerifyingKeys<'_>>,
     ) -> Result<(), ApplyError> {
         self.apply_wire_with_poll_history(raw_leaf, blobs, aux, None, time, keys)
     }
@@ -245,7 +245,7 @@ impl V2ProtocolState {
         aux: &Value,
         poll_history_override: Option<&[VoteRecord]>,
         time: TimeCheck,
-        keys: &V2VerifyingKeys<'_>,
+        keys: Option<&V2VerifyingKeys<'_>>,
     ) -> Result<(), ApplyError> {
         let leaf = decode_state_leaf(raw_leaf)?;
         if leaf.header() != &self.next_header() {
@@ -258,7 +258,8 @@ impl V2ProtocolState {
             leaf,
             StateLeaf::EnrollmentSeal { .. } | StateLeaf::PersonaClaim { .. }
         ) {
-            self.check_proof_keys(keys)?;
+            let k = keys.ok_or(Rejection::bad("Missing pinned verification keys"))?;
+            self.check_proof_keys(k)?;
         }
         self.apply_wire_inner(&leaf, blobs, aux, poll_history_override, time, keys)
             .map_err(|err| map_leaf_error(&leaf, err))
@@ -271,19 +272,29 @@ impl V2ProtocolState {
         aux: &Value,
         poll_history_override: Option<&[VoteRecord]>,
         time: TimeCheck,
-        keys: &V2VerifyingKeys<'_>,
+        keys: Option<&V2VerifyingKeys<'_>>,
     ) -> Result<(), ApplyError> {
         match leaf {
             StateLeaf::AuthorityGov { payload_digest, .. } => {
                 let raw = require_verified_blob(blobs, payload_digest)?;
                 governance(aux, |auth| {
-                    self.apply(leaf, LeafEvidence::Governance(raw, auth), time, keys)
+                    self.apply_with_optional_keys(
+                        leaf,
+                        LeafEvidence::Governance(raw, auth),
+                        time,
+                        keys,
+                    )
                 })
             }
             StateLeaf::Moderation { payload_digest, .. } => {
                 let raw = require_verified_blob(blobs, payload_digest)?;
                 moderation(aux, |auth| {
-                    self.apply(leaf, LeafEvidence::Moderation(raw, auth), time, keys)
+                    self.apply_with_optional_keys(
+                        leaf,
+                        LeafEvidence::Moderation(raw, auth),
+                        time,
+                        keys,
+                    )
                 })
             }
             StateLeaf::ModAccept {
@@ -295,7 +306,7 @@ impl V2ProtocolState {
                     .map_err(|_| Rejection::bad("Invalid ModAccept persona evidence"))?;
                 let mod_keys = require_verified_blob(blobs, mod_signing_pks_digest)?;
                 let signatures = require_verified_blob(blobs, mod_sigs_digest)?;
-                self.apply(
+                self.apply_with_optional_keys(
                     leaf,
                     LeafEvidence::ModAccept {
                         persona,
@@ -322,7 +333,7 @@ impl V2ProtocolState {
                         .map_err(|_| Rejection::bad("Invalid poll votes"))?;
                     &decoded
                 };
-                self.apply(
+                self.apply_with_optional_keys(
                     leaf,
                     LeafEvidence::Poll {
                         raw,
@@ -335,31 +346,33 @@ impl V2ProtocolState {
             _ if !aux.is_null() => Err(Rejection::bad("Unexpected detached evidence").into()),
             StateLeaf::Admission { cert_digest, .. } => {
                 let raw = require_verified_blob(blobs, cert_digest)?;
-                self.apply(leaf, LeafEvidence::Admission(raw), time, keys)
+                self.apply_with_optional_keys(leaf, LeafEvidence::Admission(raw), time, keys)
             }
             StateLeaf::EnrollmentSeal { batch_digest, .. } => {
                 let raw = require_verified_blob(blobs, batch_digest)?;
-                self.apply(leaf, LeafEvidence::Enrollment(raw), time, keys)
+                self.apply_with_optional_keys(leaf, LeafEvidence::Enrollment(raw), time, keys)
             }
             StateLeaf::PersonaClaim {
                 claim_proof_digest, ..
             } => {
                 let raw = require_verified_blob(blobs, claim_proof_digest)?;
-                self.apply(leaf, LeafEvidence::Claim(raw), time, keys)
+                self.apply_with_optional_keys(leaf, LeafEvidence::Claim(raw), time, keys)
             }
             StateLeaf::PersonaName {
                 ciphertext_digest, ..
             } => {
                 let raw = require_verified_blob(blobs, ciphertext_digest)?;
-                self.apply(leaf, LeafEvidence::PersonaName(raw), time, keys)
+                self.apply_with_optional_keys(leaf, LeafEvidence::PersonaName(raw), time, keys)
             }
             StateLeaf::GatewayConfig {
                 hpke_config_digest, ..
             } => {
                 let raw = require_verified_blob(blobs, hpke_config_digest)?;
-                self.apply(leaf, LeafEvidence::Gateway(raw), time, keys)
+                self.apply_with_optional_keys(leaf, LeafEvidence::Gateway(raw), time, keys)
             }
-            StateLeaf::EpochActivate { .. } => self.apply(leaf, LeafEvidence::Inline, time, keys),
+            StateLeaf::EpochActivate { .. } => {
+                self.apply_with_optional_keys(leaf, LeafEvidence::Inline, time, keys)
+            }
         }
     }
 }

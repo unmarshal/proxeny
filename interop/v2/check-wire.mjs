@@ -214,7 +214,8 @@ function materializeSpec(spec) {
       err => {
         if (err instanceof TypeError || err instanceof RangeError) return false;
         if (neg.expectedClass === 'Rejected') {
-          return !(err instanceof v.V2AuditAlarm) && new RegExp(neg.expectedMessagePattern, 'i').test(err.message);
+          const pattern = neg.expectedRustMessage ?? neg.expectedMessagePattern;
+          return !(err instanceof v.V2AuditAlarm) && new RegExp(pattern, 'i').test(err.message);
         }
         return err instanceof v.V2AuditAlarm && err.kind === neg.expectedClass;
       },

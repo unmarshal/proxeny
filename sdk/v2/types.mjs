@@ -1,55 +1,62 @@
 import { utf8ToBytes } from '@noble/hashes/utils.js';
+import {
+  wasmCanonicalJson,
+  wasmNormalizeHandle,
+  wasmValidateHandle,
+} from './wasm.mjs';
 
 export const U64_MAX = (1n << 64n) - 1n;
 export const BN254_R = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 
-// --- Wire Primitives & Domain Validation ---
-
-function compareUtf8Keys(a, b) {
-  const left = utf8ToBytes(a);
-  const right = utf8ToBytes(b);
-  const sharedLength = Math.min(left.length, right.length);
-  for (let i = 0; i < sharedLength; i++) {
-    if (left[i] !== right[i]) return left[i] - right[i];
+// Reject JS-only values (NaN, Infinity, unpaired surrogates, getters/classes, >127 nesting) before JSON.stringify.
+export function validateJsonDomain(value, depth = 0) {
+  if (value === null) return;
+  switch (typeof value) {
+    case 'boolean':
+      return;
+    case 'number':
+      if (!Number.isFinite(value)) throw new Error('Nonfinite JSON number');
+      return;
+    case 'string':
+      if (!value.isWellFormed()) throw new Error('Unpaired surrogate in JSON');
+      return;
+    case 'object':
+      if (depth >= 127) throw new Error('JSON container nesting exceeds 127');
+      if (Array.isArray(value)) {
+        for (const item of value) validateJsonDomain(item, depth + 1);
+      } else {
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) {
+          throw new Error('Expected plain JSON object');
+        }
+        for (const [key, item] of Object.entries(value)) {
+          validateJsonDomain(key);
+          validateJsonDomain(item, depth + 1);
+        }
+      }
+      return;
+    default:
+      throw new Error('Expected JSON value');
   }
-  return left.length - right.length;
-}
-
-function sortJsonKeys(value) {
-  if (Array.isArray(value)) return value.map(sortJsonKeys);
-  if (value !== null && typeof value === 'object') {
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype === Object.prototype || prototype === null) {
-      const keys = Object.keys(value).sort(compareUtf8Keys);
-      const sorted = Object.fromEntries(keys.map(key => [key, sortJsonKeys(value[key])]));
-      // JSON.stringify enumerates integer-like keys numerically on ordinary objects.
-      return new Proxy(sorted, { ownKeys: () => keys });
-    }
-  }
-  return value;
 }
 
 export function canonical(value) {
-  return utf8ToBytes(JSON.stringify(sortJsonKeys(value)));
+  validateJsonDomain(value);
+  return utf8ToBytes(wasmCanonicalJson(JSON.stringify(value)));
 }
 
 export function normalizeHandle(raw) {
   if (typeof raw !== 'string') throw new TypeError('Expected a handle string');
-  const trimmed = raw.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/gu, '');
-  // Check ASCII before case folding (e.g. the Kelvin sign folds to ASCII k).
-  if (!/^[A-Za-z0-9][A-Za-z0-9-]{1,22}[A-Za-z0-9]$/u.test(trimmed) || trimmed.includes('--')) {
+  try {
+    return wasmNormalizeHandle(raw);
+  } catch {
     throw new RangeError('Invalid handle');
   }
-  return trimmed.toLowerCase();
 }
 
 export function isValidHandle(raw) {
-  try {
-    normalizeHandle(raw);
-    return true;
-  } catch {
-    return false;
-  }
+  if (typeof raw !== 'string') return false;
+  return wasmValidateHandle(raw);
 }
 
 export function bytes(value, length) {
