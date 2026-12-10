@@ -8,7 +8,6 @@ use light_poseidon::{Poseidon, PoseidonHasher as _};
 use proxeny_core::{
     crypto::{DeploymentId, canonical, digest, hash_value},
     groth16 as semaphore,
-    protocol::validate_proof_statement,
     v2::{
         crypto as c, groth16 as g, payloads as p, pow, state, state_log as log, tlog,
         types::{
@@ -714,27 +713,29 @@ fn semaphore_scalar_adapter() {
     let root = string(&FIXTURE["keys"]["commitmentRoot"]);
     let message = "1234567";
     let scope = "7654321";
-    let statement = validate_proof_statement(p, root, scope, message).unwrap();
+    assert_eq!(string(&p["merkleTreeRoot"]), root);
+    assert_eq!(string(&p["message"]), message);
+    assert_eq!(string(&p["scope"]), scope);
+    let root_fr = semaphore::scalar(root).unwrap();
+    let nullifier = semaphore::scalar(string(&p["nullifier"])).unwrap();
+    let points: [_; 8] = list(&p["points"])
+        .iter()
+        .map(|item| semaphore::coordinate(string(item)).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
     assert!(semaphore::verify(
-        statement.root,
-        statement.nullifier,
-        message,
-        scope,
-        statement.points
+        root_fr, nullifier, message, scope, points
     ));
     assert!(!semaphore::verify(
         Fr::from(0),
-        statement.nullifier,
+        nullifier,
         message,
         scope,
-        statement.points
+        points
     ));
     assert!(!semaphore::verify(
-        statement.root,
-        statement.nullifier,
-        "1234568",
-        scope,
-        statement.points
+        root_fr, nullifier, "1234568", scope, points
     ));
 }
 

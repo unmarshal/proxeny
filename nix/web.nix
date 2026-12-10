@@ -240,21 +240,6 @@ in
           node tests/stewards.test.mjs
           touch "$out"
         '';
-    e2e =
-      pkgs.runCommand "proxeny-e2e"
-        (
-          webInputs
-          // {
-            PROXENY_COORDINATOR_BIN = "${proxeny-coordinator}/bin/proxeny-coordinator";
-            # Darwin sandboxes require an explicit opt-in for loopback listeners.
-            __darwinAllowLocalNetworking = true;
-          }
-        )
-        ''
-          ${prepareWeb}
-          node tests/e2e.mjs
-          touch "$out"
-        '';
     three-service-spec =
       pkgs.runCommand "proxeny-three-service-spec"
         {

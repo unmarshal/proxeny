@@ -41,7 +41,6 @@ e2e:
     just build
     just wasm-build
     node tests/stewards.test.mjs
-    node tests/e2e.mjs
     node tests/v2_sdk.test.mjs
 
 models:

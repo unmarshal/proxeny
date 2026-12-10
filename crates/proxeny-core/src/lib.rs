@@ -1,7 +1,5 @@
 pub mod crypto;
 pub mod groth16;
-pub mod protocol;
-pub mod tree;
 pub mod v2;
 
 #[derive(Debug, PartialEq, Eq)]

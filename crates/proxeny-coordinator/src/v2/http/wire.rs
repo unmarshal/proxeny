@@ -1,11 +1,12 @@
 use super::*;
-use axum::body::to_bytes;
+use axum::{body::to_bytes, http::StatusCode};
 use http_body_util::LengthLimitError;
 use proxeny_core::{
     crypto::{canonical_decimal, unhex},
     v2::pow::{CallerCredential, PowSubmission},
 };
 use std::{error::Error, time::Duration};
+use tokio::task;
 
 const HEADERS: &str = concat!(
     "Content-Type, X-Proxeny-Read-Token, X-Proxeny-PoW, X-Proxeny-Deployment, ",
@@ -218,6 +219,42 @@ pub(super) async fn secure(
     response
 }
 
+fn with_security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    response
+}
+
+pub(super) fn json_response(status: u16, value: &Value) -> Response {
+    let response = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(Body::from(value.to_string()))
+        .expect("static JSON response headers");
+    with_security_headers(response)
+}
+
+pub(super) async fn blocking_response(
+    work: impl FnOnce() -> Response + Send + 'static,
+) -> Response {
+    // Store locks, SQLite and proof verification must stay off the async workers.
+    match task::spawn_blocking(work).await {
+        Ok(response) => response,
+        Err(err) => {
+            eprintln!("Coordinator blocking worker failed: {err:#}");
+            json_response(
+                StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                &json!({"error": "Internal service error"}),
+            )
+        }
+    }
+}
+
 pub(super) fn fail(code: u16, msg: &'static str) -> ServiceError {
     Rejection::new(code, msg).into()
 }
@@ -230,7 +267,7 @@ pub(super) fn error(err: &ServiceError) -> Response {
         ServiceError::RateLimited { .. } => "Rate limited",
         _ => "Internal service error",
     };
-    let mut r = crate::transport::json_response(err.status(), &json!({"error":msg}));
+    let mut r = json_response(err.status(), &json!({"error":msg}));
     if let ServiceError::RateLimited { retry_after_secs } = err {
         r.headers_mut()
             .insert(header::RETRY_AFTER, (*retry_after_secs).into());
@@ -239,7 +276,7 @@ pub(super) fn error(err: &ServiceError) -> Response {
 }
 
 pub(super) fn json_reply(v: &Value) -> Response {
-    crate::transport::json_response(200, v)
+    json_response(200, v)
 }
 
 pub(super) fn ok() -> Response {

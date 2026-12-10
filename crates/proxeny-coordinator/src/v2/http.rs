@@ -21,7 +21,7 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::{RawPathParams, Request, State, rejection::RawPathParamsRejection},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{MethodRouter, any},
@@ -231,7 +231,7 @@ fn endpoint(input: Input, target: Target) -> MethodRouter<Tenants> {
                     Ok(call) => call,
                     Err(e) => return error(&e),
                 };
-                crate::transport::blocking_response(move || {
+                wire::blocking_response(move || {
                     target
                         .dispatch(&tenants, &call)
                         .unwrap_or_else(|e| error(&e))

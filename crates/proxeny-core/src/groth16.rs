@@ -61,18 +61,31 @@ use std::sync::OnceLock;
 use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
 use ark_ff::{AdditiveGroup, BigInt, BigInteger, PrimeField};
 use ark_groth16::{Groth16, PreparedVerifyingKey, Proof, VerifyingKey, prepare_verifying_key};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tiny_keccak::{Hasher, Keccak};
 
-use super::{crypto::decimal_less_than, tree::FIELD};
+use super::crypto::{canonical, decimal_less_than};
 
 pub const DEPTH: i64 = 16;
+pub const SCALAR_FIELD: &str =
+    "21888242871839275222246405745257275088548364400416034343698204186575808495617";
 const BASE_FIELD: &str =
     "21888242871839275222246405745257275088696311157297823662689037894645226208583";
 const UINT256_LIMIT: &str =
     "115792089237316195423570985008687907853269984665640564039457584007913129639936";
 
+pub fn signal(value: &Value) -> String {
+    let bytes = Sha256::digest(canonical(value));
+    let mut limbs = [0u64; 4];
+    for (limb, chunk) in limbs.iter_mut().zip(bytes.rchunks_exact(8)) {
+        *limb = u64::from_be_bytes(chunk.try_into().expect("eight-byte limb"));
+    }
+    BigInt::new(limbs).to_string()
+}
+
 pub fn scalar(value: &str) -> Option<Fr> {
-    decimal_less_than(value, FIELD)
+    decimal_less_than(value, SCALAR_FIELD)
         .then(|| value.parse().ok())
         .flatten()
 }
@@ -159,59 +172,41 @@ pub fn verify(root: Fr, nullifier: Fr, message: &str, scope: &str, points: [Fq; 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::validate_proof_statement;
-    use serde_json::Value;
 
     #[test]
     fn verifies_real_semaphore_proof_and_binds_each_signal() {
         let fixture: Value =
             serde_json::from_str(include_str!("../fixtures/semaphore-16.json")).unwrap();
         let proof = &fixture["proof"];
-        let root = proof["merkleTreeRoot"].as_str().unwrap();
+        let root = scalar(proof["merkleTreeRoot"].as_str().unwrap()).unwrap();
+        let nullifier = scalar(proof["nullifier"].as_str().unwrap()).unwrap();
         let message = proof["message"].as_str().unwrap();
         let scope = proof["scope"].as_str().unwrap();
-        let stmt = validate_proof_statement(proof, root, scope, message).unwrap();
-        assert!(verify(
-            stmt.root,
-            stmt.nullifier,
-            message,
-            scope,
-            stmt.points
-        ));
-        assert!(!verify(
-            Fr::ZERO,
-            stmt.nullifier,
-            message,
-            scope,
-            stmt.points
-        ));
-        assert!(!verify(
-            Fr::from(1),
-            stmt.nullifier,
-            message,
-            scope,
-            stmt.points
-        ));
-        assert!(!verify(stmt.root, Fr::from(1), message, scope, stmt.points));
-        assert!(!verify(stmt.root, stmt.nullifier, "1", scope, stmt.points));
-        assert!(!verify(
-            stmt.root,
-            stmt.nullifier,
-            message,
-            "1",
-            stmt.points
-        ));
-        let mut reversed = stmt.points;
+        let points: [Fq; 8] = proof["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| coordinate(item.as_str().unwrap()).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(verify(root, nullifier, message, scope, points));
+        assert!(!verify(Fr::ZERO, nullifier, message, scope, points));
+        assert!(!verify(Fr::from(1), nullifier, message, scope, points));
+        assert!(!verify(root, Fr::from(1), message, scope, points));
+        assert!(!verify(root, nullifier, "1", scope, points));
+        assert!(!verify(root, nullifier, message, "1", points));
+        let mut reversed = points;
         reversed.swap(2, 3);
-        assert!(!verify(stmt.root, stmt.nullifier, message, scope, reversed));
+        assert!(!verify(root, nullifier, message, scope, reversed));
     }
 
     #[test]
     fn rejects_noncanonical_fields_and_signal_overflow() {
         assert!(scalar("00").is_none());
-        assert!(scalar(FIELD).is_none());
+        assert!(scalar(SCALAR_FIELD).is_none());
         assert!(coordinate(BASE_FIELD).is_none());
-        assert!(coordinate(FIELD).is_some());
+        assert!(coordinate(SCALAR_FIELD).is_some());
         assert!(signal_hash(UINT256_LIMIT).is_none());
         assert!(signal_hash("-1").is_none());
     }

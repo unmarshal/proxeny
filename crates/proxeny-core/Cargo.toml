@@ -6,9 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["v1-rsa", "parallel"]
+default = ["parallel"]
 parallel = ["ark-groth16/parallel"]
-v1-rsa = ["dep:ring"]
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
@@ -23,7 +22,6 @@ hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
 light-poseidon = "=0.3.0"
-ring = { version = "0.17", optional = true }
 ryu = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "=1.0.145", features = ["float_roundtrip", "preserve_order"] }

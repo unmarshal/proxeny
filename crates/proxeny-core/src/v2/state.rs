@@ -2568,7 +2568,7 @@ pub fn migration_origin_preimage(governance_value: &Value, origin: &str) -> Valu
 #[must_use]
 pub fn poll_vote_statement(d: &DeploymentId, vote: &VoteRecord) -> (String, String) {
     let epoch = vote.epoch.get().to_string();
-    let message = crate::protocol::signal(&json!([
+    let message = crate::groth16::signal(&json!([
         "proxeny-vote-msg-v2",
         d.as_str(),
         epoch,
@@ -2576,7 +2576,7 @@ pub fn poll_vote_statement(d: &DeploymentId, vote: &VoteRecord) -> (String, Stri
         tlog::encode_base64(&vote.encrypted_choice)
     ]));
     let scope =
-        crate::protocol::signal(&json!(["proxeny-poll-v2", d.as_str(), epoch, vote.poll_id]));
+        crate::groth16::signal(&json!(["proxeny-poll-v2", d.as_str(), epoch, vote.poll_id]));
     (message, scope)
 }
 

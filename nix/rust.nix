@@ -30,28 +30,11 @@ let
           || relative == "interop/v2/vectors.json"
           || relative == "interop/v2/wire-vectors.json"
           || relative == "interop/v2/parity-corpus.json";
-        schema =
-          lib.hasPrefix "crates/proxeny-coordinator/src/storage/" relative
-          || lib.hasPrefix "crates/proxeny-coordinator/src/v2/storage/" relative;
-        spec = builtins.elem relative [
-          "specs/BoardComments.tla"
-          "specs/BoardEdits.tla"
-          "specs/Enrollment.tla"
-          "specs/Personas.tla"
-          "specs/TraceBoardComments.cfg"
-          "specs/TraceBoardComments.tla"
-          "specs/TraceBoardEdits.cfg"
-          "specs/TraceBoardEdits.tla"
-          "specs/TraceEnrollment.cfg"
-          "specs/TraceEnrollment.tla"
-          "specs/TracePersonas.cfg"
-          "specs/TracePersonas.tla"
-        ];
+        schema = lib.hasPrefix "crates/proxeny-coordinator/src/v2/storage/" relative;
       in
       (craneLib.filterCargoSources path type)
       || (fixture && lib.hasSuffix ".json" relative)
-      || (schema && lib.hasSuffix ".sql" relative)
-      || spec;
+      || (schema && lib.hasSuffix ".sql" relative);
     name = "proxeny-source";
   };
 
@@ -277,9 +260,6 @@ in
       commonArgs
       // {
         inherit cargoArtifacts;
-        nativeBuildInputs = [ pkgs.tlaplus ];
-        # TLC opens a loopback RMI listener when running real trace validation in cargo test.
-        __darwinAllowLocalNetworking = true;
         cargoTestExtraArgs = "--workspace --no-fail-fast";
       }
     );

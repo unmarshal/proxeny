@@ -33,7 +33,7 @@ jobs:
         env:
           PROXENY_SKIP_LOCAL_CIRCUITS: "1"
         run: nix develop --command just mutate
-      - name: Build and run steward & Playwright end-to-end tests
+      - name: Build and run steward Playwright tests
         # tests/v2_sdk.test.mjs requires local/published v2 circuits (circuits/build).
         run: |
           nix develop --command bash -lc '
@@ -43,7 +43,6 @@ jobs:
             test -n "$CHROME_BIN"
             PROXENY_PLAYWRIGHT_MODULE="$PW_MOD" PROXENY_CHROMIUM_BIN="$CHROME_BIN" just build
             PROXENY_PLAYWRIGHT_MODULE="$PW_MOD" PROXENY_CHROMIUM_BIN="$CHROME_BIN" node tests/stewards.test.mjs
-            PROXENY_PLAYWRIGHT_MODULE="$PW_MOD" PROXENY_CHROMIUM_BIN="$CHROME_BIN" node tests/e2e.mjs
           '
       - name: Run Nix flake checks
         run: nix flake check -L

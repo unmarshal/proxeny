@@ -5,7 +5,7 @@ use super::crypto::{ban_sentinel, is_valid_v2_ed25519_point};
 use crate::{
     Rejection,
     crypto::{decimal_less_than, unhex},
-    tree::FIELD,
+    groth16::SCALAR_FIELD as FIELD,
 };
 
 const BN254_R: [u8; 32] = [
@@ -342,7 +342,7 @@ mod tests {
         AdmitKind, AuthSeq, AuthorityGovKind, BN254_R, BanEntry, Bn254Scalar, Ed25519PubKeyBytes,
         Ed25519SigBytes, Epoch, LogSeq, ModerationKind, PersonaSlot, Sha256Digest, StateLeafClass,
     };
-    use crate::tree::FIELD;
+    use crate::groth16::SCALAR_FIELD as FIELD;
 
     #[test]
     fn handle_normalization_and_boundaries() {

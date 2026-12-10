@@ -1,7 +1,7 @@
 use super::*;
 use gate::Gate;
 use proxeny_core::{
-    protocol::signal,
+    groth16::signal,
     v2::{
         crypto::{self, verify_ed25519_strict_value},
         groth16::V2Groth16Proof,

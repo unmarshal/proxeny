@@ -7,9 +7,6 @@ use sha2::{Digest, Sha256};
 
 use super::Rejection;
 
-pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-pub const RSA_BYTES: usize = 384;
-pub const RSA_SUITE: &str = "RSABSSA-SHA384-PSS-Deterministic";
 pub const MLDSA65_SEED_BYTES: usize = 32;
 pub const MLDSA65_PUBLIC_KEY_BYTES: usize = ml_dsa_65::PK_LEN;
 pub const MLDSA65_SIGNATURE_BYTES: usize = ml_dsa_65::SIG_LEN;
@@ -184,32 +181,8 @@ impl DeploymentId {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Ed25519PubKey(String);
-
-impl std::str::FromStr for Ed25519PubKey {
-    type Err = Rejection;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if !valid_public_key(value) {
-            return Err(Rejection::bad("Invalid steward admin public key"));
-        }
-        Ok(Self(value.to_owned()))
-    }
-}
-
-impl Ed25519PubKey {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 pub fn valid_deployment(value: &str) -> bool {
     (1..=128).contains(&value.len()) && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
-}
-
-pub fn valid_epoch(epoch: i64) -> bool {
-    (1..=MAX_SAFE_INTEGER).contains(&epoch)
 }
 
 fn strict_point(bytes: [u8; 32]) -> bool {
@@ -341,55 +314,6 @@ pub(crate) fn mldsa65_verify_bytes(key: &str, message: &[u8], signature: &str) -
     public.verify(message, &signature, b"")
 }
 
-pub struct EpochKey {
-    spki: String,
-    pub key_id: String,
-    #[cfg_attr(not(feature = "v1-rsa"), allow(dead_code))]
-    pkcs1: Vec<u8>,
-}
-
-pub fn parse_epoch_key(spki: &str) -> Result<EpochKey, Rejection> {
-    let invalid = Rejection::bad("Expected a canonical 3072-bit RSA SPKI");
-    let Some(der) = unhex::<422>(spki) else {
-        return Err(invalid);
-    };
-    // The fixed-length DER for rsaEncryption with NULL parameters, an initial
-    // modulus sign byte, and exponent 65537 has only 384 variable bytes.
-    let prefix = hex::decode("308201a2300d06092a864886f70d01010105000382018f003082018a0282018100")
-        .expect("fixed SPKI prefix");
-    if !der.starts_with(&prefix) {
-        return Err(invalid);
-    }
-    if !der.ends_with(&[2, 3, 1, 0, 1]) {
-        return Err(invalid);
-    }
-    if der[prefix.len()] < 0x80 {
-        return Err(invalid);
-    }
-    Ok(EpochKey {
-        spki: spki.to_owned(),
-        key_id: digest(&der),
-        pkcs1: der[24..].to_vec(),
-    })
-}
-
-impl EpochKey {
-    pub fn spki(&self) -> &str {
-        &self.spki
-    }
-
-    #[cfg(feature = "v1-rsa")]
-    pub fn verify_renewal(&self, message: &[u8; 32], signature: &[u8; RSA_BYTES]) -> bool {
-        // Ring's PSS verifier requires the salt length to equal the SHA-384 digest length.
-        ring::signature::UnparsedPublicKey::new(
-            &ring::signature::RSA_PSS_2048_8192_SHA384,
-            &self.pkcs1,
-        )
-        .verify(message, signature)
-        .is_ok()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,23 +357,6 @@ mod tests {
         assert!(!valid_public_key(
             "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
         ));
-    }
-
-    #[cfg(feature = "v1-rsa")]
-    #[test]
-    fn verifies_rfc9474_blind_signature_and_exact_salt_length() {
-        let fixture: Value =
-            serde_json::from_str(include_str!("../fixtures/rsa-pss.json")).unwrap();
-        let spki = fixture["spki"].as_str().unwrap();
-        let key = parse_epoch_key(spki).unwrap();
-        assert_eq!(key.key_id, fixture["key_id"]);
-        let decode = |name: &str| unhex::<RSA_BYTES>(fixture[name].as_str().unwrap()).unwrap();
-        let message = unhex(fixture["message"].as_str().unwrap()).unwrap();
-        assert!(key.verify_renewal(&message, &decode("signature")));
-        assert!(!key.verify_renewal(&message, &decode("wrong_salt")));
-        assert!(!key.verify_renewal(&[0u8; 32], &decode("signature")));
-        assert!(parse_epoch_key(&format!("{spki}00")).is_err());
-        assert!(parse_epoch_key(&format!("{}000003", &spki[..spki.len() - 6])).is_err());
     }
 
     #[test]
