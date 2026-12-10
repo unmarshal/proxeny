@@ -2,7 +2,7 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { deriveEpochKemKeypair, deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
-import { BoardContentKind } from './board.mjs';
+import { BoardContentKind, deriveAnonEditKeypair, deriveAnonReplyKemKeypair } from './board.mjs';
 import { PostingPolicy } from './community_settings.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import {
@@ -206,6 +206,7 @@ export function mountJobsController({
         ]);
 
         const epochOwnListingIds = new Set();
+        const epochOwnAnonListingIds = new Set();
         for (const rawItem of rawBoard) {
           const opened = await openAndVerifyJobListing({
             rawItem,
@@ -217,20 +218,44 @@ export function mountJobsController({
           });
           if (opened.ok) {
             allListings.push(opened.item);
-            if (opened.item.op === JobsOp.CreateListing && ownPks.has(opened.item.authorPkHex)) {
-              epochOwnListingIds.add(opened.item.objectId);
+            if (opened.item.op === JobsOp.CreateListing) {
+              if (opened.item.anonEditPkHex) {
+                const derived = deriveAnonEditKeypair({
+                  entropy,
+                  deploymentId: ctx.config.deploymentId,
+                  epoch: ep,
+                  objectId: opened.item.objectId,
+                });
+                if (derived.publicKeyHex === opened.item.anonEditPkHex) {
+                  epochOwnAnonListingIds.add(opened.item.objectId);
+                }
+              } else if (ownPks.has(opened.item.authorPkHex)) {
+                epochOwnListingIds.add(opened.item.objectId);
+              }
             }
           }
         }
 
-        if (epochOwnListingIds.size > 0 && rawResponses.length > 0) {
-          const kemKeypair = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep);
+        if ((epochOwnListingIds.size > 0 || epochOwnAnonListingIds.size > 0) && rawResponses.length > 0) {
+          const kemKeypair = epochOwnListingIds.size > 0 ? deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep) : null;
           for (const rawResp of rawResponses) {
             const targetId = typeof rawResp?.target_hash === 'string' ? rawResp.target_hash.toLowerCase() : '';
-            if (!epochOwnListingIds.has(targetId)) continue;
+            let recipientSecretKey = null;
+            if (epochOwnAnonListingIds.has(targetId)) {
+              recipientSecretKey = deriveAnonReplyKemKeypair({
+                entropy,
+                deploymentId: ctx.config.deploymentId,
+                epoch: ep,
+                objectId: targetId,
+              }).secretKey;
+            } else if (epochOwnListingIds.has(targetId) && kemKeypair) {
+              recipientSecretKey = kemKeypair.secretKey;
+            } else {
+              continue;
+            }
             const opened = await openAndVerifyJobReply({
               rawItem: rawResp,
-              recipientSecretKey: kemKeypair.secretKey,
+              recipientSecretKey,
               deploymentId: ctx.config.deploymentId,
               epoch: ep,
               protocolState: ctx.protocolState,
@@ -270,13 +295,33 @@ export function mountJobsController({
     }
   }
 
-  async function publishJobOp({ op, fields }) {
+  async function publishJobOp({ op, fields, anonymous = false, anonTargetObjectId = null }) {
     const ctx = getContext();
     if (!ctx?.session || !ctx?.config || !ctx?.boardKeyHex || !ctx?.identity || !ctx?.standing?.confirmedClaimSeq) {
       throw new Error('Claim your membership persona before posting to Roles.');
     }
     const ep = BigInt(ctx.targetEpoch);
     const objectId = randomHex32();
+    const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
+    let sealArgs;
+    if (anonymous && op === JobsOp.CreateListing) {
+      const anonEdit = deriveAnonEditKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId });
+      const anonKem = deriveAnonReplyKemKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId });
+      sealArgs = { anonEditSeed: anonEdit.seed, anonKemPub: anonKem.publicKey };
+    } else if (anonTargetObjectId) {
+      const anonEdit = deriveAnonEditKeypair({
+        entropy,
+        deploymentId: ctx.config.deploymentId,
+        epoch: ep,
+        objectId: anonTargetObjectId,
+      });
+      sealArgs = { anonEditSeed: anonEdit.seed };
+    } else {
+      sealArgs = {
+        authorClaimSeq: ctx.standing.confirmedClaimSeq,
+        personaSeed: ctx.identity.personaSeed0,
+      };
+    }
     const ciphertext = await sealJobListing({
       boardKey: hexToBytes(ctx.boardKeyHex),
       deploymentId: ctx.config.deploymentId,
@@ -284,14 +329,13 @@ export function mountJobsController({
       objectId,
       op,
       fields,
-      authorClaimSeq: ctx.standing.confirmedClaimSeq,
-      personaSeed: ctx.identity.personaSeed0,
+      ...sealArgs,
     });
     await ctx.session.postContent(BoardContentKind.Board, {
       epoch: ep,
       claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
       personaSeed: ctx.identity.personaSeed0,
-      entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+      entropy,
       ciphertext,
       objectId,
       targetHash: null,
@@ -307,12 +351,24 @@ export function mountJobsController({
       throw new Error('Claim your membership persona before replying.');
     }
     const ep = BigInt(ctx.targetEpoch);
-    const recipientClaim = ctx.protocolState?.claims?.get(BigInt(listing.authorClaimSeq));
-    if (!recipientClaim?.kemPubE) {
-      throw new Error('Listing author encryption key is unavailable.');
+    const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
+    let recipientKemPub;
+    if (listing.anonKemPub) {
+      recipientKemPub = decodeBase64(listing.anonKemPub);
+    } else {
+      const recipientClaim = listing.authorClaimSeq != null
+        ? ctx.protocolState?.claims?.get(BigInt(listing.authorClaimSeq))
+        : null;
+      if (!recipientClaim?.kemPubE) {
+        throw new Error('Listing author encryption key is unavailable.');
+      }
+      recipientKemPub = decodeBase64(recipientClaim.kemPubE);
     }
-    const recipientKemPub = decodeBase64(recipientClaim.kemPubE);
     const objectId = randomHex32();
+    const isAnonSender = attribution === 'anonymous';
+    const anonSender = isAnonSender
+      ? deriveAnonEditKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId })
+      : null;
     const ciphertext = await sealJobReply({
       recipientKemPub,
       deploymentId: ctx.config.deploymentId,
@@ -321,15 +377,19 @@ export function mountJobsController({
       listingObjectId: listing.objectId,
       body,
       reveal,
-      attribution,
-      senderClaimSeq: ctx.standing.confirmedClaimSeq,
-      personaSeed: ctx.identity.personaSeed0,
+      ...(isAnonSender
+        ? { anonSenderSeed: anonSender.seed }
+        : {
+          attribution,
+          senderClaimSeq: ctx.standing.confirmedClaimSeq,
+          personaSeed: ctx.identity.personaSeed0,
+        }),
     });
     await ctx.session.postContent(BoardContentKind.Responses, {
       epoch: ep,
       claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
       personaSeed: ctx.identity.personaSeed0,
-      entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+      entropy,
       ciphertext,
       objectId,
       targetHash: listing.objectId,
@@ -620,8 +680,9 @@ export function mountJobsController({
             },
             onSave: async fields => {
               const targetKind = openComposerKind;
+              const isAnonListing = fields.attribution === 'anonymous';
               await runBusy('Encrypting & publishing listing…', async () => {
-                await publishJobOp({ op: JobsOp.CreateListing, fields });
+                await publishJobOp({ op: JobsOp.CreateListing, fields, anonymous: isAnonListing });
                 openComposerKind = null;
                 subviewKind = targetKind;
                 statusMessage = targetKind === JobCardKind.Role ? 'Open role published.' : 'Profile published.';
@@ -695,9 +756,26 @@ export function mountJobsController({
     ]);
 
     // Listing feed
+    const viewerEntropy = ctx.vaultRecord?.entropyHex ? hexToBytes(ctx.vaultRecord.entropyHex) : null;
+    const isOwnListing = listing => {
+      if (listing.anonEditPkHex && viewerEntropy) {
+        try {
+          const derived = deriveAnonEditKeypair({
+            entropy: viewerEntropy,
+            deploymentId: ctx.config.deploymentId,
+            epoch: BigInt(listing.epoch ?? ctx.targetEpoch),
+            objectId: listing.objectId,
+          });
+          return derived.publicKeyHex === listing.anonEditPkHex;
+        } catch {
+          return false;
+        }
+      }
+      return Boolean(listing.authorPkHex && ownPks.has(listing.authorPkHex));
+    };
     const cards = visibleListings.length > 0
       ? visibleListings.map(listing => {
-        const isOwn = ownPks.has(listing.authorPkHex);
+        const isOwn = isOwnListing(listing);
         const isAnon = listing.attribution === 'anonymous';
         const authorLabel = isAnon
           ? (isOwn ? 'Anonymous (you)' : 'Anonymous')
@@ -727,6 +805,7 @@ export function mountJobsController({
               onClick: () => void runBusy('Updating listing status…', async () => {
                 await publishJobOp({
                   op: JobsOp.EditListing,
+                  anonTargetObjectId: listing.anonEditPkHex ? listing.objectId : null,
                   fields: {
                     targetObjectId: listing.objectId,
                     title: listing.title,
@@ -752,6 +831,7 @@ export function mountJobsController({
                   run: () => runBusy('Deleting listing…', async () => {
                     await publishJobOp({
                       op: JobsOp.DeleteListing,
+                      anonTargetObjectId: listing.anonEditPkHex ? listing.objectId : null,
                       fields: { targetObjectId: listing.objectId },
                     });
                     statusMessage = 'Listing deleted.';
@@ -842,6 +922,7 @@ export function mountJobsController({
                 await runBusy('Saving listing edit…', async () => {
                   await publishJobOp({
                     op: JobsOp.EditListing,
+                    anonTargetObjectId: listing.anonEditPkHex ? listing.objectId : null,
                     fields: {
                       targetObjectId: listing.objectId,
                       title: fields.title,

@@ -3,6 +3,7 @@ import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import { deriveHkdf } from '../../sdk/v2/crypto.mjs';
 import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
+import { decodeBase64, encodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
 
@@ -84,6 +85,59 @@ export function deriveBoardContentKey(boardKey, deploymentId, epoch) {
   return deriveHkdf(boardKey, ['proxeny-board-content-key-v2', deploymentId, String(BigInt(epoch))], 32);
 }
 
+/**
+ * Derives a per-object unlinkable ephemeral Ed25519 keypair from `(entropy, deploymentId, epoch, objectId)`
+ * for anonymous post/listing edit/delete ownership and anonymous reply signatures.
+ * Never exposes or reuses the member's primary `persona_pk` or `claimSeq`.
+ */
+export function deriveAnonEditKeypair({ entropy, deploymentId, epoch, objectId }) {
+  if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
+    throw new Error('Expected 16-byte member entropy');
+  }
+  if (typeof deploymentId !== 'string' || !deploymentId) {
+    throw new Error('deploymentId is required');
+  }
+  const normId = typeof objectId === 'string' ? objectId.toLowerCase() : '';
+  if (!HEX_32B_RE.test(normId)) {
+    throw new Error('objectId must be 32-byte lowercase hex');
+  }
+  const seed = deriveHkdf(
+    entropy,
+    ['proxeny-anon-edit-ed25519-v2', deploymentId, String(BigInt(epoch)), normId],
+    32,
+  );
+  const publicKey = ed25519.getPublicKey(seed);
+  return {
+    seed,
+    publicKey,
+    publicKeyHex: bytesToHex(publicKey).toLowerCase(),
+  };
+}
+
+/**
+ * Derives a per-object unlinkable ephemeral X-Wing (ML-KEM-768 + X25519) keypair so an
+ * anonymous post/listing author can receive encrypted private replies without exposing `kemPubE`.
+ */
+export function deriveAnonReplyKemKeypair({ entropy, deploymentId, epoch, objectId }) {
+  if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
+    throw new Error('Expected 16-byte member entropy');
+  }
+  if (typeof deploymentId !== 'string' || !deploymentId) {
+    throw new Error('deploymentId is required');
+  }
+  const normId = typeof objectId === 'string' ? objectId.toLowerCase() : '';
+  if (!HEX_32B_RE.test(normId)) {
+    throw new Error('objectId must be 32-byte lowercase hex');
+  }
+  const seed = deriveHkdf(
+    entropy,
+    ['proxeny-anon-reply-xwing-v2', deploymentId, String(BigInt(epoch)), normId],
+    32,
+  );
+  const { publicKey, secretKey } = xwing.keygen(seed);
+  return { publicKey, secretKey, publicKeyB64: encodeBase64(publicKey) };
+}
+
 function boardAad({ deploymentId, epoch, kind, objectId, targetHash }) {
   return canonical([
     'proxeny-board-aead-v2',
@@ -104,6 +158,21 @@ function boardAuthorSigPreimage({ deploymentId, epoch, kind, objectId, targetHas
     objectId.toLowerCase(),
     targetHash ? targetHash.toLowerCase() : '',
     String(authorClaimSeq),
+    op,
+    fields,
+  ]);
+}
+
+function boardAnonSigPreimage({ deploymentId, epoch, kind, objectId, targetHash, anonEditPkHex, anonKemPubB64, op, fields }) {
+  return canonical([
+    'proxeny-board-anon-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+    kind,
+    objectId.toLowerCase(),
+    targetHash ? targetHash.toLowerCase() : '',
+    anonEditPkHex.toLowerCase(),
+    anonKemPubB64 ?? '',
     op,
     fields,
   ]);
@@ -212,8 +281,10 @@ export async function sealBoardPayload({
   targetHash = null,
   op,
   fields,
-  authorClaimSeq,
-  personaSeed,
+  authorClaimSeq = null,
+  personaSeed = null,
+  anonEditSeed = null,
+  anonKemPub = null,
   nonce = null,
   subtle = globalThis.crypto?.subtle,
   randomBytesFn = defaultRandomBytes,
@@ -226,34 +297,71 @@ export async function sealBoardPayload({
   if (normalizedTarget !== null && !HEX_32B_RE.test(normalizedTarget)) {
     throw new Error('targetHash must be null or 32-byte lowercase hex');
   }
-  const claimSeqStr = String(authorClaimSeq);
-  if (!DECIMAL_RE.test(claimSeqStr)) {
-    throw new Error('authorClaimSeq must be a canonical decimal string');
-  }
-  if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
-    throw new Error('Expected 32-byte personaSeed');
-  }
 
   const normalizedFields = normalizeAndValidateOpFields(kind, op, fields);
-  const sigPreimage = boardAuthorSigPreimage({
-    deploymentId,
-    epoch,
-    kind,
-    objectId,
-    targetHash: normalizedTarget,
-    authorClaimSeq: claimSeqStr,
-    op,
-    fields: normalizedFields,
-  });
-  const sig = ed25519.sign(sigPreimage, personaSeed);
+  let envelope;
 
-  const envelope = {
-    v: 1,
-    op,
-    fields: normalizedFields,
-    authorClaimSeq: claimSeqStr,
-    authorSig: bytesToHex(sig),
-  };
+  if (anonEditSeed != null) {
+    if (!(anonEditSeed instanceof Uint8Array) || anonEditSeed.length !== 32) {
+      throw new Error('Expected 32-byte anonEditSeed');
+    }
+    let anonKemPubB64 = null;
+    if (op === BoardOp.CreatePost) {
+      if (!(anonKemPub instanceof Uint8Array) || anonKemPub.length !== XWING_PUBKEY_BYTES) {
+        throw new Error('Anonymous CreatePost requires 1216-byte ephemeral X-Wing anonKemPub');
+      }
+      anonKemPubB64 = encodeBase64(anonKemPub);
+    }
+    const anonEditPkHex = bytesToHex(ed25519.getPublicKey(anonEditSeed)).toLowerCase();
+    const sigPreimage = boardAnonSigPreimage({
+      deploymentId,
+      epoch,
+      kind,
+      objectId,
+      targetHash: normalizedTarget,
+      anonEditPkHex,
+      anonKemPubB64,
+      op,
+      fields: normalizedFields,
+    });
+    const sig = ed25519.sign(sigPreimage, anonEditSeed);
+    // Ephemeral anonymous envelope intentionally omits authorClaimSeq and primary persona_pk.
+    envelope = {
+      v: 2,
+      authorMode: 'anon_ephemeral',
+      op,
+      fields: normalizedFields,
+      anonEditPk: anonEditPkHex,
+      ...(anonKemPubB64 ? { anonKemPub: anonKemPubB64 } : {}),
+      anonSig: bytesToHex(sig),
+    };
+  } else {
+    const claimSeqStr = String(authorClaimSeq);
+    if (!DECIMAL_RE.test(claimSeqStr)) {
+      throw new Error('authorClaimSeq must be a canonical decimal string');
+    }
+    if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
+      throw new Error('Expected 32-byte personaSeed');
+    }
+    const sigPreimage = boardAuthorSigPreimage({
+      deploymentId,
+      epoch,
+      kind,
+      objectId,
+      targetHash: normalizedTarget,
+      authorClaimSeq: claimSeqStr,
+      op,
+      fields: normalizedFields,
+    });
+    const sig = ed25519.sign(sigPreimage, personaSeed);
+    envelope = {
+      v: 1,
+      op,
+      fields: normalizedFields,
+      authorClaimSeq: claimSeqStr,
+      authorSig: bytesToHex(sig),
+    };
+  }
 
   const iv = nonce ?? randomBytesFn(12);
   if (!(iv instanceof Uint8Array) || iv.length !== 12) {
@@ -326,16 +434,7 @@ export async function openAndVerifyBoardItem({
     return { ok: false, reason: BoardRejectReason.DecryptFailed };
   }
 
-  if (
-    !envelope
-    || typeof envelope !== 'object'
-    || envelope.v !== 1
-    || typeof envelope.op !== 'string'
-    || typeof envelope.authorClaimSeq !== 'string'
-    || !DECIMAL_RE.test(envelope.authorClaimSeq)
-    || typeof envelope.authorSig !== 'string'
-    || !HEX_64B_RE.test(envelope.authorSig)
-  ) {
+  if (!envelope || typeof envelope !== 'object' || typeof envelope.op !== 'string') {
     return { ok: false, reason: BoardRejectReason.InvalidPayload };
   }
 
@@ -347,6 +446,81 @@ export async function openAndVerifyBoardItem({
   }
 
   const ep = BigInt(epoch);
+
+  // Ephemeral anonymous envelope (v2): zero claimSeq, zero primary persona_pk.
+  if (envelope.v === 2 && envelope.authorMode === 'anon_ephemeral') {
+    const anonEditPkHex = typeof envelope.anonEditPk === 'string' ? envelope.anonEditPk.toLowerCase() : '';
+    const anonSigHex = typeof envelope.anonSig === 'string' ? envelope.anonSig.toLowerCase() : '';
+    if (!HEX_32B_RE.test(anonEditPkHex) || !HEX_64B_RE.test(anonSigHex)) {
+      return { ok: false, reason: BoardRejectReason.InvalidPayload };
+    }
+    let anonKemPubB64 = null;
+    if (envelope.op === BoardOp.CreatePost) {
+      if (typeof envelope.anonKemPub !== 'string') {
+        return { ok: false, reason: BoardRejectReason.InvalidPayload };
+      }
+      let kemBytes;
+      try {
+        kemBytes = decodeBase64(envelope.anonKemPub);
+      } catch {
+        return { ok: false, reason: BoardRejectReason.InvalidPayload };
+      }
+      if (!(kemBytes instanceof Uint8Array) || kemBytes.length !== XWING_PUBKEY_BYTES) {
+        return { ok: false, reason: BoardRejectReason.InvalidPayload };
+      }
+      anonKemPubB64 = envelope.anonKemPub;
+    } else if (envelope.anonKemPub !== undefined) {
+      return { ok: false, reason: BoardRejectReason.InvalidPayload };
+    }
+    const sigPreimage = boardAnonSigPreimage({
+      deploymentId,
+      epoch: ep,
+      kind,
+      objectId,
+      targetHash,
+      anonEditPkHex,
+      anonKemPubB64,
+      op: envelope.op,
+      fields,
+    });
+    let anonSigOk = false;
+    try {
+      anonSigOk = verifyEd25519StrictBytes(hexToBytes(anonEditPkHex), sigPreimage, hexToBytes(anonSigHex));
+    } catch {
+      anonSigOk = false;
+    }
+    if (!anonSigOk) {
+      return { ok: false, reason: BoardRejectReason.InvalidAuthorSig };
+    }
+    return {
+      ok: true,
+      item: {
+        objectId,
+        targetHash,
+        createdAt,
+        modHidden,
+        op: envelope.op,
+        fields,
+        attribution: AttributionMode.Anonymous,
+        authorClaimSeq: null,
+        authorPkHex: null,
+        authorHandle: null,
+        anonEditPkHex,
+        anonKemPub: anonKemPubB64,
+      },
+    };
+  }
+
+  if (
+    envelope.v !== 1
+    || typeof envelope.authorClaimSeq !== 'string'
+    || !DECIMAL_RE.test(envelope.authorClaimSeq)
+    || typeof envelope.authorSig !== 'string'
+    || !HEX_64B_RE.test(envelope.authorSig)
+  ) {
+    return { ok: false, reason: BoardRejectReason.InvalidPayload };
+  }
+
   const claim = protocolState?.claims instanceof Map
     ? protocolState.claims.get(BigInt(envelope.authorClaimSeq))
     : null;
@@ -385,9 +559,14 @@ export async function openAndVerifyBoardItem({
       modHidden,
       op: envelope.op,
       fields,
+      attribution: fields.attribution === AttributionMode.Anonymous
+        ? AttributionMode.Anonymous
+        : AttributionMode.Handle,
       authorClaimSeq: envelope.authorClaimSeq,
       authorPkHex,
       authorHandle: owned?.handle ?? null,
+      anonEditPkHex: null,
+      anonKemPub: null,
     },
   };
 }
@@ -416,12 +595,14 @@ export function projectBoardThreads({
         subject: item.fields.subject,
         body: item.fields.body,
         category: item.fields.category,
-        attribution: item.fields.attribution === AttributionMode.Anonymous
+        attribution: (item.attribution === AttributionMode.Anonymous || item.fields.attribution === AttributionMode.Anonymous)
           ? AttributionMode.Anonymous
           : AttributionMode.Handle,
-        authorClaimSeq: item.authorClaimSeq,
-        authorPkHex: item.authorPkHex,
-        authorHandle: item.authorHandle,
+        authorClaimSeq: item.authorClaimSeq ?? null,
+        authorPkHex: item.authorPkHex ?? null,
+        authorHandle: item.authorHandle ?? null,
+        anonEditPkHex: item.anonEditPkHex ?? null,
+        anonKemPub: item.anonKemPub ?? null,
         createdAt: item.createdAt,
         editedAt: null,
         deleted: false,
@@ -431,7 +612,10 @@ export function projectBoardThreads({
     } else if (item.op === BoardOp.EditPost) {
       const target = postsById.get(item.fields.targetObjectId);
       if (!target || target.deleted) continue;
-      if (target.authorPkHex !== item.authorPkHex) continue;
+      const authorized = target.anonEditPkHex
+        ? Boolean(item.anonEditPkHex && item.anonEditPkHex === target.anonEditPkHex)
+        : Boolean(item.authorPkHex && item.authorPkHex === target.authorPkHex);
+      if (!authorized) continue;
       target.subject = item.fields.subject;
       target.body = item.fields.body;
       target.category = item.fields.category;
@@ -439,7 +623,10 @@ export function projectBoardThreads({
     } else if (item.op === BoardOp.DeletePost) {
       const target = postsById.get(item.fields.targetObjectId);
       if (!target) continue;
-      if (target.authorPkHex !== item.authorPkHex) continue;
+      const authorized = target.anonEditPkHex
+        ? Boolean(item.anonEditPkHex && item.anonEditPkHex === target.anonEditPkHex)
+        : Boolean(item.authorPkHex && item.authorPkHex === target.authorPkHex);
+      if (!authorized) continue;
       target.deleted = true;
     }
   }
@@ -528,6 +715,8 @@ export function projectBoardThreads({
       authorClaimSeq: post.authorClaimSeq,
       authorPkHex: post.authorPkHex,
       authorHandle: post.authorHandle,
+      anonEditPkHex: post.anonEditPkHex,
+      anonKemPub: post.anonKemPub,
       createdAt: post.createdAt,
       editedAt: post.editedAt,
       visibility,
@@ -594,9 +783,28 @@ function privateReplyAuthorSigPreimage({
   return canonical(parts);
 }
 
+function privateReplyAnonSigPreimage({
+  deploymentId,
+  epoch,
+  objectId,
+  postObjectId,
+  anonSenderPkHex,
+  body,
+}) {
+  return canonical([
+    'proxeny-private-reply-anon-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+    objectId.toLowerCase(),
+    postObjectId.toLowerCase(),
+    anonSenderPkHex.toLowerCase(),
+    body,
+  ]);
+}
+
 /**
  * Post-quantum (X-Wing: ML-KEM-768 + X25519) end-to-end encrypted private reply to a post author.
- * Signed by the sender's Ed25519 persona key and bound to `(deploymentId, epoch, objectId, postObjectId)`.
+ * Supports primary persona signing OR unlinkable ephemeral anonymous signing (`anonSenderSeed`).
  */
 export async function sealPrivateReply({
   recipientKemPub,
@@ -606,8 +814,9 @@ export async function sealPrivateReply({
   postObjectId,
   body,
   attribution = AttributionMode.Handle,
-  senderClaimSeq,
-  personaSeed,
+  senderClaimSeq = null,
+  personaSeed = null,
+  anonSenderSeed = null,
   nonce = null,
   subtle = globalThis.crypto?.subtle,
   randomBytesFn = defaultRandomBytes,
@@ -626,35 +835,61 @@ export async function sealPrivateReply({
   if (trimmedBody.length < 1 || trimmedBody.length > MAX_BODY_LEN) {
     throw new Error(`Private reply must be 1–${MAX_BODY_LEN} characters`);
   }
-  const claimSeqStr = String(senderClaimSeq);
-  if (!DECIMAL_RE.test(claimSeqStr)) {
-    throw new Error('senderClaimSeq must be a canonical decimal string');
-  }
-  if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
-    throw new Error('Expected 32-byte personaSeed');
-  }
-  const normAttr = attribution === AttributionMode.Anonymous
-    ? AttributionMode.Anonymous
-    : AttributionMode.Handle;
 
-  const sigPreimage = privateReplyAuthorSigPreimage({
-    deploymentId,
-    epoch,
-    objectId,
-    postObjectId,
-    senderClaimSeq: claimSeqStr,
-    body: trimmedBody,
-    attribution: normAttr,
-  });
-  const sig = ed25519.sign(sigPreimage, personaSeed);
+  let envelope;
+  if (anonSenderSeed != null) {
+    if (!(anonSenderSeed instanceof Uint8Array) || anonSenderSeed.length !== 32) {
+      throw new Error('Expected 32-byte anonSenderSeed');
+    }
+    const anonSenderPkHex = bytesToHex(ed25519.getPublicKey(anonSenderSeed)).toLowerCase();
+    const sigPreimage = privateReplyAnonSigPreimage({
+      deploymentId,
+      epoch,
+      objectId,
+      postObjectId,
+      anonSenderPkHex,
+      body: trimmedBody,
+    });
+    const sig = ed25519.sign(sigPreimage, anonSenderSeed);
+    // Ephemeral anonymous reply omits senderClaimSeq and primary persona_pk.
+    envelope = {
+      v: 2,
+      senderMode: 'anon_ephemeral',
+      body: trimmedBody,
+      anonSenderPk: anonSenderPkHex,
+      anonSig: bytesToHex(sig),
+    };
+  } else {
+    const claimSeqStr = String(senderClaimSeq);
+    if (!DECIMAL_RE.test(claimSeqStr)) {
+      throw new Error('senderClaimSeq must be a canonical decimal string');
+    }
+    if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
+      throw new Error('Expected 32-byte personaSeed');
+    }
+    const normAttr = attribution === AttributionMode.Anonymous
+      ? AttributionMode.Anonymous
+      : AttributionMode.Handle;
 
-  const envelope = {
-    v: 1,
-    body: trimmedBody,
-    ...(normAttr === AttributionMode.Anonymous ? { attribution: AttributionMode.Anonymous } : {}),
-    senderClaimSeq: claimSeqStr,
-    senderSig: bytesToHex(sig),
-  };
+    const sigPreimage = privateReplyAuthorSigPreimage({
+      deploymentId,
+      epoch,
+      objectId,
+      postObjectId,
+      senderClaimSeq: claimSeqStr,
+      body: trimmedBody,
+      attribution: normAttr,
+    });
+    const sig = ed25519.sign(sigPreimage, personaSeed);
+
+    envelope = {
+      v: 1,
+      body: trimmedBody,
+      ...(normAttr === AttributionMode.Anonymous ? { attribution: AttributionMode.Anonymous } : {}),
+      senderClaimSeq: claimSeqStr,
+      senderSig: bytesToHex(sig),
+    };
+  }
 
   const { cipherText: xwingCt, sharedSecret } = xwing.encapsulate(recipientKemPub);
   const symKey = deriveHkdf(
@@ -733,10 +968,57 @@ export async function openAndVerifyPrivateReply({
   if (
     !envelope
     || typeof envelope !== 'object'
-    || envelope.v !== 1
     || typeof envelope.body !== 'string'
     || envelope.body.trim().length < 1
     || envelope.body.length > MAX_BODY_LEN
+  ) {
+    return { ok: false, reason: BoardRejectReason.InvalidPayload };
+  }
+
+  const ep = BigInt(epoch);
+
+  // Ephemeral anonymous private reply (v2): zero senderClaimSeq, zero primary persona_pk.
+  if (envelope.v === 2 && envelope.senderMode === 'anon_ephemeral') {
+    const anonSenderPkHex = typeof envelope.anonSenderPk === 'string' ? envelope.anonSenderPk.toLowerCase() : '';
+    const anonSigHex = typeof envelope.anonSig === 'string' ? envelope.anonSig.toLowerCase() : '';
+    if (!HEX_32B_RE.test(anonSenderPkHex) || !HEX_64B_RE.test(anonSigHex)) {
+      return { ok: false, reason: BoardRejectReason.InvalidPayload };
+    }
+    const sigPreimage = privateReplyAnonSigPreimage({
+      deploymentId,
+      epoch: ep,
+      objectId,
+      postObjectId,
+      anonSenderPkHex,
+      body: envelope.body,
+    });
+    let anonSigOk = false;
+    try {
+      anonSigOk = verifyEd25519StrictBytes(hexToBytes(anonSenderPkHex), sigPreimage, hexToBytes(anonSigHex));
+    } catch {
+      anonSigOk = false;
+    }
+    if (!anonSigOk) {
+      return { ok: false, reason: BoardRejectReason.InvalidAuthorSig };
+    }
+    return {
+      ok: true,
+      reply: {
+        objectId,
+        postObjectId,
+        createdAt,
+        body: envelope.body,
+        attribution: AttributionMode.Anonymous,
+        senderClaimSeq: null,
+        senderPkHex: null,
+        senderHandle: null,
+        anonSenderPkHex,
+      },
+    };
+  }
+
+  if (
+    envelope.v !== 1
     || typeof envelope.senderClaimSeq !== 'string'
     || !DECIMAL_RE.test(envelope.senderClaimSeq)
     || typeof envelope.senderSig !== 'string'
@@ -744,8 +1026,6 @@ export async function openAndVerifyPrivateReply({
   ) {
     return { ok: false, reason: BoardRejectReason.InvalidPayload };
   }
-
-  const ep = BigInt(epoch);
   const claim = protocolState?.claims instanceof Map
     ? protocolState.claims.get(BigInt(envelope.senderClaimSeq))
     : null;

@@ -7,6 +7,7 @@ import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import { deriveHkdf } from '../../sdk/v2/crypto.mjs';
 import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
+import { decodeBase64, encodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
 import { deriveBoardContentKey, XWING_CIPHERTEXT_BYTES, XWING_PUBKEY_BYTES } from './board.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
@@ -364,9 +365,23 @@ function jobAuthorSigPreimage({ deploymentId, epoch, objectId, authorClaimSeq, o
   ]);
 }
 
+function jobAnonSigPreimage({ deploymentId, epoch, objectId, anonEditPkHex, anonKemPubB64, op, fields }) {
+  return canonical([
+    'proxeny-jobs-anon-sig-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+    objectId.toLowerCase(),
+    anonEditPkHex.toLowerCase(),
+    anonKemPubB64 ?? '',
+    op,
+    fields,
+  ]);
+}
+
 /**
  * Signs and AES-256-GCM encrypts a Roles/Talent listing operation under `K_board`
  * with domain-separated AAD (`proxeny-jobs-aead-v2`).
+ * Supports primary persona signing OR unlinkable ephemeral anonymous signing (`anonEditSeed` + `anonKemPub`).
  */
 export async function sealJobListing({
   boardKey,
@@ -375,8 +390,10 @@ export async function sealJobListing({
   objectId,
   op,
   fields,
-  authorClaimSeq,
-  personaSeed,
+  authorClaimSeq = null,
+  personaSeed = null,
+  anonEditSeed = null,
+  anonKemPub = null,
   nonce = null,
   subtle = globalThis.crypto?.subtle,
   randomBytesFn = defaultRandomBytes,
@@ -385,32 +402,68 @@ export async function sealJobListing({
   if (typeof objectId !== 'string' || !HEX_32B_RE.test(objectId.toLowerCase())) {
     throw new Error('objectId must be 32-byte lowercase hex');
   }
-  const claimSeqStr = String(authorClaimSeq);
-  if (!DECIMAL_RE.test(claimSeqStr)) {
-    throw new Error('authorClaimSeq must be a canonical decimal string');
-  }
-  if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
-    throw new Error('Expected 32-byte personaSeed');
-  }
   const normalizedId = objectId.toLowerCase();
   const normalizedFields = normalizeJobOpFields(op, fields);
-  const sigPreimage = jobAuthorSigPreimage({
-    deploymentId,
-    epoch,
-    objectId: normalizedId,
-    authorClaimSeq: claimSeqStr,
-    op,
-    fields: normalizedFields,
-  });
-  const sig = ed25519.sign(sigPreimage, personaSeed);
+  let envelope;
 
-  const envelope = {
-    v: 1,
-    op,
-    fields: normalizedFields,
-    authorClaimSeq: claimSeqStr,
-    authorSig: bytesToHex(sig),
-  };
+  if (anonEditSeed != null) {
+    if (!(anonEditSeed instanceof Uint8Array) || anonEditSeed.length !== 32) {
+      throw new Error('Expected 32-byte anonEditSeed');
+    }
+    let anonKemPubB64 = null;
+    if (op === JobsOp.CreateListing) {
+      if (!(anonKemPub instanceof Uint8Array) || anonKemPub.length !== XWING_PUBKEY_BYTES) {
+        throw new Error('Anonymous CreateListing requires 1216-byte ephemeral X-Wing anonKemPub');
+      }
+      anonKemPubB64 = encodeBase64(anonKemPub);
+    }
+    const anonEditPkHex = bytesToHex(ed25519.getPublicKey(anonEditSeed)).toLowerCase();
+    const sigPreimage = jobAnonSigPreimage({
+      deploymentId,
+      epoch,
+      objectId: normalizedId,
+      anonEditPkHex,
+      anonKemPubB64,
+      op,
+      fields: normalizedFields,
+    });
+    const sig = ed25519.sign(sigPreimage, anonEditSeed);
+    // Ephemeral anonymous listing omits authorClaimSeq and primary persona_pk.
+    envelope = {
+      v: 2,
+      authorMode: 'anon_ephemeral',
+      op,
+      fields: normalizedFields,
+      anonEditPk: anonEditPkHex,
+      ...(anonKemPubB64 ? { anonKemPub: anonKemPubB64 } : {}),
+      anonSig: bytesToHex(sig),
+    };
+  } else {
+    const claimSeqStr = String(authorClaimSeq);
+    if (!DECIMAL_RE.test(claimSeqStr)) {
+      throw new Error('authorClaimSeq must be a canonical decimal string');
+    }
+    if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
+      throw new Error('Expected 32-byte personaSeed');
+    }
+    const sigPreimage = jobAuthorSigPreimage({
+      deploymentId,
+      epoch,
+      objectId: normalizedId,
+      authorClaimSeq: claimSeqStr,
+      op,
+      fields: normalizedFields,
+    });
+    const sig = ed25519.sign(sigPreimage, personaSeed);
+
+    envelope = {
+      v: 1,
+      op,
+      fields: normalizedFields,
+      authorClaimSeq: claimSeqStr,
+      authorSig: bytesToHex(sig),
+    };
+  }
 
   const iv = nonce ?? randomBytesFn(12);
   if (!(iv instanceof Uint8Array) || iv.length !== 12) {
@@ -476,16 +529,7 @@ export async function openAndVerifyJobListing({
     return { ok: false, reason: JobsRejectReason.DecryptFailed };
   }
 
-  if (
-    !envelope
-    || typeof envelope !== 'object'
-    || envelope.v !== 1
-    || typeof envelope.op !== 'string'
-    || typeof envelope.authorClaimSeq !== 'string'
-    || !DECIMAL_RE.test(envelope.authorClaimSeq)
-    || typeof envelope.authorSig !== 'string'
-    || !HEX_64B_RE.test(envelope.authorSig)
-  ) {
+  if (!envelope || typeof envelope !== 'object' || typeof envelope.op !== 'string') {
     return { ok: false, reason: JobsRejectReason.InvalidPayload };
   }
 
@@ -497,6 +541,79 @@ export async function openAndVerifyJobListing({
   }
 
   const ep = BigInt(epoch);
+
+  // Ephemeral anonymous listing (v2): zero authorClaimSeq, zero primary persona_pk.
+  if (envelope.v === 2 && envelope.authorMode === 'anon_ephemeral') {
+    const anonEditPkHex = typeof envelope.anonEditPk === 'string' ? envelope.anonEditPk.toLowerCase() : '';
+    const anonSigHex = typeof envelope.anonSig === 'string' ? envelope.anonSig.toLowerCase() : '';
+    if (!HEX_32B_RE.test(anonEditPkHex) || !HEX_64B_RE.test(anonSigHex)) {
+      return { ok: false, reason: JobsRejectReason.InvalidPayload };
+    }
+    let anonKemPubB64 = null;
+    if (envelope.op === JobsOp.CreateListing) {
+      if (typeof envelope.anonKemPub !== 'string') {
+        return { ok: false, reason: JobsRejectReason.InvalidPayload };
+      }
+      let kemBytes;
+      try {
+        kemBytes = decodeBase64(envelope.anonKemPub);
+      } catch {
+        return { ok: false, reason: JobsRejectReason.InvalidPayload };
+      }
+      if (!(kemBytes instanceof Uint8Array) || kemBytes.length !== XWING_PUBKEY_BYTES) {
+        return { ok: false, reason: JobsRejectReason.InvalidPayload };
+      }
+      anonKemPubB64 = envelope.anonKemPub;
+    } else if (envelope.anonKemPub !== undefined) {
+      return { ok: false, reason: JobsRejectReason.InvalidPayload };
+    }
+    const sigPreimage = jobAnonSigPreimage({
+      deploymentId,
+      epoch: ep,
+      objectId,
+      anonEditPkHex,
+      anonKemPubB64,
+      op: envelope.op,
+      fields,
+    });
+    let anonSigOk = false;
+    try {
+      anonSigOk = verifyEd25519StrictBytes(hexToBytes(anonEditPkHex), sigPreimage, hexToBytes(anonSigHex));
+    } catch {
+      anonSigOk = false;
+    }
+    if (!anonSigOk) {
+      return { ok: false, reason: JobsRejectReason.InvalidAuthorSig };
+    }
+    return {
+      ok: true,
+      item: {
+        objectId,
+        epoch: String(ep),
+        createdAt,
+        modHidden,
+        op: envelope.op,
+        fields,
+        attribution: 'anonymous',
+        authorClaimSeq: null,
+        authorPkHex: null,
+        authorHandle: null,
+        anonEditPkHex,
+        anonKemPub: anonKemPubB64,
+      },
+    };
+  }
+
+  if (
+    envelope.v !== 1
+    || typeof envelope.authorClaimSeq !== 'string'
+    || !DECIMAL_RE.test(envelope.authorClaimSeq)
+    || typeof envelope.authorSig !== 'string'
+    || !HEX_64B_RE.test(envelope.authorSig)
+  ) {
+    return { ok: false, reason: JobsRejectReason.InvalidPayload };
+  }
+
   const claim = protocolState?.claims instanceof Map
     ? protocolState.claims.get(BigInt(envelope.authorClaimSeq))
     : null;
@@ -533,9 +650,12 @@ export async function openAndVerifyJobListing({
       modHidden,
       op: envelope.op,
       fields,
+      attribution: fields.attribution ?? 'handle',
       authorClaimSeq: envelope.authorClaimSeq,
       authorPkHex,
       authorHandle: owned?.handle ?? null,
+      anonEditPkHex: null,
+      anonKemPub: null,
     },
   };
 }
@@ -566,18 +686,25 @@ export function projectJobListings({ items = [], mutedPks = new Set() } = {}) {
         edited: false,
         deleted: false,
         modHidden: Boolean(item.modHidden),
-        muted: muted.has(item.authorPkHex),
+        muted: item.authorPkHex ? muted.has(item.authorPkHex) : false,
         title: item.fields.title,
         body: item.fields.body,
         job: item.fields.job,
-        attribution: item.fields.attribution ?? 'handle',
-        authorClaimSeq: item.authorClaimSeq,
-        authorPkHex: item.authorPkHex,
-        authorHandle: item.authorHandle,
+        attribution: (item.attribution === 'anonymous' || item.fields.attribution === 'anonymous') ? 'anonymous' : 'handle',
+        authorClaimSeq: item.authorClaimSeq ?? null,
+        authorPkHex: item.authorPkHex ?? null,
+        authorHandle: item.authorHandle ?? null,
+        anonEditPkHex: item.anonEditPkHex ?? null,
+        anonKemPub: item.anonKemPub ?? null,
       });
     } else if (item.op === JobsOp.EditListing) {
       const target = byId.get(item.fields.targetObjectId);
-      if (!target || target.deleted || target.authorPkHex !== item.authorPkHex) continue;
+      if (!target || target.deleted) continue;
+      if (target.anonEditPkHex) {
+        if (!item.anonEditPkHex || item.anonEditPkHex !== target.anonEditPkHex) continue;
+      } else if (!item.authorPkHex || target.authorPkHex !== item.authorPkHex) {
+        continue;
+      }
       if (item.fields.job.kind !== target.job.kind) continue;
       target.title = item.fields.title;
       target.body = item.fields.body;
@@ -586,7 +713,12 @@ export function projectJobListings({ items = [], mutedPks = new Set() } = {}) {
       target.edited = true;
     } else if (item.op === JobsOp.DeleteListing) {
       const target = byId.get(item.fields.targetObjectId);
-      if (!target || target.authorPkHex !== item.authorPkHex) continue;
+      if (!target) continue;
+      if (target.anonEditPkHex) {
+        if (!item.anonEditPkHex || item.anonEditPkHex !== target.anonEditPkHex) continue;
+      } else if (!item.authorPkHex || target.authorPkHex !== item.authorPkHex) {
+        continue;
+      }
       target.deleted = true;
     }
   }
@@ -650,9 +782,22 @@ function jobReplySigPreimage({ deploymentId, epoch, objectId, listingObjectId, s
   ]);
 }
 
+function jobReplyAnonSigPreimage({ deploymentId, epoch, objectId, listingObjectId, anonSenderPkHex, body, reveal }) {
+  return canonical([
+    'proxeny-jobs-reply-anon-sig-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+    objectId.toLowerCase(),
+    listingObjectId.toLowerCase(),
+    anonSenderPkHex.toLowerCase(),
+    body,
+    reveal,
+  ]);
+}
+
 /**
  * Encrypts an X-Wing private reply (with optional structured contact/resume reveal packet)
- * directly to a Roles/Talent listing author's `kemPubE`.
+ * directly to a Roles/Talent listing author's KEM key (`kemPubE` or ephemeral `anonKemPub`).
  */
 export async function sealJobReply({
   recipientKemPub,
@@ -663,8 +808,9 @@ export async function sealJobReply({
   body,
   reveal = '',
   attribution = 'handle',
-  senderClaimSeq,
-  personaSeed,
+  senderClaimSeq = null,
+  personaSeed = null,
+  anonSenderSeed = null,
   nonce = null,
   subtle = globalThis.crypto?.subtle,
   randomBytesFn = defaultRandomBytes,
@@ -680,26 +826,61 @@ export async function sealJobReply({
   }
   const cleanBody = boundedText(body, 'Reply message', 1, MAX_JOB_REPLY_LEN, { allowMultiline: true });
   const cleanReveal = reveal ? boundedText(reveal, 'Contact details', 1, 2000, { allowMultiline: true }) : '';
-  const normAttr = attribution === 'anonymous' ? 'anonymous' : 'handle';
-  const claimSeqStr = String(senderClaimSeq);
-  if (!DECIMAL_RE.test(claimSeqStr)) {
-    throw new Error('senderClaimSeq must be a canonical decimal string');
-  }
-  if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
-    throw new Error('Expected 32-byte personaSeed');
-  }
 
-  const sigPreimage = jobReplySigPreimage({
-    deploymentId,
-    epoch,
-    objectId: normId,
-    listingObjectId: normListing,
-    senderClaimSeq: claimSeqStr,
-    body: cleanBody,
-    reveal: cleanReveal,
-    attribution: normAttr,
-  });
-  const senderSig = bytesToHex(ed25519.sign(sigPreimage, personaSeed));
+  let payload;
+  if (anonSenderSeed != null) {
+    if (!(anonSenderSeed instanceof Uint8Array) || anonSenderSeed.length !== 32) {
+      throw new Error('Expected 32-byte anonSenderSeed');
+    }
+    const anonSenderPkHex = bytesToHex(ed25519.getPublicKey(anonSenderSeed)).toLowerCase();
+    const sigPreimage = jobReplyAnonSigPreimage({
+      deploymentId,
+      epoch,
+      objectId: normId,
+      listingObjectId: normListing,
+      anonSenderPkHex,
+      body: cleanBody,
+      reveal: cleanReveal,
+    });
+    const anonSig = bytesToHex(ed25519.sign(sigPreimage, anonSenderSeed));
+    // Ephemeral anonymous job reply omits senderClaimSeq and primary persona_pk.
+    payload = {
+      v: 2,
+      senderMode: 'anon_ephemeral',
+      body: cleanBody,
+      reveal: cleanReveal,
+      anonSenderPk: anonSenderPkHex,
+      anonSig,
+    };
+  } else {
+    const normAttr = attribution === 'anonymous' ? 'anonymous' : 'handle';
+    const claimSeqStr = String(senderClaimSeq);
+    if (!DECIMAL_RE.test(claimSeqStr)) {
+      throw new Error('senderClaimSeq must be a canonical decimal string');
+    }
+    if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
+      throw new Error('Expected 32-byte personaSeed');
+    }
+    const sigPreimage = jobReplySigPreimage({
+      deploymentId,
+      epoch,
+      objectId: normId,
+      listingObjectId: normListing,
+      senderClaimSeq: claimSeqStr,
+      body: cleanBody,
+      reveal: cleanReveal,
+      attribution: normAttr,
+    });
+    const senderSig = bytesToHex(ed25519.sign(sigPreimage, personaSeed));
+    payload = {
+      v: 1,
+      body: cleanBody,
+      reveal: cleanReveal,
+      attribution: normAttr,
+      senderClaimSeq: claimSeqStr,
+      senderSig,
+    };
+  }
   const { cipherText: xwingCt, sharedSecret } = xwing.encapsulate(recipientKemPub);
   const replyKey = deriveHkdf(sharedSecret, ['proxeny-jobs-reply-aead-v2', deploymentId, String(BigInt(epoch)), normListing], 32);
   const aesKey = await subtle.importKey('raw', replyKey, 'AES-GCM', false, ['encrypt']);
@@ -708,14 +889,6 @@ export async function sealJobReply({
     throw new Error('Expected 12-byte AES-GCM nonce');
   }
   const aad = jobReplyAad({ deploymentId, epoch, objectId: normId, listingObjectId: normListing });
-  const payload = {
-    v: 1,
-    body: cleanBody,
-    reveal: cleanReveal,
-    attribution: normAttr,
-    senderClaimSeq: claimSeqStr,
-    senderSig,
-  };
   const ct = new Uint8Array(await subtle.encrypt(
     { name: 'AES-GCM', iv, additionalData: aad },
     aesKey,
@@ -776,13 +949,8 @@ export async function openAndVerifyJobReply({
   if (
     !envelope
     || typeof envelope !== 'object'
-    || envelope.v !== 1
     || typeof envelope.body !== 'string'
     || typeof envelope.reveal !== 'string'
-    || typeof envelope.senderClaimSeq !== 'string'
-    || !DECIMAL_RE.test(envelope.senderClaimSeq)
-    || typeof envelope.senderSig !== 'string'
-    || !HEX_64B_RE.test(envelope.senderSig)
   ) {
     return { ok: false, reason: JobsRejectReason.InvalidPayload };
   }
@@ -794,9 +962,63 @@ export async function openAndVerifyJobReply({
   } catch {
     return { ok: false, reason: JobsRejectReason.InvalidPayload };
   }
-  const attribution = envelope.attribution === 'anonymous' ? 'anonymous' : 'handle';
 
   const ep = BigInt(epoch);
+
+  // Ephemeral anonymous job reply (v2): zero senderClaimSeq, zero primary persona_pk.
+  if (envelope.v === 2 && envelope.senderMode === 'anon_ephemeral') {
+    const anonSenderPkHex = typeof envelope.anonSenderPk === 'string' ? envelope.anonSenderPk.toLowerCase() : '';
+    const anonSigHex = typeof envelope.anonSig === 'string' ? envelope.anonSig.toLowerCase() : '';
+    if (!HEX_32B_RE.test(anonSenderPkHex) || !HEX_64B_RE.test(anonSigHex)) {
+      return { ok: false, reason: JobsRejectReason.InvalidPayload };
+    }
+    const sigPreimage = jobReplyAnonSigPreimage({
+      deploymentId,
+      epoch: ep,
+      objectId,
+      listingObjectId,
+      anonSenderPkHex,
+      body: cleanBody,
+      reveal: cleanReveal,
+    });
+    let anonSigOk = false;
+    try {
+      anonSigOk = verifyEd25519StrictBytes(hexToBytes(anonSenderPkHex), sigPreimage, hexToBytes(anonSigHex));
+    } catch {
+      anonSigOk = false;
+    }
+    if (!anonSigOk) {
+      return { ok: false, reason: JobsRejectReason.InvalidAuthorSig };
+    }
+    return {
+      ok: true,
+      reply: {
+        objectId,
+        listingObjectId,
+        epoch: String(ep),
+        createdAt,
+        body: cleanBody,
+        reveal: cleanReveal,
+        parsedReveal: parseRevealPacket(cleanReveal),
+        attribution: 'anonymous',
+        senderClaimSeq: null,
+        senderPkHex: null,
+        senderHandle: null,
+        anonSenderPkHex,
+      },
+    };
+  }
+
+  if (
+    envelope.v !== 1
+    || typeof envelope.senderClaimSeq !== 'string'
+    || !DECIMAL_RE.test(envelope.senderClaimSeq)
+    || typeof envelope.senderSig !== 'string'
+    || !HEX_64B_RE.test(envelope.senderSig)
+  ) {
+    return { ok: false, reason: JobsRejectReason.InvalidPayload };
+  }
+  const attribution = envelope.attribution === 'anonymous' ? 'anonymous' : 'handle';
   const claim = protocolState?.claims instanceof Map
     ? protocolState.claims.get(BigInt(envelope.senderClaimSeq))
     : null;

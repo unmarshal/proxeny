@@ -14,6 +14,8 @@ import {
   BoardContentKind,
   BoardOp,
   BoardRejectReason,
+  deriveAnonEditKeypair,
+  deriveAnonReplyKemKeypair,
   deriveBoardContentKey,
   formatBoardAuthorLabel,
   openAndVerifyBoardItem,
@@ -758,4 +760,282 @@ test('onboarding_ui: refresh() awaits ensureVault and inspects saved passphrase/
   assert.equal(inspectedPasskey, 1, 'boot refresh() must inspect saved passkey envelope');
   assert.equal(inspectedPassphrase, 1, 'boot refresh() must inspect saved passphrase envelope');
   ctrl.dispose();
+});
+
+test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/persona_pk, are unlinkable, and enforce ownership', async () => {
+  const aliceEntropy = new Uint8Array(16).fill(0x71);
+  const bobEntropy = new Uint8Array(16).fill(0x72);
+  const alice = makePersonaSetup(0x71, 30n, 1n, 'alice');
+  const bob = makePersonaSetup(0x72, 31n, 1n, 'bob');
+  const claims = new Map([...alice.claims, ...bob.claims]);
+  const protocolState = { claims };
+  const resolvedHandles = {
+    owners: new Map([...alice.resolvedHandles.owners, ...bob.resolvedHandles.owners]),
+  };
+
+  // 1. Two anonymous posts by Alice have completely distinct, unlinkable ephemeral keys
+  const postId1 = '71'.repeat(32);
+  const postId2 = '72'.repeat(32);
+  const edit1 = deriveAnonEditKeypair({ entropy: aliceEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: postId1 });
+  const kem1 = deriveAnonReplyKemKeypair({ entropy: aliceEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: postId1 });
+  const edit2 = deriveAnonEditKeypair({ entropy: aliceEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: postId2 });
+  const kem2 = deriveAnonReplyKemKeypair({ entropy: aliceEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: postId2 });
+  assert.notEqual(edit1.publicKeyHex, edit2.publicKeyHex, 'Ephemeral Ed25519 keys must be unlinkable across posts');
+  assert.notEqual(kem1.publicKeyB64, kem2.publicKeyB64, 'Ephemeral X-Wing keys must be unlinkable across posts');
+  assert.notEqual(edit1.publicKeyHex, alice.pkHex, 'Ephemeral Ed25519 key must differ from primary persona_pk');
+
+  const post1Ct = await sealBoardPayload({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    kind: BoardContentKind.Board,
+    objectId: postId1,
+    op: BoardOp.CreatePost,
+    fields: { subject: 'Truly anon', category: 'General', body: 'Zero identity leak' },
+    anonEditSeed: edit1.seed,
+    anonKemPub: kem1.publicKey,
+    nonce: new Uint8Array(12).fill(0x12),
+  });
+
+  // 2. Directly decrypt raw ciphertext with K_board and verify ZERO identifying fields exist
+  const contentKey = deriveBoardContentKey(BOARD_KEY, DEPLOYMENT, 1n);
+  const aesKey = await crypto.subtle.importKey('raw', contentKey, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const post1Aad = canonical(['proxeny-board-aead-v2', DEPLOYMENT, '1', BoardContentKind.Board, postId1, '']);
+  const post1RawText = new TextDecoder().decode(new Uint8Array(
+    await crypto.subtle.decrypt({ name: 'AES-GCM', iv: post1Ct.slice(0, 12), additionalData: post1Aad }, aesKey, post1Ct.slice(12)),
+  ));
+  const post1Plain = JSON.parse(post1RawText);
+  assert.equal(post1Plain.v, 2);
+  assert.equal(post1Plain.authorMode, 'anon_ephemeral');
+  assert.equal('authorClaimSeq' in post1Plain, false, 'Anonymous post ciphertext must NOT contain authorClaimSeq');
+  assert.equal('authorSig' in post1Plain, false);
+  assert.equal(post1RawText.includes(alice.pkHex), false, 'Anonymous post ciphertext must NOT contain primary persona_pk');
+  assert.equal(post1RawText.includes('alice'), false, 'Anonymous post ciphertext must NOT contain @handle');
+
+  // 3. Open & verify anonymous post + forged anonSig rejection
+  const openedPost1 = await openAndVerifyBoardItem({
+    rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(post1Ct) },
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedPost1.ok, true);
+  assert.equal(openedPost1.item.attribution, AttributionMode.Anonymous);
+  assert.equal(openedPost1.item.authorClaimSeq, null);
+  assert.equal(openedPost1.item.authorPkHex, null);
+  assert.equal(openedPost1.item.authorHandle, null);
+  assert.equal(openedPost1.item.anonEditPkHex, edit1.publicKeyHex);
+  assert.equal(openedPost1.item.anonKemPub, kem1.publicKeyB64);
+
+  const forgedPostPlain = structuredClone(post1Plain);
+  forgedPostPlain.anonSig = (forgedPostPlain.anonSig.startsWith('00') ? 'ff' : '00') + forgedPostPlain.anonSig.slice(2);
+  const forgedPostCt = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: post1Ct.slice(0, 12), additionalData: post1Aad },
+    aesKey,
+    utf8ToBytes(JSON.stringify(forgedPostPlain)),
+  ));
+  const forgedPostRes = await openAndVerifyBoardItem({
+    rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(new Uint8Array([...post1Ct.slice(0, 12), ...forgedPostCt])) },
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(forgedPostRes.ok, false);
+  assert.equal(forgedPostRes.reason, BoardRejectReason.InvalidAuthorSig);
+
+  // 4. Bob tries to edit Alice's anonymous post (with his ephemeral key AND his primary key) -> MUST be rejected!
+  const bobAnonEditKey = deriveAnonEditKeypair({ entropy: bobEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: postId1 });
+  const bobEditId = '73'.repeat(32);
+  const bobEditCt = await sealBoardPayload({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    kind: BoardContentKind.Board,
+    objectId: bobEditId,
+    op: BoardOp.EditPost,
+    fields: { targetObjectId: postId1, subject: 'Hijacked', category: 'General', body: 'Bob edit' },
+    anonEditSeed: bobAnonEditKey.seed,
+  });
+  const bobEditOpened = await openAndVerifyBoardItem({
+    rawItem: { object_id: bobEditId, created_at: 410, ciphertext: bytesToHex(bobEditCt) },
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(bobEditOpened.ok, true);
+
+  // Alice edits her own anonymous post with edit1.seed -> ACCEPTED!
+  const aliceEditId = '74'.repeat(32);
+  const aliceEditCt = await sealBoardPayload({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    kind: BoardContentKind.Board,
+    objectId: aliceEditId,
+    op: BoardOp.EditPost,
+    fields: { targetObjectId: postId1, subject: 'Truly anon (edited)', category: 'General', body: 'Updated by author' },
+    anonEditSeed: edit1.seed,
+  });
+  const aliceEditOpened = await openAndVerifyBoardItem({
+    rawItem: { object_id: aliceEditId, created_at: 420, ciphertext: bytesToHex(aliceEditCt) },
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(aliceEditOpened.ok, true);
+
+  const projectedAfterBobOnly = projectBoardThreads({ postItems: [openedPost1.item, bobEditOpened.item], commentItems: [] });
+  assert.equal(projectedAfterBobOnly[0].subject, 'Truly anon', 'Bob ephemeral edit must not modify Alice anonymous post');
+
+  const projectedAfterAlice = projectBoardThreads({
+    postItems: [openedPost1.item, bobEditOpened.item, aliceEditOpened.item],
+    commentItems: [],
+  });
+  assert.equal(projectedAfterAlice[0].subject, 'Truly anon (edited)');
+
+  // 5. Bob sends an ephemeral anonymous private reply to Alice's anonymous post (via kem1.publicKey)
+  const prId = '75'.repeat(32);
+  const bobReplySender = deriveAnonEditKeypair({ entropy: bobEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: prId });
+  const prCt = await sealPrivateReply({
+    recipientKemPub: kem1.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: prId,
+    postObjectId: postId1,
+    body: 'Mutual anonymous reply!',
+    anonSenderSeed: bobReplySender.seed,
+  });
+  // Alice decapsulates with kem1.secretKey -> succeeds with ZERO senderClaimSeq / senderPkHex
+  const openedPr = await openAndVerifyPrivateReply({
+    rawItem: { object_id: prId, target_hash: postId1, created_at: 430, ciphertext: bytesToHex(prCt) },
+    recipientSecretKey: kem1.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedPr.ok, true);
+  assert.equal(openedPr.reply.attribution, AttributionMode.Anonymous);
+  assert.equal(openedPr.reply.senderClaimSeq, null);
+  assert.equal(openedPr.reply.senderPkHex, null);
+  assert.equal(openedPr.reply.senderHandle, null);
+  assert.equal(openedPr.reply.body, 'Mutual anonymous reply!');
+
+  // Bob (or Alice's primary epoch KEM key) CANNOT decapsulate kem1 reply
+  const wrongKemRes = await openAndVerifyPrivateReply({
+    rawItem: { object_id: prId, target_hash: postId1, created_at: 430, ciphertext: bytesToHex(prCt) },
+    recipientSecretKey: alice.kem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(wrongKemRes.ok, false);
+  assert.equal(wrongKemRes.reason, BoardRejectReason.DecryptFailed);
+
+  // 6. Ephemeral anonymous Jobs listing + non-author edit rejection + ephemeral anonymous Job reply
+  const jobId = '76'.repeat(32);
+  const jobEdit = deriveAnonEditKeypair({ entropy: aliceEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: jobId });
+  const jobKem = deriveAnonReplyKemKeypair({ entropy: aliceEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: jobId });
+  const jobCt = await sealJobListing({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: jobId,
+    op: JobsOp.CreateListing,
+    fields: {
+      title: 'Anonymous Policy Profile',
+      body: 'Looking quietly.',
+      attribution: 'anonymous',
+      job: {
+        v: 1,
+        kind: JobCardKind.Talent,
+        track: 'Policy',
+        experience: ExperienceBand.Senior,
+        work_type: WorkType.FullTime,
+        location: 'Remote',
+        skills: 'policy, strategy',
+        status: JobStatus.Open,
+        availability: Availability.Open,
+      },
+    },
+    anonEditSeed: jobEdit.seed,
+    anonKemPub: jobKem.publicKey,
+  });
+  const openedJob = await openAndVerifyJobListing({
+    rawItem: { object_id: jobId, created_at: 440, ciphertext: bytesToHex(jobCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedJob.ok, true);
+  assert.equal(openedJob.item.authorClaimSeq, null);
+  assert.equal(openedJob.item.authorPkHex, null);
+  assert.equal(openedJob.item.anonEditPkHex, jobEdit.publicKeyHex);
+
+  const bobJobEditKey = deriveAnonEditKeypair({ entropy: bobEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: jobId });
+  const bobJobEditId = '77'.repeat(32);
+  const bobJobEditCt = await sealJobListing({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: bobJobEditId,
+    op: JobsOp.EditListing,
+    fields: {
+      targetObjectId: jobId,
+      title: 'Hijacked Profile',
+      body: 'Bad',
+      job: openedJob.item.fields.job,
+    },
+    anonEditSeed: bobJobEditKey.seed,
+  });
+  const bobJobEdit = await openAndVerifyJobListing({
+    rawItem: { object_id: bobJobEditId, created_at: 445, ciphertext: bytesToHex(bobJobEditCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  const projectedJobs = projectJobListings({ items: [openedJob.item, bobJobEdit.item] });
+  assert.equal(projectedJobs.length, 1);
+  assert.equal(projectedJobs[0].title, 'Anonymous Policy Profile');
+
+  const jobReplyId = '78'.repeat(32);
+  const bobJobReplySender = deriveAnonEditKeypair({ entropy: bobEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: jobReplyId });
+  const jobReplyCt = await sealJobReply({
+    recipientKemPub: jobKem.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: jobReplyId,
+    listingObjectId: jobId,
+    body: 'Interested confidentially.',
+    anonSenderSeed: bobJobReplySender.seed,
+  });
+  const openedJobReply = await openAndVerifyJobReply({
+    rawItem: { object_id: jobReplyId, target_hash: jobId, created_at: 450, ciphertext: bytesToHex(jobReplyCt) },
+    recipientSecretKey: jobKem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedJobReply.ok, true);
+  assert.equal(openedJobReply.reply.attribution, 'anonymous');
+  assert.equal(openedJobReply.reply.senderClaimSeq, null);
+  assert.equal(openedJobReply.reply.senderPkHex, null);
 });

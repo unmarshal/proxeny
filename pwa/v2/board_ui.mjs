@@ -12,6 +12,8 @@ import {
   BoardContentKind,
   BoardOp,
   BoardVisibility,
+  deriveAnonEditKeypair,
+  deriveAnonReplyKemKeypair,
   formatBoardAuthorLabel,
   MAX_BODY_LEN,
   MAX_SUBJECT_LEN,
@@ -269,19 +271,44 @@ export function mountBoardController({
         const ownPks = new Set(
           [ctx.identity?.personaPk0Hex, ctx.identity?.persistentPersonaPk0Hex].filter(Boolean),
         );
-        const ownPostIds = new Set(
-          verifiedPosts
-            .filter(p => p.op === BoardOp.CreatePost && ownPks.has(p.authorPkHex))
-            .map(p => p.objectId),
-        );
-        if (ownPostIds.size > 0 && rawResponses.length > 0) {
-          const kemKeypair = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep);
+        const ownPostIds = new Set();
+        const ownAnonPostIds = new Set();
+        for (const p of verifiedPosts) {
+          if (p.op !== BoardOp.CreatePost) continue;
+          if (p.anonEditPkHex) {
+            const derived = deriveAnonEditKeypair({
+              entropy,
+              deploymentId: ctx.config.deploymentId,
+              epoch: ep,
+              objectId: p.objectId,
+            });
+            if (derived.publicKeyHex === p.anonEditPkHex) {
+              ownAnonPostIds.add(p.objectId);
+            }
+          } else if (ownPks.has(p.authorPkHex)) {
+            ownPostIds.add(p.objectId);
+          }
+        }
+        if ((ownPostIds.size > 0 || ownAnonPostIds.size > 0) && rawResponses.length > 0) {
+          const kemKeypair = ownPostIds.size > 0 ? deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep) : null;
           for (const rawResp of rawResponses) {
             const targetId = typeof rawResp?.target_hash === 'string' ? rawResp.target_hash.toLowerCase() : '';
-            if (!ownPostIds.has(targetId)) continue;
+            let recipientSecretKey = null;
+            if (ownAnonPostIds.has(targetId)) {
+              recipientSecretKey = deriveAnonReplyKemKeypair({
+                entropy,
+                deploymentId: ctx.config.deploymentId,
+                epoch: ep,
+                objectId: targetId,
+              }).secretKey;
+            } else if (ownPostIds.has(targetId) && kemKeypair) {
+              recipientSecretKey = kemKeypair.secretKey;
+            } else {
+              continue;
+            }
             const opened = await openAndVerifyPrivateReply({
               rawItem: rawResp,
-              recipientSecretKey: kemKeypair.secretKey,
+              recipientSecretKey,
               deploymentId: ctx.config.deploymentId,
               epoch: ep,
               protocolState: ctx.protocolState,
@@ -306,7 +333,15 @@ export function mountBoardController({
     }
   }
 
-  async function publishBoardOp({ kind, op, fields, targetHash = null, guard = null }) {
+  async function publishBoardOp({
+    kind,
+    op,
+    fields,
+    targetHash = null,
+    anonymous = false,
+    anonTargetObjectId = null,
+    guard = null,
+  }) {
     const ctx = getContext();
     if (!ctx?.session || !ctx?.config || !ctx?.boardKeyHex || !ctx?.identity || !ctx?.standing?.confirmedClaimSeq) {
       throw new Error('Board session or verified claim is not ready.');
@@ -315,6 +350,28 @@ export function mountBoardController({
     const ep = BigInt(ctx.targetEpoch);
     const objectId = randomHex32();
     const boardKey = hexToBytes(ctx.boardKeyHex);
+    const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
+
+    let sealArgs;
+    if (anonymous && op === BoardOp.CreatePost) {
+      const anonEdit = deriveAnonEditKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId });
+      const anonKem = deriveAnonReplyKemKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId });
+      sealArgs = { anonEditSeed: anonEdit.seed, anonKemPub: anonKem.publicKey };
+    } else if (anonTargetObjectId) {
+      const anonEdit = deriveAnonEditKeypair({
+        entropy,
+        deploymentId: ctx.config.deploymentId,
+        epoch: ep,
+        objectId: anonTargetObjectId,
+      });
+      sealArgs = { anonEditSeed: anonEdit.seed };
+    } else {
+      sealArgs = {
+        authorClaimSeq: ctx.standing.confirmedClaimSeq,
+        personaSeed: ctx.identity.personaSeed0,
+      };
+    }
+
     const ciphertext = await sealBoardPayload({
       boardKey,
       deploymentId: ctx.config.deploymentId,
@@ -324,14 +381,13 @@ export function mountBoardController({
       targetHash,
       op,
       fields,
-      authorClaimSeq: ctx.standing.confirmedClaimSeq,
-      personaSeed: ctx.identity.personaSeed0,
+      ...sealArgs,
     });
     await ctx.session.postContent(kind, {
       epoch: ep,
       claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
       personaSeed: ctx.identity.personaSeed0,
-      entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+      entropy,
       ciphertext,
       objectId,
       targetHash,
@@ -348,12 +404,24 @@ export function mountBoardController({
     }
     guard?.assertAllowed?.();
     const ep = BigInt(ctx.targetEpoch);
-    const recipientClaim = ctx.protocolState?.claims?.get(BigInt(post.authorClaimSeq));
-    if (!recipientClaim?.kemPubE) {
-      throw new Error('Post author encryption key is unavailable.');
+    const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
+    let recipientKemPub;
+    if (post.anonKemPub) {
+      recipientKemPub = decodeBase64(post.anonKemPub);
+    } else {
+      const recipientClaim = post.authorClaimSeq != null
+        ? ctx.protocolState?.claims?.get(BigInt(post.authorClaimSeq))
+        : null;
+      if (!recipientClaim?.kemPubE) {
+        throw new Error('Post author encryption key is unavailable.');
+      }
+      recipientKemPub = decodeBase64(recipientClaim.kemPubE);
     }
-    const recipientKemPub = decodeBase64(recipientClaim.kemPubE);
     const objectId = randomHex32();
+    const isAnonSender = attribution === AttributionMode.Anonymous;
+    const anonSender = isAnonSender
+      ? deriveAnonEditKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId })
+      : null;
     const ciphertext = await sealPrivateReply({
       recipientKemPub,
       deploymentId: ctx.config.deploymentId,
@@ -361,15 +429,19 @@ export function mountBoardController({
       objectId,
       postObjectId: post.objectId,
       body,
-      attribution,
-      senderClaimSeq: ctx.standing.confirmedClaimSeq,
-      personaSeed: ctx.identity.personaSeed0,
+      ...(isAnonSender
+        ? { anonSenderSeed: anonSender.seed }
+        : {
+          attribution,
+          senderClaimSeq: ctx.standing.confirmedClaimSeq,
+          personaSeed: ctx.identity.personaSeed0,
+        }),
     });
     await ctx.session.postContent(BoardContentKind.Responses, {
       epoch: ep,
       claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
       personaSeed: ctx.identity.personaSeed0,
-      entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+      entropy,
       ciphertext,
       objectId,
       targetHash: post.objectId,
@@ -443,16 +515,34 @@ export function mountBoardController({
     statusMessage = 'Handle tag banned. Eviction takes effect at the next term rollover.';
   }
 
+  function isOwnBoardItem(item, viewerPkHex, ctx) {
+    if (item?.anonEditPkHex && ctx?.vaultRecord?.entropyHex && ctx?.config?.deploymentId) {
+      try {
+        const derived = deriveAnonEditKeypair({
+          entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+          deploymentId: ctx.config.deploymentId,
+          epoch: BigInt(item.epoch ?? ctx.targetEpoch),
+          objectId: item.objectId,
+        });
+        return derived.publicKeyHex === item.anonEditPkHex;
+      } catch {
+        return false;
+      }
+    }
+    const pk = item?.authorPkHex ?? item?.senderPkHex ?? '';
+    return Boolean(pk && pk === viewerPkHex);
+  }
+
   function buildAuthorControl({ item, viewerPkHex, mutedSet, ctx }) {
     const isAnon = item?.attribution === AttributionMode.Anonymous;
-    const pk = item.authorPkHex ?? item.senderPkHex ?? '';
-    const isSelf = pk === viewerPkHex;
+    const isSelf = isOwnBoardItem(item, viewerPkHex, ctx);
     if (isAnon) {
       return el('span', {
         className: 'outline-author-self',
         textContent: isSelf ? 'Anonymous (you)' : 'Anonymous',
       });
     }
+    const pk = item.authorPkHex ?? item.senderPkHex ?? '';
     const label = formatAuthorLabel(item);
     const claimSeq = item.authorClaimSeq ?? item.senderClaimSeq ?? null;
     const protocolState = ctx?.protocolState ?? null;
@@ -682,6 +772,7 @@ export function mountBoardController({
               await publishBoardOp({
                 kind: BoardContentKind.Board,
                 op: BoardOp.EditPost,
+                anonTargetObjectId: post.anonEditPkHex ? post.objectId : null,
                 fields: {
                   targetObjectId: post.objectId,
                   subject: subjectInput.value,
@@ -993,7 +1084,7 @@ export function mountBoardController({
     }
 
     const isExpanded = expandedPosts.has(post.objectId);
-    const isOwn = post.authorPkHex === viewerPkHex;
+    const isOwn = isOwnBoardItem(post, viewerPkHex, ctx);
     const isArchivedTerm = Boolean(post.isArchivedTerm);
     const isReplying = activeInline?.kind === 'reply_post' && activeInline.postId === post.objectId;
     const isEditing = activeInline?.kind === 'edit_post' && activeInline.postId === post.objectId;
@@ -1090,6 +1181,7 @@ export function mountBoardController({
                   await publishBoardOp({
                     kind: BoardContentKind.Board,
                     op: BoardOp.DeletePost,
+                    anonTargetObjectId: post.anonEditPkHex ? post.objectId : null,
                     fields: { targetObjectId: post.objectId },
                   });
                 }),
@@ -1505,14 +1597,15 @@ export function mountBoardController({
           disabled: disabled || !canPublishPosts,
           textContent: 'Publish post',
           onClick: () => void runBusy('Generating membership proof & encrypting post…', async () => {
+            const isAnonPost = attrSelect?.value === AttributionMode.Anonymous;
             const newId = await publishBoardOp({
               kind: BoardContentKind.Board,
               op: BoardOp.CreatePost,
+              anonymous: isAnonPost,
               fields: {
                 subject: subjectInput.value,
                 category: categorySelect.value,
                 body: bodyInput.value,
-                ...(attrSelect?.value === AttributionMode.Anonymous ? { attribution: AttributionMode.Anonymous } : {}),
               },
               guard: composeGuard,
             });
