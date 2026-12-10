@@ -13,6 +13,7 @@ import {
   V2_STORAGE_FLAG_KEY,
 } from './v2/runtime.mjs';
 import { mountBoardController } from './v2/board_ui.mjs';
+import { mountMessagesController } from './v2/messages_ui.mjs';
 import { OnboardingStep } from './v2/onboarding.mjs';
 import { mountOnboardingController } from './v2/onboarding_ui.mjs';
 import { mountPollsController } from './v2/polls_ui.mjs';
@@ -366,6 +367,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   }
 
   let board = null;
+  let messages = null;
   let polls = null;
   let onboarding = null;
   const syncMemberTabs = ({ view } = {}) => {
@@ -387,18 +389,8 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       membershipVisible: showingMembership,
     });
     board?.setActive(showingBoard);
+    messages?.setActive(showingMessages);
     polls?.setActive(showingPolls);
-    if (messagesRoot) {
-      messagesRoot.hidden = !showingMessages;
-      if (showingMessages) {
-        renderComingSoonSection(
-          messagesRoot,
-          '02 / Between two members',
-          'Messages',
-          'End-to-end encrypted direct messaging & contact exchange is coming next in Phase 4.',
-        );
-      }
-    }
   };
 
   onboarding = mountOnboardingController({
@@ -411,6 +403,20 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     onStateChange: syncMemberTabs,
   });
 
+  messages = mountMessagesController({
+    rootEl: messagesRoot,
+    badgeEl: byId('badge-messages'),
+    getContext: () => onboarding.getContext(),
+    onToggleSavedHandle: async (pkHex, shouldSave) => {
+      await onboarding.setSavedHandle(pkHex, shouldSave);
+      messages.refresh();
+    },
+    onToggleIgnoredPeer: async (pkHex, shouldIgnore) => {
+      await onboarding.setIgnoredPeer(pkHex, shouldIgnore);
+      messages.refresh();
+    },
+  });
+
   board = mountBoardController({
     rootEl: boardRoot,
     badgeEl: byId('badge-board'),
@@ -418,6 +424,11 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     onToggleMute: async (pkHex, shouldMute) => {
       await onboarding.setMuted(pkHex, shouldMute);
       board.refresh();
+    },
+    onDirectMessage: peerPkHex => {
+      activeMemberTab = 'messages';
+      messages.openConversationWithPeer(peerPkHex);
+      syncMemberTabs({ view: onboarding.getContext().view });
     },
   });
 
@@ -456,6 +467,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   lockBtnEl?.addEventListener('click', () => {
     activeMemberTab = 'board';
     board.setActive(false);
+    messages.setActive(false);
     polls.setActive(false);
     onboarding.lock();
   });
@@ -697,6 +709,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     },
     dispose: () => {
       polls.dispose();
+      messages.dispose();
       board.dispose();
       onboarding.dispose();
       v2Runtime.dispose();

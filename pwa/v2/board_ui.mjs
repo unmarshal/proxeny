@@ -90,6 +90,7 @@ export function mountBoardController({
   badgeEl = null,
   getContext,
   onToggleMute,
+  onDirectMessage = null,
 }) {
   let active = false;
   let loading = false;
@@ -353,6 +354,18 @@ export function mountBoardController({
 
     if (isOpen) {
       wrap.appendChild(el('span', { className: 'handle-menu', role: 'menu' }, [
+        onDirectMessage
+          ? el('button', {
+            type: 'button',
+            role: 'menuitem',
+            textContent: `Direct message ${label}`,
+            onClick: ev => {
+              ev.stopPropagation();
+              openHandleMenuKey = null;
+              onDirectMessage(pk);
+            },
+          })
+          : null,
         el('button', {
           type: 'button',
           role: 'menuitem',

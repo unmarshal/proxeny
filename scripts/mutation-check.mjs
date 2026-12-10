@@ -1941,6 +1941,40 @@ const MUTANTS = [
     description: 'openPollBallot accepts out-of-range choice index >= optionCount',
   },
 
+  // --- pwa/v2/messages.mjs ---
+  {
+    id: 'DM01',
+    file: 'pwa/v2/messages.mjs',
+    suite: 'tests/v2/messages.mjs',
+    target: '  const expectedThreadHash = deriveDmThreadHash(deploymentId, ep, senderPkHex, recipientPkHex);\n  if (expectedThreadHash !== threadHash) {\n    return { ok: false, reason: BoardRejectReason.InvalidPayload };\n  }',
+    replacement: '  if (false) {}',
+    description: 'openAndVerifyDirectMessage skips threadHash participant binding check',
+  },
+  {
+    id: 'DM02',
+    file: 'pwa/v2/messages.mjs',
+    suite: 'tests/v2/messages.mjs',
+    target: '  if (!sigOk) {\n    return { ok: false, reason: BoardRejectReason.InvalidAuthorSig };\n  }',
+    replacement: '  if (false) {}',
+    description: 'openAndVerifyDirectMessage skips Ed25519 sender signature check',
+  },
+  {
+    id: 'DM03',
+    file: 'pwa/v2/messages.mjs',
+    suite: 'tests/v2/messages.mjs',
+    target: '    } else if (item.op === DmOp.DeleteMessage) {\n      const target = conv.messagesById.get(item.targetMessageId);\n      if (!target) continue;\n      if (target.senderPkHex !== item.senderPkHex) continue;',
+    replacement: '    } else if (item.op === DmOp.DeleteMessage) {\n      const target = conv.messagesById.get(item.targetMessageId);\n      if (!target) continue;',
+    description: 'projectDmConversations allows a peer to delete someone else DM',
+  },
+  {
+    id: 'DM04',
+    file: 'pwa/v2/messages.mjs',
+    suite: 'tests/v2/messages.mjs',
+    target: '  const visible = showIgnored ? all : all.filter(c => !c.ignored);',
+    replacement: '  const visible = all;',
+    description: 'projectDmConversations leaks set-aside conversations when showIgnored is false',
+  },
+
   // --- scripts/mutation-check.mjs ---
   {
     id: 'MC01',

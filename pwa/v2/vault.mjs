@@ -261,6 +261,25 @@ export function normalizeVaultRecord(raw) {
       votedPolls[pollId.toLowerCase()] = choiceIdx;
     }
   }
+  const normalizePkList = (arr, fieldName) => {
+    const out = [];
+    if (arr == null) return out;
+    if (!Array.isArray(arr)) throw new Error(`Invalid vault ${fieldName}`);
+    const seen = new Set();
+    for (const pk of arr) {
+      if (typeof pk !== 'string' || !HEX_32B_RE.test(pk.toLowerCase())) {
+        throw new Error(`Invalid vault ${fieldName} entry`);
+      }
+      const norm = pk.toLowerCase();
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+    return out;
+  };
+  const savedHandles = normalizePkList(raw.savedHandles, 'savedHandles');
+  const ignoredPks = normalizePkList(raw.ignoredPks, 'ignoredPks');
   return {
     version: 1,
     entropyHex: raw.entropyHex,
@@ -270,6 +289,8 @@ export function normalizeVaultRecord(raw) {
     handleClaimSeq,
     mutedPks,
     votedPolls,
+    savedHandles,
+    ignoredPks,
   };
 }
 

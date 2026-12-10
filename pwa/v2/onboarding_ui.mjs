@@ -1729,6 +1729,32 @@ export function mountOnboardingController({
       }
       render();
     },
+    async setSavedHandle(peerPkHex, shouldSave) {
+      const current = activeVault?.getCached?.();
+      if (!current) throw new Error('Membership is locked');
+      const norm = String(peerPkHex).toLowerCase();
+      const set = new Set(current.savedHandles ?? []);
+      if (shouldSave) set.add(norm);
+      else set.delete(norm);
+      const saved = await activeVault.save({ ...current, savedHandles: [...set] });
+      if (saved.status !== VaultStatus.Saved) {
+        throw new Error(`Could not update saved handles (${saved.status})`);
+      }
+      render();
+    },
+    async setIgnoredPeer(peerPkHex, shouldIgnore) {
+      const current = activeVault?.getCached?.();
+      if (!current) throw new Error('Membership is locked');
+      const norm = String(peerPkHex).toLowerCase();
+      const set = new Set(current.ignoredPks ?? []);
+      if (shouldIgnore) set.add(norm);
+      else set.delete(norm);
+      const saved = await activeVault.save({ ...current, ignoredPks: [...set] });
+      if (saved.status !== VaultStatus.Saved) {
+        throw new Error(`Could not update ignored conversations (${saved.status})`);
+      }
+      render();
+    },
     getBoardKeyBytes: epoch => {
       const rec = activeVault?.getCached?.();
       const hex = rec?.boardKeys?.[String(epoch)] ?? null;

@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const suites = ['wire', 'replay', 'sync', 'client', 'prover', 'signals', 'config', 'sw', 'pwa_session', 'onboarding', 'board', 'polls', 'mutation_gate'];
+const suites = ['wire', 'replay', 'sync', 'client', 'prover', 'signals', 'config', 'sw', 'pwa_session', 'onboarding', 'board', 'polls', 'messages', 'mutation_gate'];
 const files = suites.map(name => fileURLToPath(new URL('./v2/' + name + '.mjs', import.meta.url)));
 const result = spawnSync(
   process.execPath,
