@@ -18,7 +18,7 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import * as sdk from '../sdk/v2/index.mjs';
 import { deriveAdminSigningKeypairs } from '../pwa/v2/admin.mjs';
-import { encodeInviteBundleFragment, generateRecoveryMnemonic } from '../pwa/v2/vault.mjs';
+import { encodeInviteBundleFragment, generateRecoveryMnemonic, parseRecoveryMnemonic } from '../pwa/v2/vault.mjs';
 import { startPwa } from '../pwa/serve.mjs';
 import { spawnWatched } from '../tests/v2/cdp.mjs';
 import { build } from './build.mjs';
@@ -253,12 +253,37 @@ async function main() {
     await sdk.activateEpoch({ transport: adminTransport, state: session.state, epoch, operatorSeed: coordSeed });
   }
 
+  const boardKeysByEpoch = new Map([[String(epoch), boardKey]]);
+  const adminEntropyBytes = adminMnemonic ? parseRecoveryMnemonic(adminMnemonic).entropy : null;
+
+  async function currentActiveEpoch() {
+    return session.state.liveEpoch ?? session.state.latestEpoch ?? epoch;
+  }
+
+  async function resolveDevBoardKey(targetEp) {
+    const keyStr = String(targetEp);
+    if (boardKeysByEpoch.has(keyStr)) return boardKeysByEpoch.get(keyStr);
+    if (adminEntropyBytes) {
+      const unwrapped = await sdk.unwrapAdminEpochKey({
+        state: session.state,
+        epoch: targetEp,
+        entropy: adminEntropyBytes,
+      });
+      boardKeysByEpoch.set(keyStr, unwrapped);
+      return unwrapped;
+    }
+    return boardKey;
+  }
+
   async function refreshBootstrapJson() {
+    const activeEp = await currentActiveEpoch();
+    const activeBk = await resolveDevBoardKey(activeEp).catch(() => boardKey);
+    const activeReadToken = { kind: 'read-token', token: sdk.deriveReadToken(activeBk, deploymentId, activeEp) };
     session = await sdk.syncStateLog({
       ...session,
       transport: adminTransport,
       anchor,
-      blobCredential: readToken,
+      blobCredential: activeReadToken,
       verifyingKeys: sdk.DEFAULT_V2_VERIFYING_KEYS,
     });
     const head = await adminTransport.checkpointHead();
@@ -295,9 +320,13 @@ async function main() {
 
   async function autoWrapConfirmedClaims() {
     const headRaw = await refreshBootstrapJson();
+    const activeEp = await currentActiveEpoch();
+    const activeBk = await resolveDevBoardKey(activeEp);
+    const activeReadToken = { kind: 'read-token', token: sdk.deriveReadToken(activeBk, deploymentId, activeEp) };
     const pendingClaimSeqs = [];
     for (const [seq, claim] of session.state.claims.entries()) {
-      if (claim.epoch === epoch && claim.slot === sdk.PersonaSlot.Primary && !adminWrappedClaims.has(String(seq))) {
+      const key = `${String(activeEp)}:${String(seq)}`;
+      if (claim.epoch === activeEp && claim.slot === sdk.PersonaSlot.Primary && !adminWrappedClaims.has(key)) {
         pendingClaimSeqs.push(seq);
       }
     }
@@ -306,27 +335,28 @@ async function main() {
     await sdk.uploadAdminWrapBatch({
       transport: adminTransport,
       state: session.state,
-      epoch,
+      epoch: activeEp,
       admin: adminActor,
       claimSeqs: batchSeqs,
-      boardKey,
+      boardKey: activeBk,
       rawCheckpoint: headRaw,
-      credential: readToken,
+      credential: activeReadToken,
     });
-    for (const seq of batchSeqs) adminWrappedClaims.add(String(seq));
-    console.log(`\n[dev] Uploaded admin board-key wrap for claim(s): ${batchSeqs.map(String).join(', ')}`);
+    for (const seq of batchSeqs) adminWrappedClaims.add(`${String(activeEp)}:${String(seq)}`);
+    console.log(`\n[dev] Uploaded admin board-key wrap for Term ${String(activeEp)} claim(s): ${batchSeqs.map(String).join(', ')}`);
     safePrompt();
   }
 
   // Auto-seal pending joins and upload admin board-key wraps for newly confirmed primary claims
-  // every 3 seconds so onboarding and 12-word new-device restores work end-to-end.
+  // across ALL active epochs (Term 1, Term 2, ...) every 3 seconds.
   sealTimer = setInterval(() => {
     void (async () => {
       try {
         await refreshBootstrapJson();
-        await sdk.sealEpoch({ transport: adminTransport, state: session.state, epoch, operatorSeed: coordSeed });
+        const activeEp = await currentActiveEpoch();
+        await sdk.sealEpoch({ transport: adminTransport, state: session.state, epoch: activeEp, operatorSeed: coordSeed });
         await refreshBootstrapJson();
-        console.log('\n[dev] Sealed pending enrollment batch!');
+        console.log(`\n[dev] Sealed pending Term ${String(activeEp)} enrollment batch!`);
         safePrompt();
       } catch {
         // Expected when no pending joins are queued.
@@ -376,13 +406,15 @@ async function main() {
     void (async () => {
       try {
         await refreshBootstrapJson();
+        const activeEp = await currentActiveEpoch();
+        const activeBk = await resolveDevBoardKey(activeEp);
         const invite = await sdk.createInvite({
           transport: adminTransport,
           deploymentId,
-          epoch,
+          epoch: activeEp,
           admin: adminActor,
           directoryId: BigInt(dirId),
-          boardKey,
+          boardKey: activeBk,
           validEpochs: 2,
         });
         const bundle = { code: invite.code, cert: invite.cert };

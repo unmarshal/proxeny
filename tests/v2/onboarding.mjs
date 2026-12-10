@@ -436,6 +436,66 @@ test('deriveOnboardingView projects all 10 onboarding and restore steps purely f
     HandleAvailability.Invalid,
   );
   assert.equal(findOwnedHandle({ resolvedHandles: resolvedOwned, personaPkHex: identity.personaPk0Hex })?.handle, 'alice');
+
+  // 11. Term 2+ rollover without K_board(e) yet: ClaimRolloverPersona -> AwaitRolloverWrap -> NameHandle,
+  // plus RolloverSeparation privacy-pause detection when effectiveOpenId already performed a claim or join.
+  const noKeyVault = { ...baseVault, boardKeys: {} };
+  const rolloverClaimView = deriveOnboardingView({
+    deploymentId: d,
+    vault: noKeyVault,
+    protocolState: makeState({ admitted: true, sealed: true }),
+    progress: { ...emptyRolloverProgress(), joinedEpoch: String(e), joinSessionId: 'open-1', joinStatus: JoinStatus.Confirmed },
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-1',
+  });
+  assert.equal(rolloverClaimView.step, OnboardingStep.ClaimRolloverPersona);
+  assert.equal(rolloverClaimView.rolloverSeparationBlocked, true, 'Same openId as join must surface privacy pause');
+
+  const rolloverClaimFreshOpen = deriveOnboardingView({
+    deploymentId: d,
+    vault: noKeyVault,
+    protocolState: makeState({ admitted: true, sealed: true }),
+    progress: { ...emptyRolloverProgress(), joinedEpoch: String(e), joinSessionId: 'open-1', joinStatus: JoinStatus.Confirmed },
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-2',
+  });
+  assert.equal(rolloverClaimFreshOpen.step, OnboardingStep.ClaimRolloverPersona);
+  assert.equal(rolloverClaimFreshOpen.rolloverSeparationBlocked, false);
+
+  // After rollover claim lands without boardKey, step MUST be AwaitRolloverWrap (not EnrolledReady!).
+  const rolloverWrapView = deriveOnboardingView({
+    deploymentId: d,
+    vault: noKeyVault,
+    protocolState: makeState({ admitted: true, sealed: true, claimPk: identity.personaPk0Hex, claimSeq: 90n, named: false }),
+    progress: emptyRolloverProgress(),
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-2',
+  });
+  assert.equal(rolloverWrapView.step, OnboardingStep.AwaitRolloverWrap);
+
+  // ReadyToJoinEpoch in the same openId as a previous term's claim must flag rolloverSeparationBlocked.
+  const joinBlockedView = deriveOnboardingView({
+    deploymentId: d,
+    vault: noKeyVault,
+    protocolState: makeState({ admitted: true, sealed: false }),
+    progress: {
+      ...emptyRolloverProgress(),
+      claimedSlots: {
+        '1:0': {
+          status: ClaimSlotStatus.Confirmed,
+          sessionId: 'open-1',
+          personaPkHex: identity.personaPk0Hex,
+          nullifier: null,
+          linkTag: null,
+          retryCount: 0,
+        },
+      },
+    },
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-1',
+  });
+  assert.equal(joinBlockedView.step, OnboardingStep.ReadyToJoinEpoch);
+  assert.equal(joinBlockedView.rolloverSeparationBlocked, true);
 });
 
 test('verified blob cache rejects tampered cached bytes and createDefaultBlobCredential skips PoW for cached blobs or boardKey read-tokens', async () => {

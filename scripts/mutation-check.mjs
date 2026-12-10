@@ -1773,6 +1773,22 @@ const MUTANTS = [
     description: 'deriveOnboardingView displays colliding handle from vault even when another member won FirstClaimWins',
   },
   {
+    id: 'OB08',
+    file: 'pwa/v2/onboarding.mjs',
+    suite: 'tests/v2/onboarding.mjs',
+    target: '  if (standing.confirmedClaimSeq !== null) {\n    if (!boardKeyHex) {\n      return {\n        step: OnboardingStep.AwaitRolloverWrap,',
+    replacement: '  if (standing.confirmedClaimSeq !== null) {\n    if (false) {\n      return {\n        step: OnboardingStep.AwaitRolloverWrap,',
+    description: 'deriveOnboardingView skips AwaitRolloverWrap when rollover claim landed without K_board',
+  },
+  {
+    id: 'OB09',
+    file: 'pwa/v2/onboarding.mjs',
+    suite: 'tests/v2/onboarding.mjs',
+    target: '  if (!boardKeyHex) {\n    const joinOrSealSameOpen = Boolean(',
+    replacement: '  if (false) {\n    const joinOrSealSameOpen = Boolean(',
+    description: 'deriveOnboardingView skips ClaimRolloverPersona on Term 2+ rollover before K_board wrap',
+  },
+  {
     id: 'BC01',
     file: 'pwa/v2/blob_cache.mjs',
     suite: 'tests/v2/onboarding.mjs',

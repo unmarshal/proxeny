@@ -687,6 +687,7 @@ export function mountOnboardingController({
       progress,
       sessionPosture: posture,
       resolvedHandles,
+      effectiveOpenId: session?.getEffectiveOpenId?.() ?? null,
     });
     lastView = view;
 
@@ -748,6 +749,7 @@ export function mountOnboardingController({
     const shouldPollCheckpoint = (
       view.step === OnboardingStep.AwaitEnrollmentSeal
       || view.step === OnboardingStep.AwaitClaimConfirmation
+      || view.step === OnboardingStep.AwaitRolloverWrap
       || (view.step === OnboardingStep.AwaitAdmission && Boolean(view.boardKeyHex))
     );
     if (shouldPollCheckpoint) {
@@ -755,7 +757,12 @@ export function mountOnboardingController({
         sealPollTimer = window.setInterval(() => {
           if (busyMessage) return;
           void runtime.sync()
-            .then(() => ensureResolvedHandles(runtime))
+            .then(async () => {
+              if (lastView?.step === OnboardingStep.AwaitRolloverWrap && activeVault?.getCached?.()) {
+                await tryRecoverBoardKeyFromWrap(runtime, lastView, activeVault.getCached()).catch(() => {});
+              }
+              await ensureResolvedHandles(runtime);
+            })
             .then(() => render())
             .catch(() => {});
         }, 3000);
@@ -806,7 +813,9 @@ export function mountOnboardingController({
     if (
       !view.boardKeyHex
       && view.standing?.confirmedClaimSeq
-      && (view.step === OnboardingStep.EnrolledReady || view.step === OnboardingStep.NameHandle)
+      && (view.step === OnboardingStep.EnrolledReady
+        || view.step === OnboardingStep.NameHandle
+        || view.step === OnboardingStep.AwaitRolloverWrap)
       && !busyMessage
       && !wrapRecoverInFlight
     ) {
@@ -857,7 +866,13 @@ export function mountOnboardingController({
       children.push(buildProgressMeter(1, 'Step 1 of 4 · Invitation'));
     } else if (view.step === OnboardingStep.ConfirmSeedBackup) {
       children.push(buildProgressMeter(2, 'Step 2 of 4 · Recovery phrase'));
-    } else if (view.step === OnboardingStep.AwaitAdmission || view.step === OnboardingStep.ReadyToJoinEpoch || view.step === OnboardingStep.AwaitEnrollmentSeal) {
+    } else if (
+      view.step === OnboardingStep.AwaitAdmission
+      || view.step === OnboardingStep.ReadyToJoinEpoch
+      || view.step === OnboardingStep.AwaitEnrollmentSeal
+      || view.step === OnboardingStep.ClaimRolloverPersona
+      || view.step === OnboardingStep.AwaitRolloverWrap
+    ) {
       children.push(buildProgressMeter(4, 'Step 4 of 4 · Activating pass'));
     } else if (view.step === OnboardingStep.ClaimHandle || view.step === OnboardingStep.NameHandle || view.step === OnboardingStep.RetryPendingClaim || view.step === OnboardingStep.AwaitClaimConfirmation) {
       children.push(buildProgressMeter(4, 'Step 4 of 4 · Choose @handle'));
@@ -1428,6 +1443,35 @@ export function mountOnboardingController({
       }
 
       case OnboardingStep.ReadyToJoinEpoch: {
+        if (view.rolloverSeparationBlocked) {
+          return el('div', { className: 'card onboarding-card' }, [
+            el('div', { className: 'panel-head' }, [el('h3', { textContent: `Term ${view.targetEpoch} privacy pause` })]),
+            el('div', { className: 'panel-body stack' }, [
+              el('div', { className: 'onboarding-intro' }, [
+                el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch} rollover` }),
+                el('h2', { textContent: 'Reopen in a fresh session to join' }),
+                el('p', {
+                  className: 'hint',
+                  textContent: `To prevent the server from linking your previous term’s handle to your Term ${view.targetEpoch} pass, enrollment runs in a separate app-open after your current 5-minute session window ends.`,
+                }),
+              ]),
+              el('p', {
+                className: 'hint',
+                textContent: 'Close this tab and come back in a few minutes (or after the 5-minute cooldown) to join Term ' + view.targetEpoch + '.',
+              }),
+              el('div', { className: 'actions' }, [
+                el('button', {
+                  type: 'button',
+                  className: 'secondary compact',
+                  disabled,
+                  textContent: 'Check status',
+                  onClick: () => void runBusy('Checking session status…', () => runtime.sync()),
+                }),
+              ]),
+            ]),
+          ]);
+        }
+
         return el('div', { className: 'card onboarding-card' }, [
           el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Join term roll' })]),
           el('div', { className: 'panel-body stack' }, [
@@ -1454,6 +1498,95 @@ export function mountOnboardingController({
                 await runtime.sync();
               }),
             }),
+          ]),
+        ]);
+      }
+
+      case OnboardingStep.ClaimRolloverPersona: {
+        if (view.rolloverSeparationBlocked) {
+          return el('div', { className: 'card onboarding-card' }, [
+            el('div', { className: 'panel-head' }, [el('h3', { textContent: `Term ${view.targetEpoch} privacy pause` })]),
+            el('div', { className: 'panel-body stack' }, [
+              el('div', { className: 'onboarding-intro' }, [
+                el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch} rollover` }),
+                el('h2', { textContent: 'Reopen in a fresh session to claim your pass' }),
+                el('p', {
+                  className: 'hint',
+                  textContent: 'Your Term ' + view.targetEpoch + ' enrollment is sealed. To keep your enrollment unlinkable from your handle, claiming your new pass runs in a separate app-open after the 5-minute session window ends.',
+                }),
+              ]),
+              el('div', { className: 'actions' }, [
+                el('button', {
+                  type: 'button',
+                  className: 'secondary compact',
+                  disabled,
+                  textContent: 'Check status',
+                  onClick: () => void runBusy('Checking session status…', () => runtime.sync()),
+                }),
+              ]),
+            ]),
+          ]);
+        }
+
+        return el('div', { className: 'card onboarding-card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: `Term ${view.targetEpoch} pass` })]),
+          el('div', { className: 'panel-body stack' }, [
+            el('div', { className: 'onboarding-intro' }, [
+              el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch} rollover` }),
+              el('h2', { textContent: `Claim your Term ${view.targetEpoch} pass` }),
+              el('p', {
+                className: 'hint',
+                textContent: `You are on the Term ${view.targetEpoch} roll. Claim your new anonymous persona key so an administrator or peer can deliver this term’s encrypted community key to you.`,
+              }),
+            ]),
+            el('button', {
+              id: 'btn-claim-rollover-persona',
+              type: 'button',
+              className: 'onboarding-cta',
+              disabled,
+              textContent: `Claim Term ${view.targetEpoch} pass`,
+              onClick: () => void runBusy('Generating zero-knowledge claim proof…', async () => {
+                const entropy = hexToBytes(vaultRecord.entropyHex);
+                await session.claimPersona({
+                  epoch: BigInt(view.targetEpoch),
+                  slot: 0,
+                  entropy,
+                });
+                await runtime.sync();
+              }),
+            }),
+          ]),
+        ]);
+      }
+
+      case OnboardingStep.AwaitRolloverWrap: {
+        return el('div', { className: 'card onboarding-card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Awaiting community key' })]),
+          el('div', { className: 'panel-body stack' }, [
+            el('div', { className: 'onboarding-intro' }, [
+              el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch}` }),
+              el('h2', { textContent: 'Pass verified — waiting for community key' }),
+              el('p', {
+                className: 'hint',
+                textContent: `Your Term ${view.targetEpoch} pass is on the roll. Checking wrap batches every few seconds for an administrator or peer to deliver this term’s encrypted community key…`,
+              }),
+            ]),
+            buildStatusRow('Checking wrap batches for your community key…'),
+            el('div', { className: 'actions' }, [
+              el('button', {
+                id: 'btn-fetch-board-key',
+                type: 'button',
+                className: 'secondary compact',
+                disabled,
+                textContent: 'Check now',
+                onClick: () => void runBusy('Checking wrap batches for your community key…', async () => {
+                  const found = await tryRecoverBoardKeyFromWrap(runtime, view, vaultRecord);
+                  if (!found) {
+                    throw new Error('No key wrap uploaded for your claim yet. Try again shortly.');
+                  }
+                }),
+              }),
+            ]),
           ]),
         ]);
       }
@@ -1658,11 +1791,12 @@ export function mountOnboardingController({
                 let claimSeq = view.standing.confirmedClaimSeq ? BigInt(view.standing.confirmedClaimSeq) : null;
                 if (!isNamingOnly) {
                   updateBusy('Generating zero-knowledge claim proof…');
+                  const isInitialEpoch = view.targetEpoch === String(config?.genesis?.initial_epoch ?? 1);
                   const claimed = await session.claimPersona({
                     epoch: ep,
                     slot: 0,
                     entropy,
-                    modeOverride: RolloverMode.Day1Onboarding,
+                    ...(isInitialEpoch ? { modeOverride: RolloverMode.Day1Onboarding } : {}),
                   });
                   claimSeq = claimed.claimSeq;
                   await runtime.sync();

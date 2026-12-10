@@ -70,9 +70,11 @@ export const OnboardingStep = Object.freeze({
   AwaitAdmission: 'await_admission',
   ReadyToJoinEpoch: 'ready_to_join_epoch',
   AwaitEnrollmentSeal: 'await_enrollment_seal',
+  ClaimRolloverPersona: 'claim_rollover_persona',
   ClaimHandle: 'claim_handle',
   RetryPendingClaim: 'retry_pending_claim',
   AwaitClaimConfirmation: 'await_claim_confirmation',
+  AwaitRolloverWrap: 'await_rollover_wrap',
   NameHandle: 'name_handle',
   EnrolledReady: 'enrolled_ready',
 });
@@ -154,6 +156,7 @@ export function deriveOnboardingView({
   progress = null,
   sessionPosture = null,
   resolvedHandles = null,
+  effectiveOpenId = null,
 }) {
   if (!sessionPosture || sessionPosture.gate !== SessionGate.Ready || !protocolState) {
     return {
@@ -166,6 +169,7 @@ export function deriveOnboardingView({
       handle: null,
       verifiedHandle: null,
       handleCollision: false,
+      rolloverSeparationBlocked: false,
     };
   }
 
@@ -181,6 +185,7 @@ export function deriveOnboardingView({
       handle: null,
       verifiedHandle: null,
       handleCollision: false,
+      rolloverSeparationBlocked: false,
     };
   }
   const epochStr = String(targetEpoch);
@@ -196,6 +201,7 @@ export function deriveOnboardingView({
       handle: null,
       verifiedHandle: null,
       handleCollision: false,
+      rolloverSeparationBlocked: false,
     };
   }
 
@@ -217,6 +223,7 @@ export function deriveOnboardingView({
       handle: vault.handle ?? null,
       verifiedHandle,
       handleCollision: false,
+      rolloverSeparationBlocked: false,
     };
   }
 
@@ -224,7 +231,21 @@ export function deriveOnboardingView({
   const slotEntry = progress?.claimedSlots?.[slotKey] ?? null;
 
   if (standing.confirmedClaimSeq !== null) {
-    if (standing.hasPublishedName || vault.handle) {
+    if (!boardKeyHex) {
+      return {
+        step: OnboardingStep.AwaitRolloverWrap,
+        targetEpoch: epochStr,
+        identity,
+        standing,
+        boardKeyHex: null,
+        pendingClaim: null,
+        handle: null,
+        verifiedHandle: null,
+        handleCollision: false,
+        rolloverSeparationBlocked: false,
+      };
+    }
+    if (standing.hasPublishedName) {
       const displayHandle = handleCollision
         ? null
         : (verifiedHandle?.handle ?? vault.handle ?? null);
@@ -238,6 +259,7 @@ export function deriveOnboardingView({
         handle: displayHandle,
         verifiedHandle,
         handleCollision,
+        rolloverSeparationBlocked: false,
       };
     }
     return {
@@ -250,6 +272,7 @@ export function deriveOnboardingView({
       handle: null,
       verifiedHandle,
       handleCollision: false,
+      rolloverSeparationBlocked: false,
     };
   }
 
@@ -264,6 +287,7 @@ export function deriveOnboardingView({
       handle: vault.handle ?? null,
       verifiedHandle,
       handleCollision: false,
+      rolloverSeparationBlocked: false,
     };
   }
 
@@ -271,6 +295,11 @@ export function deriveOnboardingView({
     const joinPending = progress?.joinedEpoch === epochStr
       && progress?.joinStatus !== null
       && progress?.joinStatus !== JoinStatus.Rejected;
+    const claimUsedThisOpen = Boolean(
+      effectiveOpenId
+      && progress?.claimedSlots
+      && Object.values(progress.claimedSlots).some(entry => entry.sessionId === effectiveOpenId),
+    );
     return {
       step: joinPending ? OnboardingStep.AwaitEnrollmentSeal : OnboardingStep.ReadyToJoinEpoch,
       targetEpoch: epochStr,
@@ -281,6 +310,7 @@ export function deriveOnboardingView({
       handle: vault.handle ?? null,
       verifiedHandle,
       handleCollision: false,
+      rolloverSeparationBlocked: !joinPending && claimUsedThisOpen,
     };
   }
 
@@ -295,6 +325,7 @@ export function deriveOnboardingView({
       handle: vault.handle ?? null,
       verifiedHandle,
       handleCollision: false,
+      rolloverSeparationBlocked: false,
     };
   }
 
@@ -313,6 +344,29 @@ export function deriveOnboardingView({
       handle: vault.handle ?? null,
       verifiedHandle,
       handleCollision: false,
+      rolloverSeparationBlocked: false,
+    };
+  }
+
+  // On Term 2+ rollovers (when we don't hold K_board(e) yet), claim the persona first so
+  // an Admin or peer can upload a board-key wrap for our claim_seq before naming.
+  if (!boardKeyHex) {
+    const joinOrSealSameOpen = Boolean(
+      effectiveOpenId
+      && ((progress?.joinedEpoch === epochStr && progress?.joinSessionId === effectiveOpenId)
+        || (progress?.sealObservedEpoch === epochStr && progress?.sealObservedSessionId === effectiveOpenId)),
+    );
+    return {
+      step: OnboardingStep.ClaimRolloverPersona,
+      targetEpoch: epochStr,
+      identity,
+      standing,
+      boardKeyHex: null,
+      pendingClaim: null,
+      handle: null,
+      verifiedHandle: null,
+      handleCollision: false,
+      rolloverSeparationBlocked: joinOrSealSameOpen,
     };
   }
 
@@ -326,5 +380,6 @@ export function deriveOnboardingView({
     handle: vault.handle ?? null,
     verifiedHandle,
     handleCollision: false,
+    rolloverSeparationBlocked: false,
   };
 }
