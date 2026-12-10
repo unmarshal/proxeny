@@ -15,6 +15,7 @@ import {
   BoardOp,
   BoardRejectReason,
   deriveBoardContentKey,
+  formatBoardAuthorLabel,
   openAndVerifyBoardItem,
   openAndVerifyPrivateReply,
   projectBoardThreads,
@@ -631,6 +632,11 @@ test('board anonymous attribution, listServerMutedPersonas, and MemberStanding g
   assert.equal(openedPost.ok, true);
   const threads = projectBoardThreads({ postItems: [openedPost.item], commentItems: [] });
   assert.equal(threads[0].attribution, AttributionMode.Anonymous);
+  assert.equal(formatBoardAuthorLabel(threads[0]), 'Anonymous', 'Anonymous post label must never leak authorHandle');
+  assert.equal(
+    formatBoardAuthorLabel({ authorHandle: 'alice', authorPkHex: alice.pkHex, attribution: AttributionMode.Handle }),
+    '@alice',
+  );
 
   // Anonymous private reply round-trip
   const prId = '55'.repeat(32);

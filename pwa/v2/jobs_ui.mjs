@@ -698,9 +698,9 @@ export function mountJobsController({
     const cards = visibleListings.length > 0
       ? visibleListings.map(listing => {
         const isOwn = ownPks.has(listing.authorPkHex);
-        const isAnon = listing.attribution === 'anonymous' && allowAnon;
+        const isAnon = listing.attribution === 'anonymous';
         const authorLabel = isAnon
-          ? 'Anonymous'
+          ? (isOwn ? 'Anonymous (you)' : 'Anonymous')
           : (listing.authorHandle ? `@${listing.authorHandle}` : `member #${listing.authorClaimSeq}`);
         const isRole = listing.job.kind === JobCardKind.Role;
         const closedStatus = isRole ? JobStatus.Filled : JobStatus.Paused;
@@ -988,7 +988,7 @@ export function mountJobsController({
     const replyCards = jobReplies.length > 0
       ? jobReplies.map(reply => {
         const isUnread = unreadIds.has(reply.objectId);
-        const isAnon = reply.attribution === 'anonymous' && allowAnon;
+        const isAnon = reply.attribution === 'anonymous';
         const senderLabel = isAnon
           ? 'Anonymous'
           : (reply.senderHandle ? `@${reply.senderHandle}` : `member #${reply.senderClaimSeq}`);

@@ -39,6 +39,18 @@ export const AttributionMode = Object.freeze({
   Anonymous: 'anonymous',
 });
 
+/**
+ * Pure display label for any board post, comment, or private reply.
+ * Always masks handle and key fingerprint when `item.attribution === AttributionMode.Anonymous`.
+ */
+export function formatBoardAuthorLabel(item) {
+  if (item?.attribution === AttributionMode.Anonymous) return 'Anonymous';
+  if (item?.authorHandle) return `@${item.authorHandle}`;
+  if (item?.senderHandle) return `@${item.senderHandle}`;
+  const pk = item?.authorPkHex ?? item?.senderPkHex ?? '';
+  return `key:${pk.slice(0, 8)}`;
+}
+
 export const BoardVisibility = Object.freeze({
   Visible: 'visible',
   HiddenByMod: 'hidden_by_mod',

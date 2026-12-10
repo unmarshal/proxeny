@@ -12,6 +12,7 @@ import {
   BoardContentKind,
   BoardOp,
   BoardVisibility,
+  formatBoardAuthorLabel,
   MAX_BODY_LEN,
   MAX_SUBJECT_LEN,
   nextOutlineIndex,
@@ -79,10 +80,7 @@ function formatTimestamp(unixSecs) {
 }
 
 function formatAuthorLabel(item) {
-  if (item.authorHandle) return `@${item.authorHandle}`;
-  if (item.senderHandle) return `@${item.senderHandle}`;
-  const pk = item.authorPkHex ?? item.senderPkHex ?? '';
-  return `key:${pk.slice(0, 8)}`;
+  return formatBoardAuthorLabel(item);
 }
 
 function buildStatusRow(text) {
@@ -446,9 +444,7 @@ export function mountBoardController({
   }
 
   function buildAuthorControl({ item, viewerPkHex, mutedSet, ctx }) {
-    const effectiveSettings = getCommunitySettings() ?? defaultCommunitySettings(ctx?.config);
-    const allowAnon = effectiveSettings.postingPolicy === PostingPolicy.AllowAnonymous;
-    const isAnon = item?.attribution === AttributionMode.Anonymous && allowAnon;
+    const isAnon = item?.attribution === AttributionMode.Anonymous;
     const pk = item.authorPkHex ?? item.senderPkHex ?? '';
     const isSelf = pk === viewerPkHex;
     if (isAnon) {

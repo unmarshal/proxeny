@@ -2172,6 +2172,14 @@ const MUTANTS = [
     replacement: '    if (false) {}',
     description: 'parseJobPayload accepts candidate availability on Role listings',
   },
+  {
+    id: 'BD09',
+    file: 'pwa/v2/board.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '  if (item?.attribution === AttributionMode.Anonymous) return \'Anonymous\';',
+    replacement: '  if (false) return \'Anonymous\';',
+    description: 'formatBoardAuthorLabel leaks @handle on anonymous posts and replies',
+  },
 
   // --- scripts/mutation-check.mjs ---
   {
