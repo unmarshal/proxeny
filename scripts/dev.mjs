@@ -197,6 +197,7 @@ async function main() {
     '--data-dir', dataDir,
     '--vkeys-dir', vkeysDir,
     '--coord-seed-file', seedFile,
+    '--pow-escalation-threshold', '1000',
     ...(isReopen ? ['--deployment', deploymentId] : ['--genesis-file', genesisFile]),
   ];
 
@@ -281,8 +282,35 @@ async function main() {
 
   let rlClosed = false;
   const safePrompt = () => { if (!rlClosed) rl?.prompt(true); };
+  const adminWrappedClaims = new Set();
 
-  // Auto-seal any queued pending joins every 3 seconds so browser onboarding flows smoothly.
+  async function autoWrapConfirmedClaims() {
+    const headRaw = await refreshBootstrapJson();
+    const pendingClaimSeqs = [];
+    for (const [seq, claim] of session.state.claims.entries()) {
+      if (claim.epoch === epoch && claim.slot === sdk.PersonaSlot.Primary && !adminWrappedClaims.has(String(seq))) {
+        pendingClaimSeqs.push(seq);
+      }
+    }
+    if (pendingClaimSeqs.length === 0) return;
+    const batchSeqs = pendingClaimSeqs.slice(0, 16);
+    await sdk.uploadAdminWrapBatch({
+      transport: adminTransport,
+      state: session.state,
+      epoch,
+      admin: adminActor,
+      claimSeqs: batchSeqs,
+      boardKey,
+      rawCheckpoint: headRaw,
+      credential: readToken,
+    });
+    for (const seq of batchSeqs) adminWrappedClaims.add(String(seq));
+    console.log(`\n[dev] Uploaded admin board-key wrap for claim(s): ${batchSeqs.map(String).join(', ')}`);
+    safePrompt();
+  }
+
+  // Auto-seal pending joins and upload admin board-key wraps for newly confirmed primary claims
+  // every 3 seconds so onboarding and 12-word new-device restores work end-to-end.
   sealTimer = setInterval(() => {
     void (async () => {
       try {
@@ -293,6 +321,15 @@ async function main() {
         safePrompt();
       } catch {
         // Expected when no pending joins are queued.
+      }
+      try {
+        await autoWrapConfirmedClaims();
+      } catch (err) {
+        // Ignore transient or already-wrapped cases; log unexpected errors.
+        if (err?.status !== 409) {
+          console.error('\n[dev] Admin wrap upload error:', err?.message || err);
+          safePrompt();
+        }
       }
     })();
   }, 3000);

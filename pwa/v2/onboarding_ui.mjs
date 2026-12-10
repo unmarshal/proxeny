@@ -52,6 +52,13 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
+function buildStatusRow(text) {
+  return el('div', { className: 'onboarding-status', role: 'status' }, [
+    el('span', { className: 'onboarding-spinner', 'aria-hidden': 'true' }),
+    el('span', { textContent: text }),
+  ]);
+}
+
 function buildProgressMeter(step) {
   const activeIdx = STEP_INDEX[step] ?? 1;
   const spans = [];
@@ -99,6 +106,8 @@ export function mountOnboardingController({
   let resolvedHandles = null;
   let resolvedHandlesCacheKey = null;
   let resolveHandlesInFlight = null;
+  let wrapRecoverAttemptedKey = null;
+  let wrapRecoverInFlight = null;
 
   function stopSealPoll() {
     if (sealPollTimer !== null) {
@@ -150,6 +159,43 @@ export function mountOnboardingController({
     return run;
   }
 
+  async function tryRecoverBoardKeyFromWrap(runtime, view, vaultRecord) {
+    const session = runtime?.session;
+    const config = runtime?.config;
+    if (!session || !config || !vaultRecord || !view?.standing?.confirmedClaimSeq) {
+      return false;
+    }
+    const ep = BigInt(view.targetEpoch);
+    const claimSeq = BigInt(view.standing.confirmedClaimSeq);
+    const entropy = hexToBytes(vaultRecord.entropyHex);
+    const result = await session.fetchWrapForClaim({
+      epoch: ep,
+      claimSeq,
+      entropy,
+    });
+    if (result?.status !== 'found' || !(result.boardKey instanceof Uint8Array)) {
+      return false;
+    }
+    const nextBoardKeys = { ...vaultRecord.boardKeys, [view.targetEpoch]: bytesToHex(result.boardKey) };
+    if (result.boardKeys instanceof Map) {
+      for (const [kEp, kBytes] of result.boardKeys.entries()) {
+        if (kBytes instanceof Uint8Array && kBytes.length === 32) {
+          nextBoardKeys[String(kEp)] = bytesToHex(kBytes);
+        }
+      }
+    }
+    const saved = await activeVault.save({
+      ...vaultRecord,
+      boardKeys: nextBoardKeys,
+      handleClaimSeq: view.standing.confirmedClaimSeq,
+    });
+    if (saved.status !== VaultStatus.Saved) {
+      throw new Error(`Could not save unwrapped board key (${saved.status})`);
+    }
+    await ensureResolvedHandles(runtime, { force: true });
+    return true;
+  }
+
   async function ensureVault(runtime) {
     const session = runtime?.session;
     if (!session || !runtime?.config) {
@@ -179,12 +225,17 @@ export function mountOnboardingController({
     return vault;
   }
 
+  function setBusy(label) {
+    busyMessage = label;
+    render();
+  }
+
   async function runBusy(label, fn) {
     busyMessage = label;
     errorMessage = null;
     render();
     try {
-      await fn();
+      await fn(setBusy);
     } catch (err) {
       errorMessage = err?.message || String(err);
       onStatusError(errorMessage);
@@ -246,6 +297,24 @@ export function mountOnboardingController({
     }
 
     if (
+      !view.boardKeyHex
+      && view.standing?.confirmedClaimSeq
+      && (view.step === OnboardingStep.EnrolledReady || view.step === OnboardingStep.NameHandle)
+      && !busyMessage
+      && !wrapRecoverInFlight
+    ) {
+      const attemptKey = `${config?.deploymentId ?? ''}:${view.targetEpoch}:${view.standing.confirmedClaimSeq}`;
+      if (wrapRecoverAttemptedKey !== attemptKey) {
+        wrapRecoverAttemptedKey = attemptKey;
+        wrapRecoverInFlight = runBusy('Recovering encrypted board key from wrap…', async () => {
+          await tryRecoverBoardKeyFromWrap(runtime, view, vaultRecord);
+        }).finally(() => {
+          wrapRecoverInFlight = null;
+        });
+      }
+    }
+
+    if (
       view.boardKeyHex
       && (view.step === OnboardingStep.ClaimHandle
         || view.step === OnboardingStep.NameHandle
@@ -269,12 +338,6 @@ export function mountOnboardingController({
     if (errorMessage) {
       children.push(el('p', { className: 'notice error onboarding-error', role: 'alert', textContent: errorMessage }));
     }
-    if (busyMessage) {
-      children.push(el('div', { className: 'onboarding-pulse' }, [
-        el('span', {}),
-        el('p', { className: 'muted', textContent: busyMessage }),
-      ]));
-    }
 
     const card = buildStepCard({
       view,
@@ -283,7 +346,13 @@ export function mountOnboardingController({
       runtime,
       session,
     });
-    if (card) children.push(card);
+    if (card) {
+      if (busyMessage) {
+        const body = card.querySelector('.panel-body');
+        if (body) body.appendChild(buildStatusRow(busyMessage));
+      }
+      children.push(card);
+    }
     rootEl.replaceChildren(...children);
   }
 
@@ -393,7 +462,7 @@ export function mountOnboardingController({
                 textContent: 'This phrase is the only way to recover your membership on another device. Your browser stores an encrypted copy locally.',
               }),
             ]),
-            el('ol', { className: 'onboarding-words' }, words.map(w => el('li', { textContent: w }))),
+            el('ol', { className: 'words onboarding-words' }, words.map(w => el('li', { textContent: w }))),
             el('div', { className: 'actions' }, [
               el('button', {
                 type: 'button',
@@ -423,10 +492,7 @@ export function mountOnboardingController({
                   textContent: 'Your invite certificate and board key are verified and saved locally. Waiting for the Coordinator’s next state-log checkpoint (~15s)…',
                 }),
               ]),
-              el('div', { className: 'onboarding-pulse' }, [
-                el('span', {}),
-                el('p', { className: 'muted', textContent: 'Waiting for Admission leaf checkpoint…' }),
-              ]),
+              buildStatusRow('Waiting for Admission leaf checkpoint…'),
               el('div', { className: 'actions' }, [
                 el('button', {
                   id: 'btn-check-admission',
@@ -559,10 +625,7 @@ export function mountOnboardingController({
                 textContent: 'Your zero-knowledge join proof is queued. Checking the verified state log every few seconds until the Coordinator seals the batch…',
               }),
             ]),
-            el('div', { className: 'onboarding-pulse' }, [
-              el('span', {}),
-              el('p', { className: 'muted', textContent: 'Listening for EnrollmentSeal…' }),
-            ]),
+            buildStatusRow('Waiting for EnrollmentSeal…'),
             el('div', { className: 'actions' }, [
               el('button', {
                 id: 'btn-check-seal',
@@ -636,10 +699,7 @@ export function mountOnboardingController({
                 textContent: 'Your zero-knowledge persona claim was accepted by the Coordinator. Waiting for the next signed state-log checkpoint (~15s) to confirm it…',
               }),
             ]),
-            el('div', { className: 'onboarding-pulse' }, [
-              el('span', {}),
-              el('p', { className: 'muted', textContent: 'Waiting for PersonaClaim checkpoint…' }),
-            ]),
+            buildStatusRow('Waiting for PersonaClaim checkpoint…'),
             el('div', { className: 'actions' }, [
               el('button', {
                 id: 'btn-check-claim-checkpoint',
@@ -714,8 +774,8 @@ export function mountOnboardingController({
         updateValidation();
 
         submitBtn.addEventListener('click', () => void runBusy(
-          isNamingOnly ? 'Checking availability & publishing encrypted @handle…' : 'Checking availability, generating zero-knowledge claim proof & publishing @handle…',
-          async () => {
+          'Checking handle availability…',
+          async updateBusy => {
             await runtime.sync();
             const freshHandles = await ensureResolvedHandles(runtime, { force: true });
             const check = checkHandleAvailability({
@@ -738,6 +798,7 @@ export function mountOnboardingController({
             const ep = BigInt(view.targetEpoch);
             let claimSeq = view.standing.confirmedClaimSeq ? BigInt(view.standing.confirmedClaimSeq) : null;
             if (!isNamingOnly) {
+              updateBusy('Generating zero-knowledge claim proof…');
               const claimed = await session.claimPersona({
                 epoch: ep,
                 slot: 0,
@@ -753,6 +814,7 @@ export function mountOnboardingController({
             if (!view.boardKeyHex) {
               throw new Error('Board key for this epoch is missing from local vault');
             }
+            updateBusy(`Publishing @${normalized}…`);
             await session.publishPersonaName({
               epoch: ep,
               claimSeq,
@@ -795,24 +857,42 @@ export function mountOnboardingController({
 
       case OnboardingStep.EnrolledReady: {
         const mnemonic = entropyToMnemonic(hexToBytes(vaultRecord.entropyHex), englishWordlist);
+        const headingText = view.handleCollision
+          ? 'Signed in (handle collision)'
+          : (view.handle
+            ? `Signed in as @${view.handle}`
+            : (view.boardKeyHex ? 'Signed in (resolving handle…)' : 'Signed in (awaiting board key)'));
         return el('div', { className: 'card onboarding-card' }, [
           el('div', { className: 'panel-head' }, [
-            el('h3', {
-              textContent: view.handleCollision
-                ? 'Signed in (handle collision)'
-                : `Signed in as @${view.handle ?? 'member'}`,
-            }),
-            el('button', {
-              id: 'btn-sync-now',
-              type: 'button',
-              className: 'secondary compact',
-              disabled,
-              textContent: 'Sync now',
-              onClick: () => void runBusy('Syncing verified state log…', async () => {
-                await runtime.sync();
-                await ensureResolvedHandles(runtime, { force: true });
+            el('h3', { textContent: headingText }),
+            el('div', { className: 'actions' }, [
+              !view.boardKeyHex && view.standing?.confirmedClaimSeq
+                ? el('button', {
+                  id: 'btn-fetch-board-key',
+                  type: 'button',
+                  className: 'compact',
+                  disabled,
+                  textContent: 'Fetch board key',
+                  onClick: () => void runBusy('Checking wrap batches for your board key…', async () => {
+                    const found = await tryRecoverBoardKeyFromWrap(runtime, view, vaultRecord);
+                    if (!found) {
+                      throw new Error('No board-key wrap uploaded for your claim yet. Wait for an admin or peer wrap, then retry.');
+                    }
+                  }),
+                })
+                : null,
+              el('button', {
+                id: 'btn-sync-now',
+                type: 'button',
+                className: 'secondary compact',
+                disabled,
+                textContent: 'Sync now',
+                onClick: () => void runBusy('Syncing verified state log…', async () => {
+                  await runtime.sync();
+                  await ensureResolvedHandles(runtime, { force: true });
+                }),
               }),
-            }),
+            ]),
           ]),
           el('div', { className: 'panel-body stack' }, [
             view.handleCollision
@@ -820,6 +900,12 @@ export function mountOnboardingController({
                 className: 'notice error',
                 role: 'alert',
                 textContent: 'Another member claimed that handle earlier in the state log (first claim wins). Your persona is active for this epoch without that handle.',
+              })
+              : null,
+            !view.boardKeyHex
+              ? el('p', {
+                className: 'hint',
+                textContent: 'Your 12-word phrase verified your membership and claim. Waiting for an admin or peer board-key wrap to decrypt handles and posts on this device.',
               })
               : null,
             el('div', { className: 'field-row' }, [
@@ -840,7 +926,7 @@ export function mountOnboardingController({
             ]),
             el('details', { className: 'onboarding-details' }, [
               el('summary', { textContent: 'Recovery phrase (12 words)' }),
-              el('ol', { className: 'onboarding-words' }, mnemonic.split(' ').map(w => el('li', { textContent: w }))),
+              el('ol', { className: 'words onboarding-words' }, mnemonic.split(' ').map(w => el('li', { textContent: w }))),
             ]),
           ]),
         ]);
@@ -865,6 +951,11 @@ export function mountOnboardingController({
       render();
     },
     getStep: () => lastView?.step ?? null,
+    getBoardKeyBytes: epoch => {
+      const rec = activeVault?.getCached?.();
+      const hex = rec?.boardKeys?.[String(epoch)] ?? null;
+      return hex ? hexToBytes(hex) : null;
+    },
     dispose() {
       stopSealPoll();
       activeVault = null;
@@ -872,6 +963,8 @@ export function mountOnboardingController({
       resolvedHandles = null;
       resolvedHandlesCacheKey = null;
       resolveHandlesInFlight = null;
+      wrapRecoverAttemptedKey = null;
+      wrapRecoverInFlight = null;
     },
   };
 }

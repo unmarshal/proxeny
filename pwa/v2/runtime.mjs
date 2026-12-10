@@ -7,6 +7,7 @@ import {
   parseV2CommunityConfig,
   ProtocolVersion,
 } from '../../sdk/v2/config.mjs';
+import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { PowScope } from '../../sdk/v2/pow.mjs';
 import { DEFAULT_ARTIFACT_MANIFEST } from '../../sdk/v2/prover.mjs';
 import { AuditAlarmKind } from '../../sdk/v2/state.mjs';
@@ -19,6 +20,7 @@ import {
   wasmGeneration,
 } from '../../sdk/v2/wasm.mjs';
 import { SessionGate } from './alarm.mjs';
+import { createIndexedDbBlobCache, wrapTransportWithBlobCache } from './blob_cache.mjs';
 import {
   createTabHandoffBus,
   LockAcquireStatus,
@@ -474,9 +476,31 @@ export function createDefaultBlobCredential({
   deploymentId,
   fallbackEpoch = 1n,
   nowSec = () => Math.floor(Date.now() / 1000),
+  blobCache = null,
+  resolveBoardKey = null,
 }) {
-  return async function blobCredential(_digestHex, context = {}) {
+  return async function blobCredential(digestHex, context = {}) {
+    if (blobCache && typeof digestHex === 'string' && await blobCache.hasVerified(digestHex)) {
+      return undefined;
+    }
     const targetEpoch = context?.epoch ?? fallbackEpoch;
+    if (typeof resolveBoardKey === 'function') {
+      try {
+        const boardKey = await resolveBoardKey(targetEpoch);
+        if (boardKey instanceof Uint8Array && boardKey.length === 32) {
+          return {
+            kind: 'read-token',
+            token: deriveReadToken(boardKey, deploymentId, targetEpoch),
+          };
+        }
+      } catch {
+        // Fall through to BlobFetch PoW if local board key lookup fails.
+      }
+    }
+    // Yield a frame before synchronous WASM PoW so browser verification progress paints smoothly.
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+      await new Promise(resolveYield => globalThis.setTimeout(resolveYield, 0));
+    }
     return solveRoutePow({
       transport,
       deploymentId,
@@ -734,6 +758,8 @@ export async function bootV2BrowserRuntime({
   verifyingKeys = DEFAULT_V2_VERIFYING_KEYS,
   proverArtifacts = null,
   blobCredential = null,
+  blobCache = undefined,
+  resolveBoardKey = null,
   bootstrapSth,
   fetchBootstrap,
   allowReinit = false,
@@ -747,6 +773,7 @@ export async function bootV2BrowserRuntime({
   setIntervalFn = (fn, ms) => globalThis.setInterval(fn, ms),
   clearIntervalFn = id => globalThis.clearInterval(id),
   onPosture = () => {},
+  onBootProgress = () => {},
   onHeartbeatError = () => {},
   onSyncError = () => {},
 } = {}) {
@@ -989,6 +1016,7 @@ export async function bootV2BrowserRuntime({
 
       const timedFetch = createTimeoutFetch(fetchFn, fetchTimeoutMs, 'Coordinator request', tenureSignal);
       // Load and SHA-256-verify WASM BEFORE parsing raw v2 config (parseV2CommunityConfig validates keys/genesis via WASM).
+      onBootProgress({ phase: 'wasm', completed: 0, total: 0 });
       try {
         wasm = await loadPinnedBrowserWasm({
           wasmUrl,
@@ -1021,16 +1049,24 @@ export async function bootV2BrowserRuntime({
 
       config = isParsedV2Config(rawConfig) ? rawConfig : parseV2CommunityConfig(rawConfig);
 
-      const activeTransport = transport ?? createDirectTransport({
+      const rawTransport = transport ?? createDirectTransport({
         baseUrl: config.coordinatorUrl,
         deploymentId: config.deploymentId,
         fetchImpl: timedFetch,
       });
+      const effectiveBlobCache = blobCache !== undefined
+        ? blobCache
+        : (!transport && globalThis.indexedDB ? await createIndexedDbBlobCache() : null);
+      const activeTransport = effectiveBlobCache
+        ? wrapTransportWithBlobCache(rawTransport, effectiveBlobCache)
+        : rawTransport;
       const effectiveBlobCredential = blobCredential ?? createDefaultBlobCredential({
         transport: activeTransport,
         deploymentId: config.deploymentId,
         fallbackEpoch: BigInt(config.genesis.initial_epoch ?? 1),
         nowSec,
+        blobCache: effectiveBlobCache,
+        resolveBoardKey,
       });
 
       const timedFetchBootstrap = fetchBootstrap ?? (url => timedFetch(url, { cache: 'no-store' }).then(async response => {
@@ -1061,6 +1097,9 @@ export async function bootV2BrowserRuntime({
         bootstrapSth,
         fetchBootstrap: timedFetchBootstrap,
         onAbortTenure: abortTenure,
+        onSyncProgress: info => {
+          if (!disposed) onBootProgress(info);
+        },
         onAlarm: alarmRecord => {
           stopBackgroundTimers();
           alarmBus.broadcastAlarm(alarmRecord);

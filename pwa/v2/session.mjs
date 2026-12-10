@@ -210,6 +210,7 @@ export async function bootV2Session({
   onPostureChange = () => {},
   onReleaseLock = () => {},
   onAbortTenure = () => {},
+  onSyncProgress = null,
 }) {
   if (!store) throw new Error('Persistent pin store is required');
   if (typeof store.advanceOwnerEpoch !== 'function' || typeof store.readOwnerEpoch !== 'function') {
@@ -641,6 +642,7 @@ export async function bootV2Session({
           blobCredential,
           bootstrapSth: effectiveBootstrapSth ?? null,
           nowSecs: atSec,
+          onProgress: onSyncProgress,
         });
       } else {
         inFlightStateLeases += 1;
@@ -654,6 +656,7 @@ export async function bootV2Session({
             blobCredential,
             bootstrapSth: effectiveBootstrapSth ?? null,
             nowSecs: atSec,
+            onProgress: onSyncProgress,
           });
         } catch (syncErr) {
           if (syncErr instanceof WasmTrapResetError && !isTenureAbortedOrParked()) {
@@ -670,6 +673,7 @@ export async function bootV2Session({
               blobCredential,
               bootstrapSth: effectiveBootstrapSth ?? null,
               nowSecs: atSec,
+              onProgress: onSyncProgress,
             });
           } else {
             throw syncErr;

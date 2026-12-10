@@ -12,6 +12,8 @@ import {
   OnboardingStep,
 } from '../../pwa/v2/onboarding.mjs';
 import { ClaimSlotStatus, emptyRolloverProgress, JoinStatus, MAX_PENDING_CLAIM_RETRIES } from '../../pwa/v2/rollover.mjs';
+import { createMemoryBlobCache, wrapTransportWithBlobCache } from '../../pwa/v2/blob_cache.mjs';
+import { createDefaultBlobCredential } from '../../pwa/v2/runtime.mjs';
 import { createMemoryV2Store, PinPersistenceStatus } from '../../pwa/v2/storage.mjs';
 import {
   createMemberVault,
@@ -390,4 +392,64 @@ test('deriveOnboardingView projects all 10 onboarding and restore steps purely f
     HandleAvailability.Invalid,
   );
   assert.equal(findOwnedHandle({ resolvedHandles: resolvedOwned, personaPkHex: identity.personaPk0Hex })?.handle, 'alice');
+});
+
+test('verified blob cache rejects tampered cached bytes and createDefaultBlobCredential skips PoW for cached blobs or boardKey read-tokens', async () => {
+  const payload = new TextEncoder().encode('immutable-companion-blob');
+  const expectedDigest = v.digest(payload);
+  const cache = createMemoryBlobCache();
+
+  // Putting bytes that do not match the declared digest MUST fail closed.
+  assert.equal(await cache.putVerified('00'.repeat(32), payload), false);
+  assert.equal(await cache.getVerified('00'.repeat(32)), null);
+
+  let networkCalls = 0;
+  const wrapped = wrapTransportWithBlobCache({
+    async blob(digestHex) {
+      networkCalls += 1;
+      assert.equal(digestHex, expectedDigest);
+      return payload;
+    },
+  }, cache);
+
+  // First read fetches from network and populates cache; second read hits verified cache (0 network calls).
+  const first = await wrapped.blob(expectedDigest);
+  assert.deepEqual(first, payload);
+  assert.equal(networkCalls, 1);
+  const second = await wrapped.blob(expectedDigest);
+  assert.deepEqual(second, payload);
+  assert.equal(networkCalls, 1);
+
+  // Corrupt cached bytes on disk -> getVerified MUST reject, evict, and re-fetch from network!
+  cache._corruptForTest(expectedDigest, new TextEncoder().encode('tampered-bytes'));
+  assert.equal(await cache.getVerified(expectedDigest), null);
+  const third = await wrapped.blob(expectedDigest);
+  assert.deepEqual(third, payload);
+  assert.equal(networkCalls, 2);
+
+  // createDefaultBlobCredential skips PoW completely on verified cache hit!
+  let powParamsCalled = 0;
+  const credCached = createDefaultBlobCredential({
+    transport: { powParams: () => { powParamsCalled += 1; throw new Error('Should not solve PoW'); } },
+    deploymentId: d,
+    fallbackEpoch: e,
+    blobCache: cache,
+  });
+  assert.equal(await credCached(expectedDigest, { epoch: e }), undefined);
+  assert.equal(powParamsCalled, 0);
+
+  // For uncached blobs, resolveBoardKey yields a read-token instead of PoW!
+  const bk = new Uint8Array(32).fill(5);
+  const credReadToken = createDefaultBlobCredential({
+    transport: { powParams: () => { powParamsCalled += 1; throw new Error('Should not solve PoW'); } },
+    deploymentId: d,
+    fallbackEpoch: e,
+    blobCache: cache,
+    resolveBoardKey: async () => bk,
+  });
+  const uncachedDigest = 'ff'.repeat(32);
+  const tokenCred = await credReadToken(uncachedDigest, { epoch: e });
+  assert.equal(tokenCred.kind, 'read-token');
+  assert.deepEqual(tokenCred.token, v.deriveReadToken(bk, d, e));
+  assert.equal(powParamsCalled, 0);
 });

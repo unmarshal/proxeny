@@ -1772,6 +1772,22 @@ const MUTANTS = [
     replacement: '      const displayHandle = verifiedHandle?.handle ?? vault.handle ?? null;',
     description: 'deriveOnboardingView displays colliding handle from vault even when another member won FirstClaimWins',
   },
+  {
+    id: 'BC01',
+    file: 'pwa/v2/blob_cache.mjs',
+    suite: 'tests/v2/onboarding.mjs',
+    target: '      if (verifyDigest(stored) !== key) {\n        map.delete(key);\n        return null;\n      }',
+    replacement: '      if (false) {}',
+    description: 'blob cache returns corrupted bytes without verifying SHA-256 digest on read',
+  },
+  {
+    id: 'BC02',
+    file: 'pwa/v2/runtime.mjs',
+    suite: 'tests/v2/onboarding.mjs',
+    target: '    if (blobCache && typeof digestHex === \'string\' && await blobCache.hasVerified(digestHex)) {\n      return undefined;\n    }',
+    replacement: '    if (false) {}',
+    description: 'createDefaultBlobCredential solves PoW even when blob is already verified in local cache',
+  },
 
   // --- scripts/mutation-check.mjs ---
   {

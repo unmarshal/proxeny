@@ -336,7 +336,7 @@ export const StateOwnership = Object.freeze({
 });
 
 export async function syncStateLog({ transport, pin, state, anchor, bootstrap, blobCredential, evidence,
-  nowSecs, bootstrapSth, verifyingKeys, ownership = StateOwnership.RetainCallerState }) {
+  nowSecs, bootstrapSth, verifyingKeys, ownership = StateOwnership.RetainCallerState, onProgress = null }) {
   if (
     ownership !== StateOwnership.RetainCallerState
     && ownership !== StateOwnership.DisposeSupersededState
@@ -377,6 +377,7 @@ export async function syncStateLog({ transport, pin, state, anchor, bootstrap, b
   let entries;
   try {
     entries = await candidateEntries(transport, working, checkpoint, reads, rotation);
+    onProgress?.({ phase: 'checkpoint', completed: 0, total: entries.length, treeSize: String(checkpoint.treeSize) });
     if (!equalBytes(working.rootWithSuffix(entries.map(e => e.rawLeaf)), checkpoint.rootHash)) {
       throw alarm(Alarm.AuditCheckpointMismatch, rawCheckpoint, pin, 'Checkpoint root conflicts with replay');
     }
@@ -397,7 +398,9 @@ export async function syncStateLog({ transport, pin, state, anchor, bootstrap, b
     }
     let batch = [];
     let batchBytes = 0;
-    for (const entry of entries) {
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx];
+      onProgress?.({ phase: 'leaf', completed: idx, total: entries.length, treeSize: String(checkpoint.treeSize) });
       const entryCompanions = await reads.fetchCompanions(entry, { epoch: headEpoch, state: working });
       const entryBytes = companionByteSize(entryCompanions);
       if (batch.length > 0 && (batch.length >= MAX_REPLAY_BATCH_LEAVES || batchBytes + entryBytes > MAX_REPLAY_BATCH_BYTES)) {
@@ -407,8 +410,10 @@ export async function syncStateLog({ transport, pin, state, anchor, bootstrap, b
       }
       batch.push({ leaf: entry.leaf, rawLeaf: entry.rawLeaf, companions: entryCompanions });
       batchBytes += entryBytes;
+      onProgress?.({ phase: 'leaf', completed: idx + 1, total: entries.length, treeSize: String(checkpoint.treeSize) });
     }
     if (batch.length > 0) {
+      onProgress?.({ phase: 'verify', completed: entries.length, total: entries.length, treeSize: String(checkpoint.treeSize) });
       working.applyLeavesInPlace(batch, verifyingKeys);
     }
     const next = verifyClientSync(pin, { state: working, rawCheckpoint, anchor: trusted, bootstrapSth,

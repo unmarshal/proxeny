@@ -12,8 +12,10 @@ import {
   V2_ORIGIN_BOUND_MARKER_KEY,
   V2_STORAGE_FLAG_KEY,
 } from './v2/runtime.mjs';
+import { hexToBytes } from '@noble/hashes/utils.js';
 import { mountOnboardingController } from './v2/onboarding_ui.mjs';
 import { createIndexedDbV2Store } from './v2/storage.mjs';
+import { createIndexedDbVaultKeyring, openVaultRecord, VAULT_ENTRY_PREFIX } from './v2/vault.mjs';
 
 const StatusTone = Object.freeze({
   Standing: 'standing',
@@ -309,11 +311,125 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   }
 
   let v2Runtime = null;
+  const onboardingRoot = byId('onboarding-root');
   const onboarding = mountOnboardingController({
-    rootEl: byId('onboarding-root'),
+    rootEl: onboardingRoot,
     handleEl: byId('telemetry-handle'),
     getRuntime: () => v2Runtime,
   });
+
+  function renderBootVerifyCard(progress = { phase: 'wasm', completed: 0, total: 0 }, heading = 'Verifying community state') {
+    if (!onboardingRoot) return;
+    const phase = progress?.phase ?? 'wasm';
+    const completed = Number(progress?.completed ?? 0);
+    const total = Number(progress?.total ?? 0);
+
+    let pct = 12;
+    if (phase === 'checkpoint') pct = 24;
+    else if (phase === 'leaf') pct = total > 0 ? Math.min(90, 25 + Math.round((completed / total) * 65)) : 55;
+    else if (phase === 'verify') pct = 94;
+
+    const wasmDone = phase !== 'wasm';
+    const logActive = phase === 'checkpoint' || phase === 'leaf';
+    const logDone = phase === 'verify';
+    const proofActive = phase === 'verify';
+
+    const logLabel = total > 0
+      ? `Signed checkpoint & Merkle log (${Math.min(completed, total)} / ${total} entries)`
+      : 'Signed checkpoint & Merkle log';
+
+    const makeStepRow = (label, state) => {
+      const li = document.createElement('li');
+      li.className = `verify-step${state === 'done' ? ' is-done' : (state === 'active' ? ' is-active' : '')}`;
+      const icon = document.createElement('span');
+      icon.className = 'verify-icon';
+      icon.setAttribute('aria-hidden', 'true');
+      if (state === 'done') {
+        icon.textContent = '✓';
+      } else if (state === 'active') {
+        const sp = document.createElement('span');
+        sp.className = 'onboarding-spinner';
+        icon.appendChild(sp);
+      } else {
+        const dot = document.createElement('span');
+        dot.className = 'verify-dot';
+        icon.appendChild(dot);
+      }
+      const text = document.createElement('span');
+      text.textContent = label;
+      li.append(icon, text);
+      return li;
+    };
+
+    const card = document.createElement('div');
+    card.className = 'card onboarding-card';
+    const body = document.createElement('div');
+    body.className = 'panel-body stack';
+
+    const intro = document.createElement('div');
+    intro.className = 'onboarding-intro';
+    const eyebrow = document.createElement('span');
+    eyebrow.className = 'eyebrow';
+    eyebrow.textContent = 'Cryptographic verification';
+    const h2 = document.createElement('h2');
+    h2.textContent = heading;
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = 'Checking the community log locally on your device so you never have to trust the server.';
+    intro.append(eyebrow, h2, hint);
+
+    const track = document.createElement('div');
+    track.className = 'verify-track';
+    track.setAttribute('role', 'progressbar');
+    track.setAttribute('aria-valuemin', '0');
+    track.setAttribute('aria-valuemax', '100');
+    track.setAttribute('aria-valuenow', String(pct));
+    const fill = document.createElement('div');
+    fill.className = 'verify-fill';
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+
+    const list = document.createElement('ul');
+    list.className = 'verify-steps';
+    list.append(
+      makeStepRow('Pinned WASM verifier (SHA-256)', wasmDone ? 'done' : 'active'),
+      makeStepRow(logLabel, logDone ? 'done' : (logActive ? 'active' : 'pending')),
+      makeStepRow('Zero-knowledge proofs & signatures', proofActive ? 'active' : 'pending'),
+    );
+
+    body.append(intro, track, list);
+    card.appendChild(body);
+    onboardingRoot.hidden = false;
+    onboardingRoot.replaceChildren(card);
+  }
+
+  // Read-only vault lookup so returning members immediately use their epoch read-token
+  // (zero BlobFetch PoW on reload or "Use here" tab handoff).
+  let bootKeyringPromise = null;
+  async function resolveBoardKeyForSync(epoch) {
+    const cached = onboarding.getBoardKeyBytes?.(epoch);
+    if (cached) return cached;
+    const depId = loaded.raw?.deploymentId;
+    if (!depId || !v2Store?.readOriginBinding) return null;
+    try {
+      const rawEnvelope = await v2Store.readOriginBinding(VAULT_ENTRY_PREFIX + depId);
+      if (!rawEnvelope) return null;
+      if (!bootKeyringPromise) bootKeyringPromise = createIndexedDbVaultKeyring();
+      const keyring = await bootKeyringPromise;
+      const key = await keyring.readKey(depId);
+      if (!key) return null;
+      const record = await openVaultRecord({ rawEnvelope, deploymentId: depId, key });
+      const hex = record?.boardKeys?.[String(epoch)] ?? null;
+      return hex ? hexToBytes(hex) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  let verifyHeading = 'Verifying community state';
+  badge('Verifying…', StatusTone.Neutral);
+  message('', false);
+  renderBootVerifyCard({ phase: 'wasm', completed: 0, total: 0 }, verifyHeading);
 
   try {
     v2Runtime = await bootV2BrowserRuntime({
@@ -322,6 +438,12 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       storageFlag,
       bindings: bundledWasmBindings,
       store: v2Store,
+      resolveBoardKey: resolveBoardKeyForSync,
+      onBootProgress: info => {
+        if (!v2Runtime?.session) {
+          renderBootVerifyCard(info, verifyHeading);
+        }
+      },
       onPosture: posture => {
         renderV2Posture(posture);
         void onboarding.refresh();
@@ -329,6 +451,10 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     });
   } catch (bootErr) {
     onboarding.dispose();
+    if (onboardingRoot) {
+      onboardingRoot.hidden = true;
+      onboardingRoot.replaceChildren();
+    }
     const errMsg = bootErr?.message || 'WASM integrity or v2 runtime verification failed.';
     if (bootErr?.name === 'AbortError') {
       badge('v2 Interrupted', StatusTone.Neutral);
@@ -365,34 +491,63 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     return;
   }
 
+  const takeOverBtn = byId('take-over-tab');
+  let takeOverInFlight = false;
+  async function runTakeOver() {
+    if (takeOverInFlight) return;
+    takeOverInFlight = true;
+    if (takeOverBtn) {
+      takeOverBtn.disabled = true;
+      takeOverBtn.textContent = 'Switching…';
+    }
+    verifyHeading = 'Switching active session';
+    badge('Verifying…', StatusTone.Neutral);
+    message('', false);
+    const handoff = byId('tab-handoff-actions');
+    if (handoff) handoff.hidden = true;
+    renderBootVerifyCard({ phase: 'wasm', completed: 0, total: 0 }, verifyHeading);
+    try {
+      await v2Runtime.takeOver();
+      if (v2Runtime.config) {
+        try { storageTarget?.setItem(V2_ORIGIN_BOUND_MARKER_KEY, '1'); } catch { /* Ignore unavailable localStorage. */ }
+        applyCommunityChrome(v2Runtime.config);
+      }
+      const latest = v2Runtime.getPosture?.();
+      if (latest) renderV2Posture(latest);
+      await onboarding.refresh();
+    } catch (err) {
+      const latest = v2Runtime.getPosture?.();
+      if (latest?.gate === 'halted_compromise') {
+        renderV2Posture(latest);
+        return;
+      }
+      const errMsg = err?.message || 'Failed to take over session in this tab.';
+      badge('v2 Halted', StatusTone.Alarm);
+      message(errMsg, true);
+      if (handoff) handoff.hidden = true;
+    } finally {
+      takeOverInFlight = false;
+      if (takeOverBtn) {
+        takeOverBtn.disabled = false;
+        takeOverBtn.textContent = 'Use here';
+      }
+    }
+  }
+
+  // If the user explicitly opened this tab in the foreground while another tab holds the lock,
+  // automatically hand off ownership here (respecting polite yield-deferred if the old tab is mid-POST).
+  // Background/restored tabs stay parked with zero Coordinator traffic until the user clicks "Use here".
+  if (v2Runtime.getPosture?.()?.gate === 'parked' && document.visibilityState === 'visible') {
+    await runTakeOver();
+  }
+
   if (v2Runtime.config) {
     // Only mark the origin sticky in localStorage after WASM integrity & v2 config verification succeeded.
     try { storageTarget?.setItem(V2_ORIGIN_BOUND_MARKER_KEY, '1'); } catch { /* Ignore unavailable localStorage. */ }
     applyCommunityChrome(v2Runtime.config);
   }
   await onboarding.refresh();
-  byId('take-over-tab')?.addEventListener('click', () => {
-    void v2Runtime.takeOver()
-      .then(async () => {
-        if (v2Runtime.config) {
-          try { storageTarget?.setItem(V2_ORIGIN_BOUND_MARKER_KEY, '1'); } catch { /* Ignore unavailable localStorage. */ }
-          applyCommunityChrome(v2Runtime.config);
-        }
-        await onboarding.refresh();
-      })
-      .catch(err => {
-        const latest = v2Runtime.getPosture?.();
-        if (latest?.gate === 'halted_compromise') {
-          renderV2Posture(latest);
-          return;
-        }
-        const errMsg = err?.message || 'Failed to take over session in this tab.';
-        badge('v2 Halted', StatusTone.Alarm);
-        message(errMsg, true);
-        const handoff = byId('tab-handoff-actions');
-        if (handoff) handoff.hidden = true;
-      });
-  });
+  takeOverBtn?.addEventListener('click', () => { void runTakeOver(); });
   globalThis.__proxenyV2Runtime = Object.freeze({
     gate: v2Runtime.gate,
     decision,
