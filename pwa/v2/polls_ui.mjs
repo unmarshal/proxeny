@@ -1,0 +1,443 @@
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
+import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
+import { attachLinkGuard } from './link_guard.mjs';
+import {
+  MAX_POLL_OPTIONS,
+  MAX_POLL_QUESTION_LEN,
+  MIN_POLL_OPTIONS,
+  openAndVerifyPollItem,
+  sealPollBallot,
+  sealPollPayload,
+  tallySealedPoll,
+} from './polls.mjs';
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, val] of Object.entries(attrs)) {
+    if (val === undefined || val === null || val === false) continue;
+    if (key === 'className') node.className = val;
+    else if (key === 'textContent') node.textContent = val;
+    else if (key === 'hidden') node.hidden = Boolean(val);
+    else if (key.startsWith('on') && typeof val === 'function') {
+      node.addEventListener(key.slice(2).toLowerCase(), val);
+    } else {
+      node.setAttribute(key, String(val));
+    }
+  }
+  for (const child of Array.isArray(children) ? children : [children]) {
+    if (child == null) continue;
+    node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function randomHex32() {
+  const out = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(out);
+  return bytesToHex(out);
+}
+
+function buildStatusRow(text) {
+  return el('div', { className: 'onboarding-status', role: 'status' }, [
+    el('span', { className: 'onboarding-spinner', 'aria-hidden': 'true' }),
+    el('span', { textContent: text }),
+  ]);
+}
+
+function formatAuthorLabel(poll) {
+  if (poll.authorHandle) return `@${poll.authorHandle}`;
+  return `key:${poll.authorPkHex.slice(0, 8)}`;
+}
+
+/**
+ * Mounts the v1-parity Polls UI (`3 Polls`) backed by v2 `postContent('polls')`,
+ * anonymous Semaphore ZK `votePoll`, and WASM-verified `PollSeal` tallies.
+ */
+export function mountPollsController({
+  rootEl,
+  getContext,
+  onRecordVote,
+}) {
+  let active = false;
+  let loading = false;
+  let busyMessage = null;
+  let errorMessage = null;
+  let statusMessage = null;
+  let polls = [];
+  let loadedKey = null;
+
+  function makeReadToken(ctx) {
+    const token = deriveReadToken(hexToBytes(ctx.boardKeyHex), ctx.config.deploymentId, BigInt(ctx.targetEpoch));
+    return { kind: 'read-token', token };
+  }
+
+  async function runBusy(label, fn) {
+    busyMessage = label;
+    errorMessage = null;
+    statusMessage = null;
+    render();
+    try {
+      await fn();
+    } catch (err) {
+      errorMessage = err?.message || String(err);
+    } finally {
+      busyMessage = null;
+      render();
+    }
+  }
+
+  async function fetchPolls({ force = false } = {}) {
+    const ctx = getContext();
+    if (!ctx?.session || !ctx?.config || !ctx?.boardKeyHex || !ctx?.targetEpoch) {
+      polls = [];
+      loadedKey = null;
+      render();
+      return;
+    }
+    const cacheKey = `${ctx.config.deploymentId}:${ctx.targetEpoch}:${String(ctx.protocolState?.treeSize ?? 0)}`;
+    if (!force && loadedKey === cacheKey) {
+      render();
+      return;
+    }
+    loading = true;
+    errorMessage = null;
+    render();
+    try {
+      const ep = BigInt(ctx.targetEpoch);
+      const boardKey = hexToBytes(ctx.boardKeyHex);
+      const credential = makeReadToken(ctx);
+      const rawPolls = await ctx.session.readAllContent({ epoch: ep, kind: 'polls', credential });
+      const sealedMap = ctx.protocolState?.sealedPolls instanceof Map ? ctx.protocolState.sealedPolls : new Map();
+      const verified = [];
+      for (const rawItem of rawPolls) {
+        const opened = await openAndVerifyPollItem({
+          rawItem,
+          boardKey,
+          deploymentId: ctx.config.deploymentId,
+          epoch: ep,
+          protocolState: ctx.protocolState,
+          resolvedHandles: ctx.resolvedHandles,
+        });
+        if (!opened.ok) continue;
+        const poll = opened.poll;
+        const sealedEntry = sealedMap.get(poll.pollId) ?? null;
+        let tally = null;
+        if (sealedEntry) {
+          const votes = Array.isArray(sealedEntry) ? sealedEntry : (sealedEntry.votes ?? []);
+          tally = await tallySealedPoll({
+            poll,
+            sealedVotes: votes,
+            boardKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: ep,
+          });
+        }
+        verified.push({ ...poll, sealed: Boolean(sealedEntry), tally });
+      }
+      polls = verified.sort((a, b) => (b.createdAt - a.createdAt) || b.pollId.localeCompare(a.pollId));
+      loadedKey = cacheKey;
+    } catch (err) {
+      errorMessage = err?.message || String(err);
+    } finally {
+      loading = false;
+      render();
+    }
+  }
+
+  async function toggleHidePoll(pollId, shouldHide) {
+    const ctx = getContext();
+    if (!ctx?.session || !ctx?.identity) throw new Error('Session not ready');
+    await ctx.session.submitModeration({
+      action: {
+        kind: shouldHide ? 'HideObject' : 'UnhideObject',
+        epoch: String(ctx.targetEpoch),
+        object_kind: 'Poll',
+        object_id: pollId,
+      },
+      moderatorSeed: ctx.identity.personaSeed0,
+    });
+    await ctx.runtime.sync();
+    await fetchPolls({ force: true });
+  }
+
+  function buildPollCard({ poll, ctx, isModerator, votedChoice, disabled }) {
+    if (poll.modHidden) {
+      return el('article', { className: 'feed-item' }, [
+        el('div', { className: 'outline-footer', style: 'margin: 0; border-top: 0; padding-top: 0;' }, [
+          el('span', { className: 'outline-meta', textContent: '[poll hidden by moderator]' }),
+          isModerator
+            ? el('button', {
+              type: 'button',
+              disabled,
+              textContent: 'Unhide',
+              onClick: () => void runBusy('Restoring poll…', () => toggleHidePoll(poll.pollId, false)),
+            })
+            : null,
+        ]),
+      ]);
+    }
+
+    const bodyNodes = [
+      el('h3', { textContent: poll.question }),
+      el('p', {
+        className: 'hint',
+        textContent: `By ${formatAuthorLabel(poll)} · ${poll.sealed ? `Closed · ${poll.tally?.totalValid ?? 0} verified votes` : 'Open for anonymous voting'}`,
+      }),
+    ];
+
+    if (poll.sealed && poll.tally) {
+      const total = poll.tally.totalValid;
+      const list = el('div', { className: 'stack' }, poll.options.map((opt, idx) => {
+        const count = poll.tally.counts[idx] ?? 0;
+        const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+        const chosen = votedChoice === idx;
+        return el('div', { className: 'stack' }, [
+          el('div', { className: 'field-row' }, [
+            el('span', { textContent: chosen ? `${opt} (your vote)` : opt }),
+            el('strong', { textContent: `${count} (${pct}%)` }),
+          ]),
+          el('div', { className: 'verify-track' }, [
+            el('div', { className: 'verify-fill', style: `width: ${pct}%` }),
+          ]),
+        ]);
+      }));
+      bodyNodes.push(list);
+    } else if (votedChoice !== null) {
+      bodyNodes.push(el('div', { className: 'stack' }, [
+        el('p', {
+          className: 'notice',
+          role: 'status',
+          textContent: `Anonymous vote recorded for “${poll.options[votedChoice] ?? 'option'}”. Results unlock when this term closes and the poll seals.`,
+        }),
+      ]));
+    } else {
+      let selectedIdx = null;
+      const radioName = `poll-${poll.pollId}`;
+      const voteBtn = el('button', {
+        type: 'button',
+        className: 'compact',
+        disabled: true,
+        textContent: 'Cast anonymous vote',
+      });
+      const optionsStack = el('div', { className: 'stack' }, poll.options.map((opt, idx) => {
+        const radio = el('input', { type: 'radio', name: radioName, value: String(idx) });
+        radio.addEventListener('change', () => {
+          selectedIdx = idx;
+          voteBtn.disabled = disabled;
+        });
+        return el('label', { className: 'onboarding-check' }, [
+          radio,
+          el('span', { textContent: opt }),
+        ]);
+      }));
+      voteBtn.addEventListener('click', () => {
+        if (selectedIdx === null) return;
+        const choice = selectedIdx;
+        void runBusy('Generating anonymous membership proof & casting vote…', async () => {
+          const ep = BigInt(ctx.targetEpoch);
+          const boardKey = hexToBytes(ctx.boardKeyHex);
+          const encryptedChoice = await sealPollBallot({
+            boardKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: ep,
+            pollId: poll.pollId,
+            choiceIndex: choice,
+            optionCount: poll.options.length,
+          });
+          await ctx.session.votePoll({
+            epoch: ep,
+            pollId: poll.pollId,
+            encryptedChoice,
+            entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+            credential: makeReadToken(ctx),
+          });
+          await onRecordVote(poll.pollId, choice);
+          statusMessage = 'Anonymous vote cast (one vote per member enforced by zero-knowledge nullifier).';
+        });
+      });
+      bodyNodes.push(optionsStack, el('div', { className: 'actions' }, [voteBtn]));
+    }
+
+    if (isModerator) {
+      bodyNodes.push(el('div', { className: 'outline-footer', style: 'margin: 6px 0 0;' }, [
+        el('span', { className: 'outline-meta', textContent: 'Moderator' }),
+        el('button', {
+          type: 'button',
+          disabled,
+          textContent: 'Hide',
+          onClick: () => void runBusy('Hiding poll…', () => toggleHidePoll(poll.pollId, true)),
+        }),
+      ]));
+    }
+
+    return el('article', { className: 'feed-item stack' }, bodyNodes);
+  }
+
+  function render() {
+    if (!rootEl) return;
+    const ctx = getContext();
+    if (!active || !ctx?.session || !ctx?.config || !ctx?.boardKeyHex || !ctx?.standing?.confirmedClaimSeq) {
+      rootEl.hidden = true;
+      rootEl.replaceChildren();
+      return;
+    }
+
+    rootEl.hidden = false;
+    const disabled = Boolean(busyMessage || loading);
+    const viewerPkHex = ctx.identity?.personaPk0Hex ?? '';
+    const isModerator = Boolean(ctx.protocolState?.activeModerators?.has?.(viewerPkHex));
+    const linkPolicy = ctx.config.links === LinkPolicy.Disallow ? LinkPolicy.Disallow : LinkPolicy.Plain;
+    const votedMap = ctx.vaultRecord?.votedPolls ?? {};
+
+    const children = [
+      el('div', { className: 'view-head' }, [
+        el('div', {}, [
+          el('span', { className: 'eyebrow', textContent: `03 / One vote per member · Term ${ctx.targetEpoch}` }),
+          el('h2', { textContent: 'Polls' }),
+        ]),
+        el('div', { className: 'view-actions' }, [
+          el('button', {
+            id: 'btn-refresh-polls',
+            type: 'button',
+            className: 'ghost compact',
+            disabled,
+            textContent: 'Refresh',
+            onClick: () => void fetchPolls({ force: true }),
+          }),
+        ]),
+      ]),
+    ];
+
+    if (statusMessage) {
+      children.push(el('p', { className: 'notice', role: 'status', textContent: statusMessage }));
+    }
+    if (errorMessage) {
+      children.push(el('p', { className: 'notice error', role: 'alert', textContent: errorMessage }));
+    }
+    if (busyMessage) {
+      children.push(buildStatusRow(busyMessage));
+    } else if (loading) {
+      children.push(buildStatusRow('Decrypting polls & checking verified tallies…'));
+    }
+
+    // Left column: Active polls
+    const pollNodes = polls.length > 0
+      ? polls.map(poll => buildPollCard({
+        poll,
+        ctx,
+        isModerator,
+        votedChoice: Object.hasOwn(votedMap, poll.pollId) ? votedMap[poll.pollId] : null,
+        disabled,
+      }))
+      : [el('p', { className: 'hint', textContent: loading ? 'Loading polls…' : 'No polls in this term yet.' })];
+
+    const listCard = el('section', { className: 'card' }, [
+      el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Active polls' })]),
+      el('div', { className: 'panel-body' }, [
+        el('div', { className: 'feed' }, pollNodes),
+      ]),
+    ]);
+
+    // Right column: New poll composer
+    const questionInput = el('input', {
+      id: 'new-poll-question',
+      type: 'text',
+      maxlength: String(MAX_POLL_QUESTION_LEN),
+      placeholder: 'What should we decide?',
+    });
+    const optionsInput = el('textarea', {
+      id: 'new-poll-options',
+      rows: '5',
+      placeholder: `One option per line (${MIN_POLL_OPTIONS}–${MAX_POLL_OPTIONS} options)`,
+    });
+    const publishBtn = el('button', {
+      id: 'btn-publish-poll',
+      type: 'button',
+      disabled,
+      textContent: 'Publish poll',
+      onClick: () => void runBusy('Generating membership proof & publishing encrypted poll…', async () => {
+        pollGuard.assertAllowed();
+        const ep = BigInt(ctx.targetEpoch);
+        const pollId = randomHex32();
+        const options = optionsInput.value.split('\n').map(l => l.trim()).filter(Boolean);
+        const ciphertext = await sealPollPayload({
+          boardKey: hexToBytes(ctx.boardKeyHex),
+          deploymentId: ctx.config.deploymentId,
+          epoch: ep,
+          pollId,
+          question: questionInput.value,
+          options,
+          authorClaimSeq: ctx.standing.confirmedClaimSeq,
+          personaSeed: ctx.identity.personaSeed0,
+        });
+        await ctx.session.postContent('polls', {
+          epoch: ep,
+          claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
+          personaSeed: ctx.identity.personaSeed0,
+          entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+          ciphertext,
+          objectId: pollId,
+          targetHash: null,
+          credential: makeReadToken(ctx),
+        });
+        questionInput.value = '';
+        optionsInput.value = '';
+        statusMessage = 'Encrypted poll published.';
+        await fetchPolls({ force: true });
+      }),
+    });
+
+    const composerBody = el('div', { className: 'panel-body stack' }, [
+      el('label', {}, ['Question', questionInput]),
+      el('label', {}, ['Options', optionsInput]),
+      publishBtn,
+      el('p', {
+        className: 'hint audience',
+        textContent: 'Readable by every member of this term. Votes are counted with zero-knowledge membership proofs that do not identify the voter.',
+      }),
+    ]);
+    const pollGuard = attachLinkGuard({
+      container: composerBody,
+      fields: [questionInput, optionsInput],
+      policy: linkPolicy,
+      surface: LinkSurface.Board,
+      insertBefore: publishBtn,
+    });
+
+    const composerCard = el('section', { className: 'card' }, [
+      el('div', { className: 'panel-head' }, [el('h3', { textContent: 'New poll' })]),
+      composerBody,
+    ]);
+
+    children.push(el('div', { className: 'panel-grid polls-grid' }, [listCard, composerCard]));
+    rootEl.replaceChildren(...children);
+  }
+
+  return {
+    setActive(isActive) {
+      active = Boolean(isActive);
+      if (active) {
+        void fetchPolls();
+      } else {
+        render();
+      }
+    },
+    refresh({ force = false } = {}) {
+      if (active) {
+        void fetchPolls({ force });
+      } else {
+        render();
+      }
+    },
+    dispose() {
+      active = false;
+      polls = [];
+      loadedKey = null;
+      if (rootEl) {
+        rootEl.hidden = true;
+        rootEl.replaceChildren();
+      }
+    },
+  };
+}

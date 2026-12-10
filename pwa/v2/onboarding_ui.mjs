@@ -1719,6 +1719,16 @@ export function mountOnboardingController({
       }
       render();
     },
+    async recordPollVote(pollId, choiceIndex) {
+      const current = activeVault?.getCached?.();
+      if (!current) throw new Error('Membership is locked');
+      const nextVotes = { ...(current.votedPolls ?? {}), [String(pollId).toLowerCase()]: choiceIndex };
+      const saved = await activeVault.save({ ...current, votedPolls: nextVotes });
+      if (saved.status !== VaultStatus.Saved) {
+        throw new Error(`Could not record local vote state (${saved.status})`);
+      }
+      render();
+    },
     getBoardKeyBytes: epoch => {
       const rec = activeVault?.getCached?.();
       const hex = rec?.boardKeys?.[String(epoch)] ?? null;

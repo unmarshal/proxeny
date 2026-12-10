@@ -1907,6 +1907,40 @@ const MUTANTS = [
     description: 'isTrackingParam fails to detect utm_* and global tracking params',
   },
 
+  // --- pwa/v2/polls.mjs ---
+  {
+    id: 'PL01',
+    file: 'pwa/v2/polls.mjs',
+    suite: 'tests/v2/polls.mjs',
+    target: "function pollAad({ deploymentId, epoch, pollId }) {\n  return canonical(['proxeny-poll-aead-v2', deploymentId, String(BigInt(epoch)), pollId.toLowerCase()]);\n}",
+    replacement: "function pollAad({ deploymentId, epoch }) {\n  return canonical(['proxeny-poll-aead-v2', deploymentId, String(BigInt(epoch))]);\n}",
+    description: 'pollAad omits pollId allowing cross-poll ciphertext transplant',
+  },
+  {
+    id: 'PL02',
+    file: 'pwa/v2/polls.mjs',
+    suite: 'tests/v2/polls.mjs',
+    target: '  if (!sigOk) {\n    return { ok: false, reason: BoardRejectReason.InvalidAuthorSig };\n  }',
+    replacement: '  if (false) {}',
+    description: 'openAndVerifyPollItem skips Ed25519 author signature verification',
+  },
+  {
+    id: 'PL03',
+    file: 'pwa/v2/polls.mjs',
+    suite: 'tests/v2/polls.mjs',
+    target: '  if (cleanOptions.length < MIN_POLL_OPTIONS || cleanOptions.length > MAX_POLL_OPTIONS) {\n    throw new Error(`Polls must have between ${MIN_POLL_OPTIONS} and ${MAX_POLL_OPTIONS} options`);\n  }',
+    replacement: '  if (false) {}',
+    description: 'normalizePollDefinition accepts single-option or empty polls',
+  },
+  {
+    id: 'PL04',
+    file: 'pwa/v2/polls.mjs',
+    suite: 'tests/v2/polls.mjs',
+    target: '      || parsed.c < 0\n      || parsed.c >= optionCount',
+    replacement: '      || parsed.c < 0',
+    description: 'openPollBallot accepts out-of-range choice index >= optionCount',
+  },
+
   // --- scripts/mutation-check.mjs ---
   {
     id: 'MC01',

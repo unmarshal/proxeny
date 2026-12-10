@@ -15,6 +15,7 @@ import {
 import { mountBoardController } from './v2/board_ui.mjs';
 import { OnboardingStep } from './v2/onboarding.mjs';
 import { mountOnboardingController } from './v2/onboarding_ui.mjs';
+import { mountPollsController } from './v2/polls_ui.mjs';
 import { createIndexedDbV2Store } from './v2/storage.mjs';
 
 const StatusTone = Object.freeze({
@@ -365,6 +366,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   }
 
   let board = null;
+  let polls = null;
   let onboarding = null;
   const syncMemberTabs = ({ view } = {}) => {
     const canShowTabs = view?.step === OnboardingStep.EnrolledReady && Boolean(view?.boardKeyHex);
@@ -385,6 +387,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       membershipVisible: showingMembership,
     });
     board?.setActive(showingBoard);
+    polls?.setActive(showingPolls);
     if (messagesRoot) {
       messagesRoot.hidden = !showingMessages;
       if (showingMessages) {
@@ -393,17 +396,6 @@ async function initialize({ bundledWasmBindings = null } = {}) {
           '02 / Between two members',
           'Messages',
           'End-to-end encrypted direct messaging & contact exchange is coming next in Phase 4.',
-        );
-      }
-    }
-    if (pollsRoot) {
-      pollsRoot.hidden = !showingPolls;
-      if (showingPolls) {
-        renderComingSoonSection(
-          pollsRoot,
-          '03 / One vote per member',
-          'Polls',
-          'Anonymous one-vote-per-member polls with verified PollSeal tallies are coming next in Phase 3.',
         );
       }
     }
@@ -426,6 +418,15 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     onToggleMute: async (pkHex, shouldMute) => {
       await onboarding.setMuted(pkHex, shouldMute);
       board.refresh();
+    },
+  });
+
+  polls = mountPollsController({
+    rootEl: pollsRoot,
+    getContext: () => onboarding.getContext(),
+    onRecordVote: async (pollId, choiceIndex) => {
+      await onboarding.recordPollVote(pollId, choiceIndex);
+      polls.refresh();
     },
   });
 
@@ -455,6 +456,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   lockBtnEl?.addEventListener('click', () => {
     activeMemberTab = 'board';
     board.setActive(false);
+    polls.setActive(false);
     onboarding.lock();
   });
 
@@ -694,6 +696,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       return posture;
     },
     dispose: () => {
+      polls.dispose();
       board.dispose();
       onboarding.dispose();
       v2Runtime.dispose();

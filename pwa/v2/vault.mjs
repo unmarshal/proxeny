@@ -249,6 +249,18 @@ export function normalizeVaultRecord(raw) {
       }
     }
   }
+  const votedPolls = {};
+  if (raw.votedPolls != null) {
+    if (typeof raw.votedPolls !== 'object' || Array.isArray(raw.votedPolls)) {
+      throw new Error('Invalid vault votedPolls map');
+    }
+    for (const [pollId, choiceIdx] of Object.entries(raw.votedPolls)) {
+      if (!HEX_32B_RE.test(pollId.toLowerCase()) || !Number.isSafeInteger(choiceIdx) || choiceIdx < 0 || choiceIdx > 32) {
+        throw new Error('Invalid vault votedPolls entry');
+      }
+      votedPolls[pollId.toLowerCase()] = choiceIdx;
+    }
+  }
   return {
     version: 1,
     entropyHex: raw.entropyHex,
@@ -257,6 +269,7 @@ export function normalizeVaultRecord(raw) {
     handle,
     handleClaimSeq,
     mutedPks,
+    votedPolls,
   };
 }
 
