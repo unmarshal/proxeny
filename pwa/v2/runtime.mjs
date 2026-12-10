@@ -25,7 +25,6 @@ export const V2FeatureGate = Object.freeze({
 });
 
 export const OriginBootDecision = Object.freeze({
-  RunV1: 'run_v1',
   HaltDowngradeAlarm: 'halt_downgrade_alarm',
   HaltPersistedAlarm: 'halt_persisted_alarm',
   V2ConfigOffline: 'v2_config_offline',
@@ -34,7 +33,6 @@ export const OriginBootDecision = Object.freeze({
 });
 
 export const ConfigLoadOutcome = Object.freeze({
-  OkV1: 'ok_v1',
   OkV2: 'ok_v2',
   InvalidOrDowngraded: 'invalid_or_downgraded',
   TransientError: 'transient_error',
@@ -45,7 +43,7 @@ export const ConfigLoadOutcome = Object.freeze({
  * Transport-level errors (4xx/5xx HTTP errors, non-JSON captive-portal bodies) classify as
  * TransientError so rate limits (429) or auth/proxy errors (401/403/404) render v2 Offline
  * instead of permanently bricking the origin. Only a parsed JSON config that contradicts v2
- * (e.g. omitted/explicit v1 or unsupported protocolVersion) raises InvalidOrDowngraded / OkV1.
+ * (e.g. omitted/explicit v1 or unsupported protocolVersion) raises InvalidOrDowngraded.
  */
 export function classifyCommunityConfigResponse({ ok, status, bodyText }) {
   if (!ok) {
@@ -79,7 +77,7 @@ export function classifyCommunityConfigResponse({ ok, status, bodyText }) {
     };
   }
   return {
-    outcome: version === ProtocolVersion.V2 ? ConfigLoadOutcome.OkV2 : ConfigLoadOutcome.OkV1,
+    outcome: version === ProtocolVersion.V2 ? ConfigLoadOutcome.OkV2 : ConfigLoadOutcome.InvalidOrDowngraded,
     detectedVersion: version,
     raw,
     reason: null,
@@ -135,14 +133,11 @@ export function evaluateOriginProtocolStickiness({
   if (persistedState?.persistedAlarm) {
     return OriginBootDecision.HaltPersistedAlarm;
   }
-  if (persistedState?.isV2Sticky && configOutcome === ConfigLoadOutcome.TransientError) {
+  if (configOutcome === ConfigLoadOutcome.TransientError) {
     return OriginBootDecision.V2ConfigOffline;
   }
-  if (persistedState?.isV2Sticky && detectedVersion !== ProtocolVersion.V2) {
+  if (detectedVersion !== ProtocolVersion.V2) {
     return OriginBootDecision.HaltDowngradeAlarm;
-  }
-  if (detectedVersion === ProtocolVersion.V1) {
-    return OriginBootDecision.RunV1;
   }
   if (featureGate !== V2FeatureGate.Enabled) {
     return OriginBootDecision.V2Disabled;

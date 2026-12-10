@@ -558,8 +558,19 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
     );
     const memberJs = readFileSync(join(pwaDir, 'member.js'), 'utf8');
     assert.match(memberJs, /forceInitSync|__wbg_wasmprotocolstate_free/, 'member.js must statically bundle wasm-bindgen glue');
-    assert.ok(Object.hasOwn(parsedZkEntries, './artifacts/semaphore-16.wasm'), 'v1 legacy semaphore must be SW-pinned');
-    assert.ok(Object.hasOwn(parsedZkEntries, './artifacts/semaphore-16.zkey'), 'v1 legacy zkey must be SW-pinned');
+    const pinnedSem = v.contentAddressedArtifactPath(
+      'semaphore-16',
+      v.ArtifactKind.Wasm,
+      DEFAULT_ARTIFACT_MANIFEST['semaphore-16'].wasm,
+    );
+    const pinnedSemZkey = v.contentAddressedArtifactPath(
+      'semaphore-16',
+      v.ArtifactKind.Zkey,
+      DEFAULT_ARTIFACT_MANIFEST['semaphore-16'].zkey,
+    );
+    assert.ok(Object.hasOwn(parsedZkEntries, pinnedSem), 'content-addressed semaphore-16.wasm must be SW-pinned');
+    assert.ok(Object.hasOwn(parsedZkEntries, pinnedSemZkey), 'content-addressed semaphore-16.zkey must be SW-pinned');
+    assert.equal(Object.hasOwn(parsedZkEntries, './artifacts/semaphore-16.wasm'), false, 'v1 legacy semaphore-16 path must not be emitted');
 
     // Fail closed if proxeny-core-wasm artifacts are missing or tampered.
     await assert.rejects(
@@ -594,13 +605,22 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
     const customFavicon = join(work, 'brand-dir');
     mkdirSync(join(customFavicon, 'assets'), { recursive: true });
     writeFileSync(join(customFavicon, 'assets', 'fav.png'), Uint8Array.from([137, 80, 78, 71]));
+    const gBrand = structuredClone(fixtureGenesis);
     const brandJson = join(customFavicon, 'community.json');
     writeFileSync(brandJson, JSON.stringify({
-      deploymentId: 'brand-local',
+      protocolVersion: 2,
+      deploymentId: d,
       communityName: 'Brand Test',
       coordinatorUrl: 'http://127.0.0.1:8787',
-      directoryUrl: 'http://127.0.0.1:8790',
-      manifestFingerprint: '00'.repeat(32),
+      bootstrapUrl: './bootstrap.json',
+      genesis: gBrand,
+      anchor: {
+        origin: gBrand.origin,
+        coord_checkpoint_pk: gBrand.coord_checkpoint_pk,
+        witnesses: [],
+        threshold_k: '0',
+        trust_mode: v.WitnessTrustMode.UnwitnessedStatic,
+      },
       categories: ['General'],
       branding: { favicon: './assets/fav.png' },
     }));
@@ -608,6 +628,7 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
       pwaDir: join(work, 'dist-brand'),
       communityJsonPath: brandJson,
       v2CircuitsDir: join(work, 'no-circuits'),
+      requireV2Circuits: false,
     });
     assert.ok(Object.hasOwn(brandRes.shellEntries, './assets/fav.png'), 'Branding favicon must be SW-pinned');
 
@@ -649,15 +670,10 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
       assert.equal(sha256(readFileSync(diskPath)), entry.sha256);
     }
 
-    assert.ok(existsSync(join(pwaDir, 'artifacts', 'semaphore-16.wasm')));
-    const pinnedSem = v.contentAddressedArtifactPath(
-      'semaphore-16',
-      v.ArtifactKind.Wasm,
-      DEFAULT_ARTIFACT_MANIFEST['semaphore-16'].wasm,
-    );
+    assert.equal(existsSync(join(pwaDir, 'artifacts', 'semaphore-16.wasm')), false);
     assert.ok(existsSync(join(pwaDir, pinnedSem.slice(2))));
 
-    // serve.mjs serves both legacy and content-addressed artifact paths plus pinned core WASM.
+    // serve.mjs serves content-addressed artifact paths plus pinned core WASM.
     const { server, url } = await startPwa({ port: 0, dist: pwaDir });
     try {
       const wasmRes = await fetch(url + '/' + pinnedSem.slice(2));
@@ -1135,7 +1151,7 @@ test('headless Chrome live SW + flagged pwa/v2/session + open-lease heartbeat pr
         badgeText: document.getElementById('badge')?.textContent ?? '',
         badgeWarn: Boolean(document.getElementById('badge')?.classList.contains('warn')),
         messageText: document.getElementById('message')?.textContent ?? '',
-        authHidden: Boolean(document.getElementById('auth-screen')?.hidden),
+        authHidden: document.getElementById('auth-screen') === null || Boolean(document.getElementById('auth-screen')?.hidden),
       };
     })()`;
 

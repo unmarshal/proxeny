@@ -1,5 +1,4 @@
 import { bytesToHex } from '@noble/hashes/utils.js';
-import { LinkPolicy, parseCommunityConfig } from '../config.mjs';
 import { digest } from './crypto.mjs';
 import { isValidV2Ed25519PubKey } from './ed25519.mjs';
 import { DEFAULT_ARTIFACT_MANIFEST } from './prover.mjs';
@@ -8,8 +7,12 @@ import { CheckpointBody, EMPTY_TREE_ROOT } from './tlog.mjs';
 import { canonical, deployment } from './types.mjs';
 import { wireDecimal, wireFields, wireHex } from './wire.mjs';
 
+export const LinkPolicy = Object.freeze({
+  Plain: 'plain',
+  Disallow: 'disallow',
+});
+
 export const ProtocolVersion = Object.freeze({
-  V1: 'v1',
   V2: 'v2',
 });
 
@@ -159,9 +162,6 @@ function parseRelativeAsset(raw, extensions, label) {
 export function detectProtocolVersion(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Invalid community config');
-  }
-  if (raw.protocolVersion === undefined || raw.protocolVersion === 1) {
-    return ProtocolVersion.V1;
   }
   if (raw.protocolVersion === 2) {
     return ProtocolVersion.V2;
@@ -413,16 +413,4 @@ export function toClientTrustAnchor(parsedV2Config) {
     thresholdK: anchor.thresholdK,
     witnesses: anchor.witnesses.map(w => ({ name: w.name, pubKey: wireHex(w.pubKey, 32) })),
   };
-}
-
-export function parseAnyCommunityConfig(raw) {
-  const version = detectProtocolVersion(raw);
-  switch (version) {
-    case ProtocolVersion.V1:
-      return { version, config: parseCommunityConfig(raw) };
-    case ProtocolVersion.V2:
-      return { version, config: parseV2CommunityConfig(raw) };
-    default:
-      throw new Error('Unsupported protocol version');
-  }
 }

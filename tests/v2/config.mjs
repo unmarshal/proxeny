@@ -362,23 +362,11 @@ test('parseV2CommunityConfig enforces every trust, schema, key, URL, and pinned-
   );
 });
 
-test('detectProtocolVersion and parseAnyCommunityConfig dispatch strictly without string downgrade', () => {
-  assert.equal(v.detectProtocolVersion({}), v.ProtocolVersion.V1);
-  assert.equal(v.detectProtocolVersion({ protocolVersion: 1 }), v.ProtocolVersion.V1);
+test('detectProtocolVersion strictly requires numeric protocolVersion === 2 without v1 fallback', () => {
   assert.equal(v.detectProtocolVersion({ protocolVersion: 2 }), v.ProtocolVersion.V2);
+  assert.throws(() => v.detectProtocolVersion({}), /Unsupported protocolVersion/);
+  assert.throws(() => v.detectProtocolVersion({ protocolVersion: 1 }), /Unsupported protocolVersion/);
   assert.throws(() => v.detectProtocolVersion({ protocolVersion: '2' }), /Unsupported protocolVersion/);
   assert.throws(() => v.detectProtocolVersion({ protocolVersion: 3 }), /Unsupported protocolVersion/);
-
-  const v1Parsed = v.parseAnyCommunityConfig({
-    deploymentId: 'introducer-local',
-    communityName: 'V1 Community',
-    coordinatorUrl: 'http://127.0.0.1:8787',
-    directoryUrl: 'http://127.0.0.1:8790',
-    manifestFingerprint: '00'.repeat(32),
-    categories: ['General'],
-  });
-  assert.equal(v1Parsed.version, v.ProtocolVersion.V1);
-
-  const v2Parsed = v.parseAnyCommunityConfig(makeV2Config());
-  assert.equal(v2Parsed.version, v.ProtocolVersion.V2);
+  assert.equal(v.parseV2CommunityConfig(makeV2Config()).protocolVersion, 2);
 });

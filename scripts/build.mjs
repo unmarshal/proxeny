@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ArtifactKind, contentAddressedArtifactPath, parseAnyCommunityConfig, ProtocolVersion } from '../sdk/v2/config.mjs';
+import { ArtifactKind, contentAddressedArtifactPath, parseV2CommunityConfig } from '../sdk/v2/config.mjs';
 import { DEFAULT_ARTIFACT_MANIFEST } from '../sdk/v2/prover.mjs';
 import { renderServiceWorker, validateThemeAssetPath, validateThemeCss } from './theme.mjs';
 
@@ -87,30 +87,26 @@ function findV2CircuitFile(dir, circuit, kind) {
   return candidates.find(candidate => existsSync(candidate));
 }
 
-async function resolveSemaphoreArtifacts({ artifactDirectory, pwaDir, includeLegacyPath, zkEntries }) {
+async function resolveSemaphoreArtifacts({ artifactDirectory, pwaDir, zkEntries }) {
   for (const kind of ['wasm', 'zkey']) {
-    const legacyFile = `semaphore-16.${kind}`;
+    const sourceFile = `semaphore-16.${kind}`;
     // Always verify against the immutable SDK-pinned DEFAULT_ARTIFACT_MANIFEST.
     const expected = DEFAULT_ARTIFACT_MANIFEST['semaphore-16'][kind];
-    const cached = resolve(artifactDirectory ?? resolve(root, 'pwa/artifacts'), legacyFile);
+    const cached = resolve(artifactDirectory ?? resolve(root, 'pwa/artifacts'), sourceFile);
     let bytes;
     if (artifactDirectory !== undefined || existsSync(cached)) {
       bytes = readFileSync(cached);
     } else {
-      const response = await fetch('https://snark-artifacts.pse.dev/semaphore/4.13.0/' + legacyFile);
-      if (!response.ok) throw new Error('Artifact download failed for ' + legacyFile);
+      const response = await fetch('https://snark-artifacts.pse.dev/semaphore/4.13.0/' + sourceFile);
+      if (!response.ok) throw new Error('Artifact download failed for ' + sourceFile);
       bytes = new Uint8Array(await response.arrayBuffer());
     }
-    if (sha256Hex(bytes) !== expected) throw new Error('Artifact SHA-256 mismatch for ' + legacyFile);
+    if (sha256Hex(bytes) !== expected) throw new Error('Artifact SHA-256 mismatch for ' + sourceFile);
     if (artifactDirectory === undefined && !existsSync(cached)) {
       mkdirSync(resolve(root, 'pwa/artifacts'), { recursive: true });
       writeFileSync(cached, bytes);
     }
     const contentType = kind === 'wasm' ? 'application/wasm' : 'application/octet-stream';
-    if (includeLegacyPath) {
-      writeFileSync(resolve(pwaDir, 'artifacts', legacyFile), bytes);
-      zkEntries['./artifacts/' + legacyFile] = { sha256: expected, contentType };
-    }
 
     const pinnedRel = contentAddressedArtifactPath(
       'semaphore-16',
@@ -255,6 +251,7 @@ export async function build({
   themeDir = process.env.PROXENY_THEME_DIR ?? resolve(root, 'pwa/theme'),
   communityJsonPath = process.env.PROXENY_COMMUNITY_JSON,
   v2CircuitsDir = process.env.PROXENY_V2_CIRCUITS ?? resolve(root, 'circuits/build'),
+  requireV2Circuits = Boolean(communityJsonPath),
   wasmPkgDir,
   expectedWasmSha256,
   enableV2Pwa = process.env.PROXENY_ENABLE_V2_PWA === '1',
@@ -272,19 +269,18 @@ export async function build({
       writeFileSync(destination, readFileSync(resolve(root, 'pwa', file)));
     }
   }
-  const { version, config } = parseAnyCommunityConfig(JSON.parse(readFileSync(resolve(pwaDir, 'community.json'), 'utf8')));
+  const config = parseV2CommunityConfig(JSON.parse(readFileSync(resolve(pwaDir, 'community.json'), 'utf8')));
   const { communityName, branding } = config;
   const zkEntries = {};
   await resolveSemaphoreArtifacts({
     artifactDirectory,
     pwaDir,
-    includeLegacyPath: version === ProtocolVersion.V1,
     zkEntries,
   });
   stageV2Circuits({
     v2CircuitsDir,
     pwaDir,
-    required: version === ProtocolVersion.V2,
+    required: requireV2Circuits,
     zkEntries,
   });
   const indexPath = resolve(pwaDir, 'index.html');
@@ -393,9 +389,5 @@ export async function build({
   writeFileSync(resolve(pwaDir, 'sw.js'), swRendered);
 
   return { pwaDir, shellName, shellEntries, zkEntries, shellDigests, zkDigests, wasmCore };
-}
-export function communityConfig(manifest, coordinatorUrl, directoryUrl) {
-  const source = JSON.parse(readFileSync(resolve(root, 'pwa/community.json'), 'utf8'));
-  return { ...source, deploymentId: manifest.D, coordinatorUrl, directoryUrl, manifestFingerprint: manifest.F };
 }
 if (import.meta.main) await build(parseCliArgs(process.argv.slice(2)));

@@ -1,9 +1,11 @@
 // Public deterministic inputs shared by the generator and JS conformance checks.
 import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils.js';
 import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js';
-import { mldsa65PublicKey } from '../../sdk/crypto.mjs';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import * as v from '../../sdk/v2/index.mjs';
 import { inputs as i } from './fixtures.mjs';
+
+const mldsa65PublicKey = seed => bytesToHex(ml_dsa65.keygen(seed).publicKey);
 
 const { deployment: d, epoch: e } = i;
 const nonce = hexToBytes(i.adminNonce);

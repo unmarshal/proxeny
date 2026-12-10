@@ -40,7 +40,6 @@ web-build:
 e2e:
     just build
     just wasm-build
-    node tests/stewards.test.mjs
     node tests/v2_sdk.test.mjs
 
 models:
@@ -53,12 +52,9 @@ interop:
     bash interop/check.sh
     bash interop/v2/check.sh
 
-demo *args:
-    bash scripts/demo.sh "$@"
-
 lint:
     nixfmt --check flake.nix nix/*.nix
-    shellcheck specs/check.sh interop/check.sh interop/v2/check.sh scripts/demo.sh
+    shellcheck specs/check.sh interop/check.sh interop/v2/check.sh
     python3 -m py_compile specs/check_event.py specs/check_v2.py interop/check_hkdf.py interop/check_history.py
 
 mutate *args:

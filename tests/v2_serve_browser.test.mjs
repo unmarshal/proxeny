@@ -282,7 +282,7 @@ async function main() {
         treeSize: window.__proxenyV2Runtime.getTreeSize(),
         badgeText: document.getElementById('badge')?.textContent ?? '',
         badgeWarn: Boolean(document.getElementById('badge')?.classList.contains('warn')),
-        authHidden: Boolean(document.getElementById('auth-screen')?.hidden),
+        authHidden: document.getElementById('auth-screen') === null || Boolean(document.getElementById('auth-screen')?.hidden),
       };
     })()`);
 

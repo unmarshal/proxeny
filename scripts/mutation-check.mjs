@@ -282,7 +282,7 @@ const MUTANTS = [
     id: 'BU01',
     file: 'scripts/build.mjs',
     suite: 'tests/v2/sw.mjs',
-    target: "    if (sha256Hex(bytes) !== expected) throw new Error('Artifact SHA-256 mismatch for ' + legacyFile);",
+    target: "    if (sha256Hex(bytes) !== expected) throw new Error('Artifact SHA-256 mismatch for ' + sourceFile);",
     replacement: '',
     description: 'skip semaphore-16 SHA-256 verification at build time',
   },
@@ -322,9 +322,9 @@ const MUTANTS = [
     id: 'BU06',
     file: 'scripts/build.mjs',
     suite: 'tests/v2/sw.mjs',
-    target: "      zkEntries['./artifacts/' + legacyFile] = { sha256: expected, contentType };",
+    target: '    zkEntries[pinnedRel] = { sha256: expected, contentType };',
     replacement: '',
-    description: 'ship V1 legacy semaphore-16 without pinning in SW zkEntries (O-BU04)',
+    description: 'ship content-addressed semaphore-16 without pinning in SW zkEntries (O-BU04)',
   },
   {
     id: 'BU07',
@@ -510,9 +510,9 @@ const MUTANTS = [
     id: 'CF14',
     file: 'sdk/v2/config.mjs',
     suite: 'tests/v2/config.mjs',
-    target: "  if (raw.protocolVersion === undefined || raw.protocolVersion === 1) {",
-    replacement: "  if (raw.protocolVersion === undefined || raw.protocolVersion === 1 || raw.protocolVersion === '2') {",
-    description: 'downgrade string protocolVersion="2" to V1 parser',
+    target: '  if (raw.protocolVersion === 2) {\n    return ProtocolVersion.V2;\n  }',
+    replacement: "  if (raw.protocolVersion === 2 || raw.protocolVersion === '2') {\n    return ProtocolVersion.V2;\n  }",
+    description: 'accept string protocolVersion="2" instead of requiring strict numeric 2',
   },
   {
     id: 'CF15',
@@ -1380,9 +1380,9 @@ const MUTANTS = [
     id: 'VR05',
     file: 'pwa/v2/runtime.mjs',
     suite: 'tests/v2/pwa_session.mjs',
-    target: '  if (persistedState?.isV2Sticky && detectedVersion !== ProtocolVersion.V2) {\n    return OriginBootDecision.HaltDowngradeAlarm;\n  }',
+    target: '  if (detectedVersion !== ProtocolVersion.V2) {\n    return OriginBootDecision.HaltDowngradeAlarm;\n  }',
     replacement: '  if (false) {\n    return OriginBootDecision.HaltDowngradeAlarm;\n  }',
-    description: 'allow v2-bound origin to downgrade silently to v1 community.json',
+    description: 'allow non-v2 community.json to bypass downgrade alarm on v2-only origin',
   },
   {
     id: 'VR06',
@@ -1436,9 +1436,9 @@ const MUTANTS = [
     id: 'VR12',
     file: 'pwa/v2/runtime.mjs',
     suite: 'tests/v2/pwa_session.mjs',
-    target: '  if (persistedState?.isV2Sticky && configOutcome === ConfigLoadOutcome.TransientError) {\n    return OriginBootDecision.V2ConfigOffline;\n  }',
+    target: '  if (configOutcome === ConfigLoadOutcome.TransientError) {\n    return OriginBootDecision.V2ConfigOffline;\n  }',
     replacement: '  if (false) {\n    return OriginBootDecision.V2ConfigOffline;\n  }',
-    description: 'treat transient config fetch outage on v2-sticky origin as permanent compromise alarm',
+    description: 'treat transient config fetch outage on v2 origin as permanent compromise alarm',
   },
   {
     id: 'VR13',
@@ -1470,12 +1470,12 @@ const MUTANTS = [
 
 function createWorkspace() {
   const dir = mkdtempSync(join(os.tmpdir(), 'proxeny-mut-'));
-  for (const rel of ['package.json', 'sdk', 'scripts', 'tests', 'interop', 'stewards', 'pwa']) {
+  for (const rel of ['package.json', 'sdk', 'scripts', 'tests', 'interop', 'pwa']) {
     cpSync(join(root, rel), join(dir, rel), {
       recursive: true,
       filter: src => {
         const sub = src.slice(root.length).replaceAll('\\', '/');
-        if (sub.startsWith('pwa/dist') || sub.startsWith('pwa/artifacts') || sub.startsWith('stewards/dist') || sub.startsWith('tests/.e2e-')) {
+        if (sub.startsWith('pwa/dist') || sub.startsWith('pwa/artifacts') || sub.startsWith('tests/.e2e-')) {
           return false;
         }
         return true;

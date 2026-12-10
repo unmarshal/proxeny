@@ -35,7 +35,6 @@
           inherit (p)
             proxeny-coordinator
             proxeny-core-wasm
-            proxeny-stewards
             pwa
             ;
           default = p.proxeny-coordinator;

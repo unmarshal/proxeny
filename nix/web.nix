@@ -70,7 +70,6 @@ let
           "interop"
           "sdk"
           "pwa"
-          "stewards"
           "scripts"
           "tests"
         ]
@@ -78,7 +77,6 @@ let
       && !(builtins.any within [
         "pwa/dist"
         "pwa/artifacts"
-        "stewards/dist"
       ])
       && !(lib.hasPrefix "tests/.e2e-" relative);
   };
@@ -122,29 +120,6 @@ let
       '';
 
   pwa = mkPwa { };
-
-  proxeny-stewards =
-    pkgs.runCommand "proxeny-stewards"
-      (
-        webInputs
-        // {
-          meta.mainProgram = "proxeny-stewards";
-        }
-      )
-      ''
-        ${prepareWeb}
-        app="$out/share/proxeny-stewards"
-        mkdir -p "$app/stewards" "$out/bin"
-        cp package.json "$app/package.json"
-        cp -r sdk "$app/sdk"
-        cp -r stewards/* "$app/stewards/"
-        ln -s ${nodeModules}/node_modules "$app/node_modules"
-        cat > "$out/bin/proxeny-stewards" <<EOF
-        #!${pkgs.runtimeShell}
-        exec ${pkgs.nodejs_24}/bin/node "$app/stewards/server.mjs" "\$@"
-        EOF
-        chmod +x "$out/bin/proxeny-stewards"
-      '';
 in
 {
   inherit
@@ -153,11 +128,10 @@ in
     rolldown
     mkPwa
     pwa
-    proxeny-stewards
     ;
 
   checks = {
-    inherit pwa proxeny-stewards;
+    inherit pwa;
     v2-interop = pkgs.runCommand "proxeny-v2-interop" webInputs ''
       ${prepareWeb}
       node interop/v2/check.mjs
@@ -224,20 +198,6 @@ in
         ''
           ${prepareWeb}
           timeout --kill-after=10 300 node tests/v2_serve_browser.test.mjs
-          touch "$out"
-        '';
-    stewards-test =
-      pkgs.runCommand "proxeny-stewards-test"
-        (
-          webInputs
-          // {
-            # Steward startup tests bind loopback listeners.
-            __darwinAllowLocalNetworking = true;
-          }
-        )
-        ''
-          ${prepareWeb}
-          node tests/stewards.test.mjs
           touch "$out"
         '';
     three-service-spec =

@@ -1983,18 +1983,18 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
     ban_chunk_gate: vectors.vkeys.ban_chunk_gate,
   });
 
-  // 2. Origin protocol stickiness: pure core + persisted inspection + downgrade alarm.
+  // 2. Origin protocol stickiness: pure core + persisted inspection + downgrade alarm (v2-only).
   assert.equal(
     evaluateOriginProtocolStickiness({
-      detectedVersion: v.ProtocolVersion.V1,
+      detectedVersion: null,
       persistedState: { isV2Sticky: false, persistedAlarm: null },
       featureGate: V2FeatureGate.Disabled,
     }),
-    OriginBootDecision.RunV1,
+    OriginBootDecision.HaltDowngradeAlarm,
   );
   assert.equal(
     evaluateOriginProtocolStickiness({
-      detectedVersion: v.ProtocolVersion.V1,
+      detectedVersion: null,
       persistedState: { isV2Sticky: true, persistedAlarm: null },
       featureGate: V2FeatureGate.Disabled,
     }),
