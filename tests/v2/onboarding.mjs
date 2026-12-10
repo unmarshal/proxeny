@@ -595,6 +595,32 @@ test('deriveOnboardingView projects all 10 onboarding and restore steps purely f
   });
   assert.equal(spoofedView.identity.personaPk0Hex, identity.personaPk0Hex, 'Mismatched wrapOwnerPkE must stay on persistent key');
   assert.equal(spoofedView.standing.confirmedClaimSeq, null);
+
+  // 14. isZeroLeadEpoch fails closed (true ONLY when policy.open_epoch_lead_secs_min === '0').
+  const zeroLeadJoin = deriveOnboardingView({
+    deploymentId: d,
+    vault: noKeyVault,
+    protocolState: { ...makeState({ admitted: true, sealed: false }), policy: { open_epoch_lead_secs_min: '0' } },
+    progress: emptyRolloverProgress(),
+    sessionPosture: readyPosture,
+  });
+  assert.equal(zeroLeadJoin.isZeroLeadEpoch, true);
+  const nonzeroLeadJoin = deriveOnboardingView({
+    deploymentId: d,
+    vault: noKeyVault,
+    protocolState: { ...makeState({ admitted: true, sealed: false }), policy: { open_epoch_lead_secs_min: '3600' } },
+    progress: emptyRolloverProgress(),
+    sessionPosture: readyPosture,
+  });
+  assert.equal(nonzeroLeadJoin.isZeroLeadEpoch, false);
+  const missingPolicyJoin = deriveOnboardingView({
+    deploymentId: d,
+    vault: noKeyVault,
+    protocolState: makeState({ admitted: true, sealed: false }),
+    progress: emptyRolloverProgress(),
+    sessionPosture: readyPosture,
+  });
+  assert.equal(missingPolicyJoin.isZeroLeadEpoch, false);
 });
 
 test('verified blob cache rejects tampered cached bytes and createDefaultBlobCredential skips PoW for cached blobs or boardKey read-tokens', async () => {

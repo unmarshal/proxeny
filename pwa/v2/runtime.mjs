@@ -593,6 +593,7 @@ export function startOpenLeaseHeartbeat({
   clearIntervalFn = id => globalThis.clearInterval(id),
   visibilityTarget = globalThis.document ?? null,
   focusTarget = globalThis.window ?? null,
+  shouldBeat = () => true,
   onError = () => {},
 } = {}) {
   if (!session || typeof session.heartbeatOpenLease !== 'function') {
@@ -606,7 +607,7 @@ export function startOpenLeaseHeartbeat({
   let inFlight = null;
 
   function beat() {
-    if (stopped) return Promise.resolve();
+    if (stopped || !shouldBeat()) return Promise.resolve();
     if (inFlight) return inFlight;
     const run = Promise.resolve()
       .then(() => session.heartbeatOpenLease(nowSec()))
@@ -662,6 +663,7 @@ export function startPeriodicSync({
   setIntervalFn = (fn, ms) => globalThis.setInterval(fn, ms),
   clearIntervalFn = id => globalThis.clearInterval(id),
   visibilityTarget = globalThis.document ?? null,
+  shouldSync = () => true,
   onPosture = () => {},
   onError = () => {},
 } = {}) {
@@ -676,7 +678,7 @@ export function startPeriodicSync({
   let inFlight = null;
 
   function tick() {
-    if (stopped) return Promise.resolve(null);
+    if (stopped || !shouldSync()) return Promise.resolve(null);
     const currentPosture = session.getPosture?.();
     const gate = currentPosture?.gate;
     if (gate && ![SessionGate.Ready, SessionGate.NotSynced].includes(gate)) {
@@ -797,6 +799,7 @@ export async function bootV2BrowserRuntime({
   let session = null;
   let heartbeat = null;
   let periodicSync = null;
+  let leaseRenewalPaused = false;
   let wasm = null;
   let config = null;
   let activeStore = null;
@@ -1168,6 +1171,7 @@ export async function bootV2BrowserRuntime({
           clearIntervalFn,
           visibilityTarget,
           focusTarget,
+          shouldBeat: () => !leaseRenewalPaused,
           onError: onHeartbeatError,
         });
 
@@ -1178,6 +1182,7 @@ export async function bootV2BrowserRuntime({
           setIntervalFn,
           clearIntervalFn,
           visibilityTarget,
+          shouldSync: () => !leaseRenewalPaused,
           onPosture: () => {},
           onError: onSyncError,
         });
@@ -1371,6 +1376,9 @@ export async function bootV2BrowserRuntime({
     alarmBus,
     handoffBus,
     getPosture: () => (session ? session.getPosture() : (parkedPosture ? structuredClone(parkedPosture) : null)),
+    setLeaseRenewalPaused(paused) {
+      leaseRenewalPaused = Boolean(paused);
+    },
     async sync(nextNowSec = nowSec()) {
       if (!session) return parkedPosture ? structuredClone(parkedPosture) : null;
       return session.sync(nextNowSec);

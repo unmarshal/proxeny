@@ -39,6 +39,7 @@ import {
   DEFAULT_WASM_TRAP_BACKOFF_SECS,
   isHaltedPhase,
   isOpenLeaseActive,
+  LeaseResolutionKind,
   PinPresence,
   reduceSession,
   resolveAppOpenLease,
@@ -369,6 +370,8 @@ export async function bootV2Session({
     return true;
   }
 
+  let currentLeaseLastActiveAtSec = nowSec;
+
   async function resolveAndPersistLease(atSec, { allowBackwardReset = false } = {}) {
     requireValidClock(atSec);
     if (atSec > sessionNowSec) sessionNowSec = atSec;
@@ -388,6 +391,7 @@ export async function bootV2Session({
     if (resolution.lease.lastActiveAtSec > sessionNowSec) {
       sessionNowSec = resolution.lease.lastActiveAtSec;
     }
+    currentLeaseLastActiveAtSec = resolution.lease.lastActiveAtSec;
     if (!resolution.shouldWrite) {
       return { status: PinPersistenceStatus.Saved, openId: resolution.lease.openId };
     }
@@ -862,6 +866,11 @@ export async function bootV2Session({
     getPhase: () => state.phase,
     getClaimPhase: () => state.claimPhase,
     getEffectiveOpenId: () => state.openId,
+    getOpenLeaseInfo: () => ({
+      openId: state.openId,
+      lastActiveAtSec: currentLeaseLastActiveAtSec,
+      ttlSecs: openLeaseTtlSecs,
+    }),
     getPosture: () => structuredClone(state.posture),
     getState: () => syncResult?.state ?? null,
     getPin: () => pin,
@@ -1038,6 +1047,46 @@ export async function bootV2Session({
       }
     },
 
+    /**
+     * Checks whether the current app-open lease has expired WITHOUT extending an active lease.
+     * Once `nowSec - lastActiveAtSec > ttlSecs`, starts and persists a fresh `openId` (maintaining
+     * `LeaseMonotonic`) so Rollover Separation unlocks without sliding the timer forward.
+     */
+    async tryRotateExpiredOpenLease(nextNowSec) {
+      if (isTenureAbortedOrParked() || isHaltedPhase(state.phase) || ownerEpochUnavailable) {
+        return { rotated: false, openId: state.openId, remainingSecs: openLeaseTtlSecs };
+      }
+      const atSec = resolveActionNowSec(nextNowSec);
+      const prevRaw = await store.readAppOpenLease(ORIGIN_LEASE_KEY);
+      const existing = prevRaw == null ? null : JSON.parse(prevRaw);
+      const resolution = resolveAppOpenLease({
+        existing,
+        nowSec: atSec,
+        ttlSecs: openLeaseTtlSecs,
+        sessionId,
+        currentOpenId: state?.openId ?? null,
+        allowBackwardReset: false,
+      });
+      if (resolution.kind !== LeaseResolutionKind.StartFresh) {
+        if (existing && typeof existing.lastActiveAtSec === 'number') {
+          currentLeaseLastActiveAtSec = existing.lastActiveAtSec;
+        }
+        const remainingSecs = Math.max(0, currentLeaseLastActiveAtSec + openLeaseTtlSecs - atSec + 1);
+        return { rotated: false, openId: state.openId, remainingSecs };
+      }
+      const status = await store.saveAppOpenLease(ORIGIN_LEASE_KEY, prevRaw, JSON.stringify(resolution.lease), writeOpts);
+      if (status === PinPersistenceStatus.Fenced) {
+        markFencedOut({ notify: Boolean(state) });
+        return { rotated: false, openId: state.openId, remainingSecs: 0 };
+      }
+      if (status === PinPersistenceStatus.Saved) {
+        currentLeaseLastActiveAtSec = resolution.lease.lastActiveAtSec;
+        state = { ...state, openId: resolution.lease.openId };
+        return { rotated: true, openId: resolution.lease.openId, remainingSecs: 0 };
+      }
+      return { rotated: false, openId: state.openId, remainingSecs: 0 };
+    },
+
     async recordSealObserved(epoch, { nowSec: actionNowSec } = {}) {
       await requireReadyNotHalted();
       const { openId } = await refreshLeaseForAction(actionNowSec);
@@ -1197,12 +1246,17 @@ export async function bootV2Session({
       assertNoRolloverSubmissionInFlight(epochStr);
       await requireReadyNotHalted();
       const modeOverride = options.modeOverride ?? mode;
+      let isZeroLeadEpoch = Boolean(options.isZeroLeadEpoch);
+      try {
+        isZeroLeadEpoch ||= Number(syncResult.state.policy.open_epoch_lead_secs_min) === 0;
+      } catch { /* Fail closed to false. */ }
       const { openId: startOpenId } = await refreshLeaseForAction(options.nowSec);
       const currentProgress = loadStrictProgress(await store.readProgress(config.deploymentId));
       assertRolloverActionAllowed({
         action: RolloverAction.Join,
         epoch: targetEpoch,
         mode: modeOverride,
+        isZeroLeadEpoch,
         progress: currentProgress,
         sessionId: startOpenId,
       });
@@ -1229,6 +1283,7 @@ export async function bootV2Session({
               action: RolloverAction.Join,
               epoch: targetEpoch,
               mode: modeOverride,
+              isZeroLeadEpoch,
               progress: current,
               sessionId: submitOpenId,
             });

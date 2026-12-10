@@ -149,6 +149,7 @@ export function mountOnboardingController({
   let busyMessage = null;
   let errorMessage = null;
   let sealPollTimer = null;
+  let pauseCountdownTimer = null;
   let draftInvite = readHashInvite();
   let inviteModeDismissed = false;
   let quickUnlockPending = false;
@@ -175,6 +176,29 @@ export function mountOnboardingController({
       window.clearInterval(sealPollTimer);
       sealPollTimer = null;
     }
+  }
+
+  function stopPauseCountdown() {
+    if (pauseCountdownTimer !== null) {
+      window.clearInterval(pauseCountdownTimer);
+      pauseCountdownTimer = null;
+    }
+  }
+
+  function formatPauseCountdown(remainingSecs) {
+    const secs = Math.max(0, Math.ceil(Number(remainingSecs) || 0));
+    const mins = Math.floor(secs / 60);
+    const rem = secs % 60;
+    return mins > 0 ? `${mins}m ${String(rem).padStart(2, '0')}s` : `${rem}s`;
+  }
+
+  function computePauseRemainingSecs(session) {
+    const info = session?.getOpenLeaseInfo?.();
+    if (!info || typeof info.lastActiveAtSec !== 'number' || typeof info.ttlSecs !== 'number') {
+      return null;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    return Math.max(0, info.lastActiveAtSec + info.ttlSecs - now + 1);
   }
 
   async function ensureVault(runtime) {
@@ -794,10 +818,45 @@ export function mountOnboardingController({
 
     if (view.step === OnboardingStep.SessionNotReady) {
       stopSealPoll();
+      stopPauseCountdown();
+      runtime?.setLeaseRenewalPaused?.(false);
       rootEl.hidden = true;
       rootEl.replaceChildren();
       renderMembershipPanel({ view, vaultRecord: null, config, runtime });
       return;
+    }
+
+    // Pause background lease heartbeats & periodic sync while waiting out RolloverSeparation
+    // so an open tab does not indefinitely slide its own 5-minute open-lease TTL forward.
+    if (view.rolloverSeparationBlocked) {
+      runtime?.setLeaseRenewalPaused?.(true);
+      if (pauseCountdownTimer === null) {
+        pauseCountdownTimer = window.setInterval(() => {
+          if (busyMessage) return;
+          const rt = getRuntime();
+          const sess = rt?.session;
+          const rem = computePauseRemainingSecs(sess);
+          if (rem !== null && rem <= 0 && typeof sess?.tryRotateExpiredOpenLease === 'function') {
+            void sess.tryRotateExpiredOpenLease()
+              .then(res => {
+                if (res?.rotated) {
+                  stopPauseCountdown();
+                  rt?.setLeaseRenewalPaused?.(false);
+                }
+                render();
+              })
+              .catch(() => {});
+          } else {
+            const label = document.getElementById('privacy-pause-countdown');
+            if (label && rem !== null) {
+              label.textContent = `Fresh session ready in ${formatPauseCountdown(rem)}…`;
+            }
+          }
+        }, 1000);
+      }
+    } else {
+      stopPauseCountdown();
+      runtime?.setLeaseRenewalPaused?.(false);
     }
 
     const shouldPollCheckpoint = (
@@ -1498,30 +1557,67 @@ export function mountOnboardingController({
 
       case OnboardingStep.ReadyToJoinEpoch: {
         if (view.rolloverSeparationBlocked) {
+          const remSecs = computePauseRemainingSecs(session);
+          const countdownText = remSecs === null
+            ? 'Waiting for the 5-minute session window to expire…'
+            : (remSecs === 0 ? 'Fresh session ready — click Check status to continue.' : `Fresh session ready in ${formatPauseCountdown(remSecs)}…`);
+          const pauseActions = [
+            el('button', {
+              type: 'button',
+              className: 'secondary compact',
+              disabled,
+              textContent: 'Check status',
+              onClick: () => void runBusy('Checking session window…', async () => {
+                const res = await session.tryRotateExpiredOpenLease?.();
+                if (res?.rotated) {
+                  runtime?.setLeaseRenewalPaused?.(false);
+                  await runtime.sync();
+                }
+              }),
+            }),
+          ];
+          if (view.isZeroLeadEpoch) {
+            pauseActions.push(el('button', {
+              id: 'btn-join-epoch-override',
+              type: 'button',
+              className: 'compact',
+              disabled,
+              textContent: `Join Term ${view.targetEpoch} now (zero-lead override)`,
+              onClick: () => void runBusy('Generating zero-knowledge enrollment proof…', async () => {
+                const entropy = hexToBytes(vaultRecord.entropyHex);
+                runtime?.setLeaseRenewalPaused?.(false);
+                await session.joinEpoch({
+                  epoch: BigInt(view.targetEpoch),
+                  entropy,
+                  modeOverride: RolloverMode.EmergencyZeroLead,
+                });
+                await runtime.sync();
+              }),
+            }));
+          }
           return el('div', { className: 'card onboarding-card' }, [
             el('div', { className: 'panel-head' }, [el('h3', { textContent: `Term ${view.targetEpoch} privacy pause` })]),
             el('div', { className: 'panel-body stack' }, [
               el('div', { className: 'onboarding-intro' }, [
                 el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch} rollover` }),
-                el('h2', { textContent: 'Reopen in a fresh session to join' }),
+                el('h2', { textContent: 'Waiting for a fresh session to join' }),
                 el('p', {
                   className: 'hint',
-                  textContent: `To prevent the server from linking your previous term’s handle to your Term ${view.targetEpoch} pass, enrollment runs in a separate app-open after your current 5-minute session window ends.`,
+                  textContent: `To prevent the server from linking your previous term’s handle to your Term ${view.targetEpoch} pass, enrollment runs in a fresh session after the 5-minute cooldown expires.`,
                 }),
               ]),
               el('p', {
-                className: 'hint',
-                textContent: 'Close this tab and come back in a few minutes (or after the 5-minute cooldown) to join Term ' + view.targetEpoch + '.',
+                id: 'privacy-pause-countdown',
+                className: 'hint mono',
+                textContent: countdownText,
               }),
-              el('div', { className: 'actions' }, [
-                el('button', {
-                  type: 'button',
-                  className: 'secondary compact',
-                  disabled,
-                  textContent: 'Check status',
-                  onClick: () => void runBusy('Checking session status…', () => runtime.sync()),
-                }),
-              ]),
+              view.isZeroLeadEpoch
+                ? el('p', {
+                  className: 'hint',
+                  textContent: 'This community permits zero-lead rollovers: you can wait out the countdown above (recommended for privacy) or use the manual override below, which may let the server correlate timing with your previous action.',
+                })
+                : null,
+              el('div', { className: 'actions' }, pauseActions),
             ]),
           ]);
         }
@@ -1558,26 +1654,69 @@ export function mountOnboardingController({
 
       case OnboardingStep.ClaimRolloverPersona: {
         if (view.rolloverSeparationBlocked) {
+          const remSecs = computePauseRemainingSecs(session);
+          const countdownText = remSecs === null
+            ? 'Waiting for the 5-minute session window to expire…'
+            : (remSecs === 0 ? 'Fresh session ready — click Check status to continue.' : `Fresh session ready in ${formatPauseCountdown(remSecs)}…`);
+          const pauseActions = [
+            el('button', {
+              type: 'button',
+              className: 'secondary compact',
+              disabled,
+              textContent: 'Check status',
+              onClick: () => void runBusy('Checking session window…', async () => {
+                const res = await session.tryRotateExpiredOpenLease?.();
+                if (res?.rotated) {
+                  runtime?.setLeaseRenewalPaused?.(false);
+                  await runtime.sync();
+                }
+              }),
+            }),
+          ];
+          if (view.isZeroLeadEpoch) {
+            pauseActions.push(el('button', {
+              id: 'btn-claim-rollover-override',
+              type: 'button',
+              className: 'compact',
+              disabled,
+              textContent: `Claim Term ${view.targetEpoch} pass now (zero-lead override)`,
+              onClick: () => void runBusy('Generating zero-knowledge claim proof…', async () => {
+                const entropy = hexToBytes(vaultRecord.entropyHex);
+                runtime?.setLeaseRenewalPaused?.(false);
+                await session.claimPersona({
+                  epoch: BigInt(view.targetEpoch),
+                  slot: 0,
+                  entropy,
+                  personaSeed: view.identity.personaSeed0,
+                  modeOverride: RolloverMode.EmergencyZeroLead,
+                });
+                await runtime.sync();
+              }),
+            }));
+          }
           return el('div', { className: 'card onboarding-card' }, [
             el('div', { className: 'panel-head' }, [el('h3', { textContent: `Term ${view.targetEpoch} privacy pause` })]),
             el('div', { className: 'panel-body stack' }, [
               el('div', { className: 'onboarding-intro' }, [
                 el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch} rollover` }),
-                el('h2', { textContent: 'Reopen in a fresh session to claim your pass' }),
+                el('h2', { textContent: 'Waiting for a fresh session to claim your pass' }),
                 el('p', {
                   className: 'hint',
-                  textContent: 'Your Term ' + view.targetEpoch + ' enrollment is sealed. To keep your enrollment unlinkable from your handle, claiming your new pass runs in a separate app-open after the 5-minute session window ends.',
+                  textContent: 'Your Term ' + view.targetEpoch + ' enrollment is sealed. To keep your enrollment unlinkable from your handle, claiming your pass runs in a fresh session after the 5-minute cooldown expires.',
                 }),
               ]),
-              el('div', { className: 'actions' }, [
-                el('button', {
-                  type: 'button',
-                  className: 'secondary compact',
-                  disabled,
-                  textContent: 'Check status',
-                  onClick: () => void runBusy('Checking session status…', () => runtime.sync()),
-                }),
-              ]),
+              el('p', {
+                id: 'privacy-pause-countdown',
+                className: 'hint mono',
+                textContent: countdownText,
+              }),
+              view.isZeroLeadEpoch
+                ? el('p', {
+                  className: 'hint',
+                  textContent: 'This community permits zero-lead rollovers: you can wait out the countdown above (recommended for privacy) or use the manual override below, which may let the server correlate timing with your enrollment.',
+                })
+                : null,
+              el('div', { className: 'actions' }, pauseActions),
             ]),
           ]);
         }
@@ -2090,6 +2229,8 @@ export function mountOnboardingController({
     },
     lock() {
       stopSealPoll();
+      stopPauseCountdown();
+      getRuntime()?.setLeaseRenewalPaused?.(false);
       activeVault?.lock?.();
       quickUnlockPending = false;
       quickUnlockError = null;
@@ -2108,6 +2249,8 @@ export function mountOnboardingController({
     },
     dispose() {
       stopSealPoll();
+      stopPauseCountdown();
+      getRuntime()?.setLeaseRenewalPaused?.(false);
       activeVault?.lock?.();
       activeVault = null;
       activeSessionRef = null;

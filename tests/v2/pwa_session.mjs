@@ -1108,6 +1108,20 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
     sessionId: 'hb-tab-fresh',
   });
   assert.equal(sessHbFresh.getEffectiveOpenId(), 'hb-tab-fresh');
+  // tryRotateExpiredOpenLease does NOT slide lastActiveAtSec forward while active,
+  // and rotates to a fresh openId once idle past openLeaseTtlSecs.
+  const noExtend = await sessHbFresh.tryRotateExpiredOpenLease(85);
+  assert.equal(noExtend.rotated, false);
+  assert.equal(noExtend.openId, 'hb-tab-fresh');
+  assert.equal(noExtend.remainingSecs, 6);
+  assert.equal(JSON.parse(await hbStore.readAppOpenLease('__proxeny_origin_app_open_lease__')).lastActiveAtSec, 80);
+
+  const rotated = await sessHbFresh.tryRotateExpiredOpenLease(91);
+  assert.equal(rotated.rotated, true);
+  assert.notEqual(rotated.openId, 'hb-tab-fresh');
+  assert.equal(sessHbFresh.getEffectiveOpenId(), rotated.openId);
+  assert.equal(sessHbFresh.getOpenLeaseInfo().lastActiveAtSec, 91);
+
   const sessHbHugeBackward = await bootV2Session({
     config,
     store: hbStore,
@@ -1876,6 +1890,7 @@ test('resolveV2FeatureGate, formatV2PostureStatus, loadPinnedBrowserWasm, and st
   let clearedId = null;
   const visibilityTarget = createFakeEventTarget({ visibilityState: 'hidden' });
   const focusTarget = createFakeEventTarget();
+  let allowBeats = true;
   const hb = startOpenLeaseHeartbeat({
     session: {
       async heartbeatOpenLease(ts) {
@@ -1897,6 +1912,7 @@ test('resolveV2FeatureGate, formatV2PostureStatus, loadPinnedBrowserWasm, and st
     },
     visibilityTarget,
     focusTarget,
+    shouldBeat: () => allowBeats,
     onError: err => errors.push(err.message),
   });
 
@@ -1905,6 +1921,12 @@ test('resolveV2FeatureGate, formatV2PostureStatus, loadPinnedBrowserWasm, and st
   await new Promise(r => setImmediate(r));
   assert.deepEqual(ticks, []);
   visibilityTarget.visibilityState = 'visible';
+  allowBeats = false;
+  scheduledCallback();
+  focusTarget.dispatch('focus');
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(ticks, [], 'Paused heartbeat must not renew lease on interval or focus');
+  allowBeats = true;
   scheduledCallback();
   await new Promise(r => setImmediate(r));
   assert.deepEqual(ticks, [100]);

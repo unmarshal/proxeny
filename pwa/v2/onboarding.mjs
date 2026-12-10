@@ -218,6 +218,7 @@ export function deriveOnboardingView({
     };
   }
 
+  const isZeroLeadEpoch = Number(protocolState?.policy?.open_epoch_lead_secs_min) === 0;
   const entropy = hexToBytes(vault.entropyHex);
   const identity = deriveMemberIdentity({ entropy, deploymentId, epoch: targetEpoch, initialEpoch, protocolState });
   const standing = detectMemberStanding({ identity, protocolState, targetEpoch });
@@ -324,6 +325,7 @@ export function deriveOnboardingView({
       verifiedHandle,
       handleCollision: false,
       rolloverSeparationBlocked: !joinPending && claimUsedThisOpen,
+      isZeroLeadEpoch,
     };
   }
 
@@ -380,6 +382,7 @@ export function deriveOnboardingView({
       verifiedHandle: null,
       handleCollision: false,
       rolloverSeparationBlocked: joinOrSealSameOpen,
+      isZeroLeadEpoch,
     };
   }
 
