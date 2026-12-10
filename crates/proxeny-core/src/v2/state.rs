@@ -1854,7 +1854,9 @@ impl V2ProtocolState {
             return Err(Rejection::bad("Unknown admission prefix"));
         }
         if self.has_seen_link_tag(record.link_tag_l) {
-            return Err(Rejection::bad("Repeated enrollment link tag"));
+            return Err(
+                Rejection::bad("Repeated enrollment link tag").with_code("join_link_tag_replayed")
+            );
         }
         record.verify_proofs(
             epoch,
@@ -1973,10 +1975,14 @@ impl V2ProtocolState {
             return Err(Rejection::bad("Claim outside seal window"));
         }
         if self.seen_link_tags.contains(link_tag_l) {
-            return Err(Rejection::bad("Repeated claim link tag"));
+            return Err(
+                Rejection::bad("Repeated claim link tag").with_code("claim_link_tag_replayed")
+            );
         }
         if self.nullifiers.contains(&(*epoch, *nullifier)) {
-            return Err(Rejection::bad("Repeated claim nullifier"));
+            return Err(
+                Rejection::bad("Repeated claim nullifier").with_code("claim_nullifier_spent")
+            );
         }
         blob.verify_claim(
             &self.deployment_id,

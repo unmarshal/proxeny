@@ -57,7 +57,9 @@ impl From<rusqlite::Error> for ServiceError {
             rusqlite::Error::SqliteFailure(err, _)
                 if err.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
-                Rejection::new(409, "Database constraint conflict").into()
+                Rejection::new(409, "Database constraint conflict")
+                    .with_code("constraint_conflict")
+                    .into()
             }
             rusqlite::Error::QueryReturnedNoRows => Rejection::new(404, "Record not found").into(),
             _ => Self::Storage(e),

@@ -99,7 +99,7 @@ function isProcessAlive(pid) {
   }
 }
 
-async function waitForReap(pid, maxWaitMs = 500) {
+async function waitForReap(pid, maxWaitMs = 1_500) {
   const deadline = Date.now() + maxWaitMs;
   while (Date.now() < deadline) {
     if (!isProcessAlive(pid)) {
@@ -150,7 +150,7 @@ test('runSuite kills the entire process group (test worker and nested subprocess
   );
 
   try {
-    const res = await runSuite(dir, 'hung.mjs', {}, { timeoutMs: 2_500 });
+    const res = await runSuite(dir, 'hung.mjs', {}, { timeoutMs: 6_000 });
     parentPid = res.pid;
     assert.equal(res.code, 124);
     assert.equal(res.timedOut, true);

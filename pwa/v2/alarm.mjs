@@ -40,6 +40,7 @@ export const UiBannerKind = Object.freeze({
   NetworkOffline: 'network_offline',
   ServerRefused: 'server_refused',
   WasmRuntimeFault: 'wasm_runtime_fault',
+  PendingClaimRetry: 'pending_claim_retry',
 });
 
 function describeAuditAlarm(kind, message) {
@@ -88,6 +89,7 @@ export function evaluateSessionPosture({
   hasSyncedState = false,
   lastVerifiedAt = null,
   wasmTrapState = WasmTrapState.None,
+  pendingClaimCount = 0,
 }) {
   const banners = [];
   let gate = hasSyncedState ? SessionGate.Ready : SessionGate.NotSynced;
@@ -124,6 +126,14 @@ export function evaluateSessionPosture({
       kind: UiBannerKind.SpecCheckFallback,
       severity: BannerSeverity.Info,
       message: 'Browser WebCrypto Ed25519 failed strict verification self-test; using strict software verifier.',
+    });
+  }
+
+  if (pendingClaimCount > 0) {
+    banners.push({
+      kind: UiBannerKind.PendingClaimRetry,
+      severity: BannerSeverity.Warning,
+      message: 'A persona claim is awaiting log confirmation. Sync to verify or retry the pending claim.',
     });
   }
 

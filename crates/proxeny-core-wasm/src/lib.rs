@@ -1201,6 +1201,33 @@ pub fn solve_pow_wasm(template_json: &str) -> Result<String, JsError> {
     solve_pow_to_json(template_json).map_err(|e| to_js_err(&e))
 }
 
+/// Derives the deterministic 32-byte Ed25519 persona signing seed for `(entropy, deployment_id, epoch, slot)`
+/// via HKDF-SHA256 (`['proxeny-persona-seed-v2', D, String(e), String(slot)]`).
+///
+/// # Errors
+/// Throws a JS Error whose message is serialized `BridgeError` JSON on invalid entropy, deployment ID, epoch, or slot.
+#[wasm_bindgen]
+pub fn derive_persona_seed_wasm(
+    entropy: &[u8],
+    deployment_id: &str,
+    epoch_str: &str,
+    slot: u8,
+) -> Result<Vec<u8>, JsError> {
+    let entropy_arr: [u8; 16] = entropy.try_into().map_err(|_| {
+        to_js_err(&BridgeError::from(proxeny_core::Rejection::bad(
+            "Expected 16-byte entropy",
+        )))
+    })?;
+    let d = <proxeny_core::crypto::DeploymentId as core::str::FromStr>::from_str(deployment_id)
+        .map_err(|e| to_js_err(&BridgeError::from(e)))?;
+    let epoch = parse_epoch_decimal(epoch_str).map_err(|e| to_js_err(&e))?;
+    let persona_slot = proxeny_core::v2::types::PersonaSlot::try_from(slot)
+        .map_err(|e| to_js_err(&BridgeError::from(e)))?;
+    let seed = proxeny_core::v2::crypto::derive_persona_seed(&entropy_arr, &d, epoch, persona_slot)
+        .map_err(|e| to_js_err(&BridgeError::from(e)))?;
+    Ok(seed.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

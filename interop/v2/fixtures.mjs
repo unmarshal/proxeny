@@ -90,6 +90,7 @@ export function hierarchy(i) {
     kemPub,
     ownerSeed: owner.secretKey,
     ownerPk: owner.publicKey,
+    personaSeeds: [0, 1].map(slot => v.derivePersonaSeed(entropy, d, e, slot)),
     adminKemSeed: adminKem.secretKey,
     adminKemPub,
     personaPk,

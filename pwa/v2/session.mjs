@@ -1,3 +1,4 @@
+import { ed25519 } from '@noble/curves/ed25519.js';
 import { equalBytes } from '@noble/curves/utils.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import {
@@ -11,10 +12,10 @@ import {
   votePoll,
 } from '../../sdk/v2/client.mjs';
 import { isParsedV2Config, parseV2CommunityConfig, toClientTrustAnchor, V2TransportMode } from '../../sdk/v2/config.mjs';
+import { derivePersonaSeed } from '../../sdk/v2/crypto.mjs';
 import { probeWebCryptoSpeccheck } from '../../sdk/v2/ed25519.mjs';
 import { AuditAlarmKind, V2AuditAlarm } from '../../sdk/v2/state.mjs';
 import { parsePin, serializePin, syncStateLog, verifyClientSync } from '../../sdk/v2/sync.mjs';
-import { V2HttpError } from '../../sdk/v2/transport.mjs';
 import { WasmTrapResetError } from '../../sdk/v2/wasm.mjs';
 import { SessionGate } from './alarm.mjs';
 import {
@@ -38,9 +39,13 @@ import {
   assertRolloverActionAllowed,
   BoardKeyStatus,
   ClaimSlotStatus,
+  classifyClaimPostOutcome,
+  classifyJoinPostOutcome,
+  countPendingClaims,
   emptyRolloverProgress,
   EnrollmentStatus,
   JoinStatus,
+  MAX_PENDING_CLAIM_RETRIES,
   normalizeProgress,
   planRolloverStep,
   reconcileClaimSlotsFromState,
@@ -48,6 +53,7 @@ import {
   RolloverAction,
   RolloverMode,
   RolloverStep,
+  SubmitOutcome,
 } from './rollover.mjs';
 import { PinPersistenceStatus } from './storage.mjs';
 
@@ -76,11 +82,18 @@ function toPersonaPkHex(key) {
   return null;
 }
 
-function isDefiniteRejectedHttpError(err) {
-  return err instanceof V2HttpError
-    && err.status >= 400
-    && err.status < 500
-    && err.status !== 409;
+function resolveExpectedPersonaPkHex(options, deploymentId, targetEpoch, slot) {
+  if (typeof options.personaPkHex === 'string') {
+    return toPersonaPkHex(options.personaPkHex);
+  }
+  if (options.personaSeed instanceof Uint8Array && options.personaSeed.length === 32) {
+    return bytesToHex(ed25519.getPublicKey(options.personaSeed)).toLowerCase();
+  }
+  if (options.entropy instanceof Uint8Array && options.entropy.length === 16) {
+    const seed = derivePersonaSeed(options.entropy, deploymentId, targetEpoch, slot);
+    return bytesToHex(ed25519.getPublicKey(seed)).toLowerCase();
+  }
+  return null;
 }
 
 export function toProverArtifacts(config, fetchFn = globalThis.fetch) {
@@ -431,6 +444,7 @@ export async function bootV2Session({
     maxWasmTrapRetries,
     wasmTrapBackoffSecs,
     openId: initialLease.openId,
+    pendingClaimCount: countPendingClaims(progress),
   });
 
   async function persistObservedTransportPolicy(modeValue, { notify = true } = {}) {
@@ -717,6 +731,7 @@ export async function bootV2Session({
           openId,
           pinStatus: saveStatus,
           transportMode: res.state.transportMode,
+          pendingClaimCount: countPendingClaims(progress),
         }, { notify });
       }
     } catch (err) {
@@ -1175,6 +1190,9 @@ export async function bootV2Session({
         sessionId: startOpenId,
       });
 
+      if (syncInFlightPromise !== null) {
+        await awaitNoSyncInFlight();
+      }
       assertNoRolloverSubmissionInFlight(epochStr);
       joinInFlightEpoch = epochStr;
       dispatch({ type: SessionEventKind.ClaimProofStarted, slot: null, openId: startOpenId });
@@ -1206,7 +1224,12 @@ export async function bootV2Session({
               joinPostedAtSec: submitAtSec,
             };
           });
-          dispatch({ type: SessionEventKind.ClaimPersistedAndPosting, slot: null, openId: submitOpenId });
+          dispatch({
+            type: SessionEventKind.ClaimPersistedAndPosting,
+            slot: null,
+            openId: submitOpenId,
+            pendingClaimCount: countPendingClaims(progress),
+          });
 
           try {
             const response = await transport.joinEpoch(epArg, bodyArg, credArg);
@@ -1223,7 +1246,8 @@ export async function bootV2Session({
             return response;
           } catch (postErr) {
             if (!(postErr instanceof SessionFencedError) && !isTenureAbortedOrParked()) {
-              const settledStatus = isDefiniteRejectedHttpError(postErr)
+              const outcome = classifyJoinPostOutcome(postErr);
+              const settledStatus = outcome === SubmitOutcome.NotLanded
                 ? JoinStatus.Rejected
                 : JoinStatus.Unknown;
               try {
@@ -1249,18 +1273,21 @@ export async function bootV2Session({
         }));
       } finally {
         joinInFlightEpoch = null;
-        dispatch({ type: SessionEventKind.ClaimSettled });
+        dispatch({ type: SessionEventKind.ClaimSettled, pendingClaimCount: countPendingClaims(progress) });
       }
     },
 
     /**
-     * Two-phase claim with typed outcome reconciliation (verified in specs/ClientSession.tla):
+     * Two-phase claim with deterministic persona key, typed outcome classification, and
+     * bounded same-key retry (verified in specs/ClientSession.tla):
      *   Phase 1 (`ClaimPhase.Proving`): prove under the fenced Web Lock with ZERO DB write so
      *     crashing/stealing mid-proof burns nothing.
      *   Phase 2 (`ClaimPhase.Posting`): right before sending `transport.claimPersona`, re-check
      *     fencing + lease + Rollover/Multi-Handle Separation, persist `{ status: 'posting' }`
-     *     atomically BEFORE sending HTTP POST, and settle to `Confirmed` / `Rejected` (definite
-     *     non-409 4xx) / `Unknown` (5xx / 409 / timeout, reconciled on next sync).
+     *     atomically BEFORE sending HTTP POST, and classify errors via `classifyClaimPostOutcome`:
+     *     `Landed` (`claim_nullifier_spent`) -> halt retries as `Unknown` until sync confirms;
+     *     `NotLanded` (409 `work_token_consumed`/`constraint_conflict`/other 4xx) -> `Rejected`;
+     *     `Ambiguous` (5xx/timeout/network) -> `Unknown` (bounded same-`personaPkHex` retryable).
      */
     async claimPersona(options) {
       assertNoRolloverSubmissionInFlight();
@@ -1271,6 +1298,7 @@ export async function bootV2Session({
       const targetEpoch = options.epoch;
       const slot = options.slot ?? 0;
       const modeOverride = options.modeOverride ?? mode;
+      const expectedPersonaPkHex = resolveExpectedPersonaPkHex(options, config.deploymentId, targetEpoch, slot);
       let isZeroLeadEpoch = Boolean(options.isZeroLeadEpoch);
       try {
         isZeroLeadEpoch ||= Number(syncResult.state.policy.open_epoch_lead_secs_min) === 0;
@@ -1287,8 +1315,13 @@ export async function bootV2Session({
         isZeroLeadEpoch,
         progress: currentProgress,
         sessionId: startOpenId,
+        expectedPersonaPkHex,
       });
 
+      // Re-check synchronously right before ClaimProofStarted so no sync started during awaits (W12-C2).
+      if (syncInFlightPromise !== null) {
+        await awaitNoSyncInFlight();
+      }
       assertNoRolloverSubmissionInFlight();
       const claimKey = `${String(targetEpoch)}:${String(slot)}`;
       dispatch({ type: SessionEventKind.ClaimProofStarted, slot, openId: startOpenId });
@@ -1298,7 +1331,7 @@ export async function bootV2Session({
         async claimPersona(epArg, bodyArg, credArg, authArg) {
           await requireReadyNotHalted();
           const { atSec: submitAtSec, openId: submitOpenId } = await refreshLeaseForAction();
-          const personaPkHex = toPersonaPkHex(authArg?.key);
+          const personaPkHex = toPersonaPkHex(authArg?.key) ?? expectedPersonaPkHex;
           const nullifier = typeof bodyArg?.claim_gate_inputs?.nullifier === 'string'
             ? bodyArg.claim_gate_inputs.nullifier
             : null;
@@ -1315,7 +1348,12 @@ export async function bootV2Session({
               isZeroLeadEpoch,
               progress: current,
               sessionId: submitOpenId,
+              expectedPersonaPkHex: personaPkHex,
             });
+            const prevEntry = current.claimedSlots[claimKey];
+            const isPendingRetry = prevEntry
+              && (prevEntry.status === ClaimSlotStatus.Posting || prevEntry.status === ClaimSlotStatus.Unknown);
+            const nextRetryCount = isPendingRetry ? prevEntry.retryCount + 1 : 0;
             return {
               ...current,
               claimedSlots: {
@@ -1327,11 +1365,17 @@ export async function bootV2Session({
                   nullifier,
                   linkTag,
                   postedAtSec: submitAtSec,
+                  retryCount: nextRetryCount,
                 },
               },
             };
           });
-          dispatch({ type: SessionEventKind.ClaimPersistedAndPosting, slot, openId: submitOpenId });
+          dispatch({
+            type: SessionEventKind.ClaimPersistedAndPosting,
+            slot,
+            openId: submitOpenId,
+            pendingClaimCount: countPendingClaims(progress),
+          });
 
           try {
             const response = await transport.claimPersona(epArg, bodyArg, credArg, authArg);
@@ -1355,18 +1399,39 @@ export async function bootV2Session({
             return response;
           } catch (postErr) {
             if (!(postErr instanceof SessionFencedError) && !isTenureAbortedOrParked()) {
-              const settledStatus = isDefiniteRejectedHttpError(postErr)
-                ? ClaimSlotStatus.Rejected
-                : ClaimSlotStatus.Unknown;
+              const outcome = classifyClaimPostOutcome(postErr);
               try {
                 await persistProgress(current => {
                   const existing = current.claimedSlots[claimKey];
                   if (!existing || existing.status !== ClaimSlotStatus.Posting) return current;
+                  if (outcome === SubmitOutcome.Landed) {
+                    // Nullifier already spent on Coordinator: stop retrying and wait for signed log confirmation.
+                    return {
+                      ...current,
+                      claimedSlots: {
+                        ...current.claimedSlots,
+                        [claimKey]: {
+                          ...existing,
+                          status: ClaimSlotStatus.Unknown,
+                          retryCount: MAX_PENDING_CLAIM_RETRIES,
+                        },
+                      },
+                    };
+                  }
+                  if (outcome === SubmitOutcome.NotLanded) {
+                    return {
+                      ...current,
+                      claimedSlots: {
+                        ...current.claimedSlots,
+                        [claimKey]: { ...existing, status: ClaimSlotStatus.Rejected, retryCount: 0 },
+                      },
+                    };
+                  }
                   return {
                     ...current,
                     claimedSlots: {
                       ...current.claimedSlots,
-                      [claimKey]: { ...existing, status: settledStatus },
+                      [claimKey]: { ...existing, status: ClaimSlotStatus.Unknown },
                     },
                   };
                 });
@@ -1387,7 +1452,7 @@ export async function bootV2Session({
           ...options,
         }));
       } finally {
-        dispatch({ type: SessionEventKind.ClaimSettled });
+        dispatch({ type: SessionEventKind.ClaimSettled, pendingClaimCount: countPendingClaims(progress) });
       }
     },
 

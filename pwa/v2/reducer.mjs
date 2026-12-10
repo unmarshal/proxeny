@@ -121,10 +121,18 @@ export const ALLOWED_TRANSITIONS = Object.freeze({
   [TabPhase.HaltedCompromise]: new Set([
     SessionEventKind.AlarmAcknowledged,
   ]),
-  [TabPhase.HaltedTransport]: new Set(),
-  [TabPhase.HaltedStorage]: new Set(),
-  [TabPhase.HaltedTrust]: new Set(),
-  [TabPhase.HaltedRuntime]: new Set(),
+  [TabPhase.HaltedTransport]: new Set([
+    SessionEventKind.ExternalAlarmObserved,
+  ]),
+  [TabPhase.HaltedStorage]: new Set([
+    SessionEventKind.ExternalAlarmObserved,
+  ]),
+  [TabPhase.HaltedTrust]: new Set([
+    SessionEventKind.ExternalAlarmObserved,
+  ]),
+  [TabPhase.HaltedRuntime]: new Set([
+    SessionEventKind.ExternalAlarmObserved,
+  ]),
 });
 
 export const SessionEffectKind = Object.freeze({
@@ -271,6 +279,7 @@ export function createInitialSessionState({
   maxWasmTrapRetries = DEFAULT_MAX_WASM_TRAP_RETRIES,
   wasmTrapBackoffSecs = DEFAULT_WASM_TRAP_BACKOFF_SECS,
   openId = null,
+  pendingClaimCount = 0,
 }) {
   const base = {
     config,
@@ -284,6 +293,7 @@ export function createInitialSessionState({
     syncLifecycle: SyncLifecycle.Unsynced,
     lastVerifiedAt: null,
     openId,
+    pendingClaimCount,
     claimSlot: null,
     claimPhase: ClaimPhase.Idle,
     yieldState: YieldState.None,
@@ -329,6 +339,7 @@ function withEvaluatedPosture(state, { initialBooting = false } = {}) {
     hasSyncedState: state.syncLifecycle === SyncLifecycle.Synced,
     lastVerifiedAt: state.lastVerifiedAt,
     wasmTrapState: state.wasmTrapState,
+    pendingClaimCount: state.pendingClaimCount,
   });
   const nextPhase = initialBooting && posture.gate === SessionGate.NotSynced
     ? TabPhase.Booting
@@ -439,6 +450,7 @@ export function reduceSession(state, event) {
       const next = withEvaluatedPosture({
         ...state,
         openId: event.openId ?? state.openId,
+        pendingClaimCount: event.pendingClaimCount ?? state.pendingClaimCount,
         pinStatus,
         transportMismatch,
         syncError: null,
@@ -512,6 +524,7 @@ export function reduceSession(state, event) {
       const next = withEvaluatedPosture({
         ...state,
         openId: event.openId ?? state.openId,
+        pendingClaimCount: event.pendingClaimCount ?? state.pendingClaimCount,
         claimSlot: event.slot,
         claimPhase: ClaimPhase.Posting,
       });
@@ -523,6 +536,7 @@ export function reduceSession(state, event) {
         const parked = withEvaluatedPosture({
           ...state,
           phase: TabPhase.Parked,
+          pendingClaimCount: event.pendingClaimCount ?? state.pendingClaimCount,
           claimSlot: null,
           claimPhase: ClaimPhase.Idle,
           yieldState: YieldState.None,
@@ -535,6 +549,7 @@ export function reduceSession(state, event) {
       }
       const next = withEvaluatedPosture({
         ...state,
+        pendingClaimCount: event.pendingClaimCount ?? state.pendingClaimCount,
         claimSlot: null,
         claimPhase: ClaimPhase.Idle,
       });

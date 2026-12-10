@@ -736,9 +736,11 @@ fn claim_publication_and_uniqueness() {
         "Invalid overflow ban proof",
     );
     r.claim(&primary, PersonaSlot::Primary, 0x33).unwrap();
-    rejected(
+    assert_eq!(
         r.claim(&primary, PersonaSlot::Primary, 0x33),
-        "Repeated claim link tag",
+        Err(ApplyError::Rejected(
+            Rejection::bad("Repeated claim link tag").with_code("claim_link_tag_replayed")
+        ))
     );
     r.claim(&secondary, PersonaSlot::Secondary, 0x33).unwrap();
     rejected(r.name(n(9), 0x33), "Persona name claim mismatch");
@@ -2148,7 +2150,7 @@ fn pending_join_uses_the_open_snapshot_before_and_after_activation() {
     assert!(r.state.has_seen_link_tag(first.link_tag_l));
     assert_eq!(
         r.state.validate_pending_join(epoch, &first, &keys()),
-        Err(Rejection::bad("Repeated enrollment link tag"))
+        Err(Rejection::bad("Repeated enrollment link tag").with_code("join_link_tag_replayed"))
     );
     let wrong_keys = V2VerifyingKeys {
         claim_gate: keys().join_gate,
@@ -2427,7 +2429,12 @@ fn claim_uniqueness_distinguishes_join_links_from_spent_nullifiers() {
             keys().ban_chunk_gate,
         )
         .unwrap();
-    rejected(r.claim(&reused, slot, 0x33), "Repeated claim link tag");
+    assert_eq!(
+        r.claim(&reused, slot, 0x33),
+        Err(ApplyError::Rejected(
+            Rejection::bad("Repeated claim link tag").with_code("claim_link_tag_replayed")
+        ))
+    );
 
     let vector = &F["extraProofs"]["claim0DuplicateNullifier"];
     let mut fresh = primary.clone();
@@ -2444,7 +2451,12 @@ fn claim_uniqueness_distinguishes_join_links_from_spent_nullifiers() {
     );
     r.clone().claim(&fresh, slot, 0x33).unwrap();
     r.claim(&primary, slot, 0x33).unwrap();
-    rejected(r.claim(&fresh, slot, 0x33), "Repeated claim nullifier");
+    assert_eq!(
+        r.claim(&fresh, slot, 0x33),
+        Err(ApplyError::Rejected(
+            Rejection::bad("Repeated claim nullifier").with_code("claim_nullifier_spent")
+        ))
+    );
     assert_eq!(r.state.slot0_claims(e(42)), &[n(8)]);
 }
 

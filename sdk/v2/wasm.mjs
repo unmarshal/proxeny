@@ -1011,6 +1011,20 @@ export function wasmAuthenticateCheckpointHead(rawNote, currentAnchorJson, trust
   return JSON.parse(withWasm(b => b.authenticate_checkpoint_head_json(note, cur, trusted)));
 }
 
+export function wasmDerivePersonaSeed(entropyBytes, deploymentId, epochStr, slot) {
+  const ent = assertWasmBytes(entropyBytes, 'entropy', 16);
+  if (ent.length !== 16) {
+    throw new RangeError('Expected 16-byte entropy');
+  }
+  const dep = assertWasmString(deploymentId, 'deploymentId', 256);
+  const ep = toWasmDecimalString(epochStr, 'epoch');
+  const slotNum = Number(slot);
+  if (!Number.isSafeInteger(slotNum) || (slotNum !== 0 && slotNum !== 1)) {
+    throw new Error('Persona slot must be 0 or 1');
+  }
+  return withWasm(b => b.derive_persona_seed_wasm(ent, dep, ep, slotNum));
+}
+
 const isNodeRuntime = typeof globalThis.process?.getBuiltinModule === 'function'
   && Boolean(globalThis.process?.versions?.node);
 

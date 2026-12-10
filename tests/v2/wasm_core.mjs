@@ -113,6 +113,17 @@ test('WASM strict Ed25519 and hybrid signature verification match v2 vectors', (
     wasm.verify_hybrid_value_json(pkJson, valJson, JSON.stringify({ ...signature, mldsa65: flipFirstHexByte(signature.mldsa65) })),
     false,
   );
+
+  // Deterministic persona seed derivation matches interop vectors byte-for-byte in WASM.
+  const entropy = sdk.wireHex(vectors.inputs.entropy);
+  const dep = vectors.inputs.deployment;
+  const ep = String(vectors.inputs.epoch);
+  const seed0 = wasm.derive_persona_seed_wasm(entropy, dep, ep, 0);
+  const seed1 = wasm.derive_persona_seed_wasm(entropy, dep, ep, 1);
+  assert.equal(bytesToHex(seed0), vectors.keys.personaSeeds[0]);
+  assert.equal(bytesToHex(seed1), vectors.keys.personaSeeds[1]);
+  assert.equal(captureBridgeError(() => wasm.derive_persona_seed_wasm(entropy, dep, ep, 2)).kind, 'rejected');
+  assert.equal(captureBridgeError(() => wasm.derive_persona_seed_wasm(new Uint8Array(15), dep, ep, 0)).kind, 'rejected');
 });
 
 test('WASM handles and PoW match v2 grammar and verification vectors', () => {

@@ -161,6 +161,23 @@ pub fn derive_wrap_owner_seed(
     derive_key(entropy, &epoch_info("proxeny-wrap-owner-v2", d, epoch))
 }
 
+pub fn derive_persona_seed(
+    entropy: &[u8; 16],
+    d: &DeploymentId,
+    epoch: Epoch,
+    slot: PersonaSlot,
+) -> Result<[u8; 32], Rejection> {
+    derive_key(
+        entropy,
+        &json!([
+            "proxeny-persona-seed-v2",
+            d.as_str(),
+            epoch.get().to_string(),
+            slot.as_u8().to_string(),
+        ]),
+    )
+}
+
 pub fn derive_admin_kem_seed(entropy: &[u8; 16], d: &DeploymentId) -> Result<[u8; 32], Rejection> {
     derive_key(entropy, &json!(["proxeny-admin-kem-v2", d.as_str()]))
 }

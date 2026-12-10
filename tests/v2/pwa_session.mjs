@@ -44,10 +44,13 @@ import {
   assertRolloverActionAllowed,
   BoardKeyStatus,
   ClaimSlotStatus,
+  classifyClaimPostOutcome,
+  classifyJoinPostOutcome,
   computePublicWrapTick,
   emptyRolloverProgress,
   EnrollmentStatus,
   JoinStatus,
+  MAX_PENDING_CLAIM_RETRIES,
   MAX_WRAPS_PER_OPEN,
   planRolloverStep,
   reconcileClaimSlotsFromState,
@@ -55,6 +58,7 @@ import {
   RolloverAction,
   RolloverMode,
   RolloverStep,
+  SubmitOutcome,
   WrapTickKind,
 } from '../../pwa/v2/rollover.mjs';
 import { createIndexedDbV2Store, createMemoryV2Store, PinPersistenceStatus, StoragePersistenceState } from '../../pwa/v2/storage.mjs';
@@ -2511,9 +2515,10 @@ test('pure reducer, single-active-tab lock handoff, two-phase claim, non-rollbac
   assert.equal(deferredYield.state.phase, TabPhase.PostingClaim);
   assert.equal(deferredYield.state.yieldState, YieldState.DeferredUntilPostSettles);
   assert.equal(deferredYield.effects.length, 0);
-  // Transition table has no dead events and enforces HaltedIsFinal explicitly.
-  assert.equal(ALLOWED_TRANSITIONS[TabPhase.HaltedStorage].size, 0);
+  // Transition table has no dead events, enforces HaltedIsFinal, and lets ExternalAlarmObserved override non-compromise halts.
+  assert.deepEqual([...ALLOWED_TRANSITIONS[TabPhase.HaltedStorage]], [SessionEventKind.ExternalAlarmObserved]);
   assert.equal(ALLOWED_TRANSITIONS[TabPhase.HaltedCompromise].has(SessionEventKind.AlarmAcknowledged), true);
+  assert.throws(() => reduceSession(synced.state, { type: 'unknown_event_m4a' }), /Unknown session event type/);
   const afterPostSettled = reduceSession(deferredYield.state, { type: SessionEventKind.ClaimSettled });
   assert.equal(afterPostSettled.state.phase, TabPhase.Parked);
   assert.ok(afterPostSettled.effects.some(eff => eff.type === SessionEffectKind.ReleaseLock));
@@ -3863,4 +3868,262 @@ test('ownerEpoch fencing, lock steal + AbortController, fail-closed missing Web 
   assert.equal(alarmTab.getPosture().gate, SessionGate.HaltedCompromise);
   assert.equal(formatV2PostureStatus(alarmTab.getPosture()).showTakeOver, false);
   alarmTab.dispose();
+
+  // 13. ExternalAlarmObserved overrides non-compromise halts (HaltedStorage -> HaltedCompromise).
+  const haltedStorageOverridden = reduceSession(rHaltedStorage, {
+    type: SessionEventKind.ExternalAlarmObserved,
+    alarmRecord: { kind: v.AuditAlarmKind.ConsistencyProofFailed, message: 'peer fork while storage halted' },
+  });
+  assert.equal(haltedStorageOverridden.state.phase, TabPhase.HaltedCompromise);
+  assert.equal(haltedStorageOverridden.state.posture.gate, SessionGate.HaltedCompromise);
+
+  // 14. Item 2: Typed Coordinator outcome classification (Landed / NotLanded / Ambiguous) — M11!
+  assert.equal(
+    classifyClaimPostOutcome(new v.V2HttpError(400, 'Repeated claim nullifier', { error: 'Repeated claim nullifier', code: 'claim_nullifier_spent' })),
+    SubmitOutcome.Landed,
+  );
+  assert.equal(
+    classifyClaimPostOutcome(new v.V2HttpError(400, 'Repeated claim link tag', { error: 'Repeated claim link tag', code: 'claim_link_tag_replayed' })),
+    SubmitOutcome.Ambiguous,
+  );
+  assert.equal(
+    classifyClaimPostOutcome(new v.V2HttpError(409, 'Work token already consumed', { error: 'Work token already consumed', code: 'work_token_consumed' })),
+    SubmitOutcome.NotLanded,
+  );
+  assert.equal(
+    classifyClaimPostOutcome(new v.V2HttpError(409, 'Database constraint conflict', { error: 'Database constraint conflict', code: 'constraint_conflict' })),
+    SubmitOutcome.NotLanded,
+  );
+  assert.equal(
+    classifyClaimPostOutcome(new v.V2HttpError(409, 'Other conflict', { error: 'Other conflict' })),
+    SubmitOutcome.Ambiguous,
+  );
+  assert.equal(
+    classifyClaimPostOutcome(new v.V2HttpError(408, 'Request Timeout', null)),
+    SubmitOutcome.Ambiguous,
+  );
+  assert.equal(
+    classifyClaimPostOutcome(new v.V2HttpError(503, 'Service Unavailable', null)),
+    SubmitOutcome.Ambiguous,
+  );
+  assert.equal(classifyClaimPostOutcome(new TypeError('Failed to fetch')), SubmitOutcome.Ambiguous);
+  assert.equal(
+    classifyJoinPostOutcome(new v.V2HttpError(409, 'Work token already consumed', { error: 'Work token already consumed', code: 'work_token_consumed' })),
+    SubmitOutcome.NotLanded,
+  );
+  assert.equal(
+    classifyJoinPostOutcome(new v.V2HttpError(409, 'Database constraint conflict', { error: 'Database constraint conflict', code: 'constraint_conflict' })),
+    SubmitOutcome.Ambiguous,
+  );
+
+  // 15. Item 1: Bounded deterministic same-key retry + RolloverStep.RetryPendingClaim + PendingClaimRetry banner
+  //     + typed 409 work_token_consumed (NotLanded -> Rejected) + 400 claim_nullifier_spent (Landed -> halt retries as Unknown)!
+  const retryClaimStore = createMemoryV2Store();
+  let retryPostOutcome = 'network';
+  let retrySyncClaims = new Map();
+  const detEntropy = v.wireHex(inputs.entropy);
+  const detSeed0 = v.derivePersonaSeed(detEntropy, config.deploymentId, e, 0);
+  const detPk0 = ed25519.getPublicKey(detSeed0);
+  const detPk0Hex = hex(detPk0);
+  const retrySess = await bootV2Session({
+    config,
+    store: retryClaimStore,
+    transport: {
+      ...mock3.transport,
+      async claimPersona() {
+        if (retryPostOutcome === 'network') throw new TypeError('Failed to fetch');
+        if (retryPostOutcome === '409-pow') {
+          throw new v.V2HttpError(409, 'Work token already consumed', { error: 'Work token already consumed', code: 'work_token_consumed' });
+        }
+        if (retryPostOutcome === '400-spent') {
+          throw new v.V2HttpError(400, 'Repeated claim nullifier', { error: 'Repeated claim nullifier', code: 'claim_nullifier_spent' });
+        }
+        return { log_seq: '404' };
+      },
+    },
+    claimPersonaImpl: async ({ transport: t, slot, entropy: ent, personaSeed }) => {
+      const seed = personaSeed ?? v.derivePersonaSeed(ent, config.deploymentId, e, slot);
+      const pk = ed25519.getPublicKey(seed);
+      await t.claimPersona(e, { claim_gate_inputs: { nullifier: '555', link_tag_l: '666' } }, null, { slot, key: pk });
+      return { claimSeq: 404n, personaSeed: seed, personaPk: pk };
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    openLeaseTtlSecs: 300,
+    sessionId: 'retry-pending-open',
+  });
+  Object.defineProperty(retrySess.getState(), 'claims', { configurable: true, get: () => retrySyncClaims });
+
+  // (a) 409 work_token_consumed -> NotLanded -> Rejected (immediately retryable, does NOT wedge!).
+  retryPostOutcome = '409-pow';
+  await assert.rejects(() => retrySess.claimPersona({ epoch: e, slot: 0, entropy: detEntropy }), /Work token already consumed/);
+  assert.equal(retrySess.getProgress().claimedSlots[`${String(e)}:0`].status, ClaimSlotStatus.Rejected);
+
+  // (b) Network TypeError -> Ambiguous -> Unknown; planRolloverStep returns RetryPendingClaim (NOT AwaitEnrollmentSeal!)
+  //     AND posture shows UiBannerKind.PendingClaimRetry warning banner!
+  retryPostOutcome = 'network';
+  await assert.rejects(() => retrySess.claimPersona({ epoch: e, slot: 0, entropy: detEntropy }), /Failed to fetch/);
+  assert.equal(retrySess.getProgress().claimedSlots[`${String(e)}:0`].status, ClaimSlotStatus.Unknown);
+  assert.equal(retrySess.getProgress().claimedSlots[`${String(e)}:0`].retryCount, 0);
+  assert.equal(
+    retrySess.getPosture().banners.some(b => b.kind === UiBannerKind.PendingClaimRetry),
+    true,
+    'Pending Unknown claim MUST surface PendingClaimRetry banner',
+  );
+  const retryPlan = retrySess.planRollover({
+    targetEpoch: e,
+    admissionStatus: AdmissionStatus.Admitted,
+    enrollmentStatus: EnrollmentStatus.Sealed,
+    boardKeyStatus: BoardKeyStatus.Missing,
+    slot: 0,
+    currentNowSec: 55,
+  });
+  assert.equal(retryPlan.step, RolloverStep.RetryPendingClaim);
+  assert.equal(retryPlan.retriesRemaining, MAX_PENDING_CLAIM_RETRIES);
+
+  // Retrying with a DIFFERENT persona key MUST be rejected (zero risk of linking two keys to one nullifier!).
+  await assert.rejects(
+    () => retrySess.claimPersona({ epoch: e, slot: 0, personaSeed: fill(32, 0x99) }),
+    /pending log reconciliation/,
+  );
+
+  // Retrying with the EXACT SAME deterministic entropy SUCCEEDS in reaching transport and increments retryCount!
+  retryPostOutcome = '400-spent';
+  await assert.rejects(() => retrySess.claimPersona({ epoch: e, slot: 0, entropy: detEntropy }), /Repeated claim nullifier/);
+  // 400 claim_nullifier_spent (Landed) MUST NOT mark Rejected; sets Unknown with retryCount = MAX_PENDING_CLAIM_RETRIES!
+  assert.equal(retrySess.getProgress().claimedSlots[`${String(e)}:0`].status, ClaimSlotStatus.Unknown);
+  assert.equal(retrySess.getProgress().claimedSlots[`${String(e)}:0`].retryCount, MAX_PENDING_CLAIM_RETRIES);
+  await assert.rejects(
+    () => retrySess.claimPersona({ epoch: e, slot: 0, entropy: detEntropy }),
+    /reached pending retry limit/,
+  );
+
+  // Syncing with matching claim in verified state.claims heals to Confirmed and clears PendingClaimRetry banner!
+  retrySyncClaims = new Map([[404n, { epoch: e, slot: 0, pk: detPk0Hex }]]);
+  await retrySess.sync(60);
+  assert.equal(retrySess.getProgress().claimedSlots[`${String(e)}:0`].status, ClaimSlotStatus.Confirmed);
+  assert.equal(retrySess.getPosture().banners.some(b => b.kind === UiBannerKind.PendingClaimRetry), false);
+  retrySess.dispose();
+
+  // 16. Item 4 (M1): post-proof requireReadyNotHalted inside guardedTransport.claimPersona rejects if an
+  //     origin alarm was persisted during Phase 1 proving BEFORE sending transport.claimPersona!
+  const m1Store = createMemoryV2Store();
+  let m1PostCalled = false;
+  const m1Sess = await bootV2Session({
+    config,
+    store: m1Store,
+    transport: {
+      ...mock3.transport,
+      async claimPersona() { m1PostCalled = true; return { log_seq: '500' }; },
+    },
+    claimPersonaImpl: async ({ transport: t, slot }) => {
+      // Persist an external compromise alarm mid-proof (between Phase 1 start and Phase 2 POST).
+      const ep = await m1Store.readOwnerEpoch();
+      await m1Store.saveAlarm(
+        ORIGIN_ALARM_KEY,
+        null,
+        JSON.stringify({ kind: v.AuditAlarmKind.ConsistencyProofFailed, message: 'Mid-proof peer fork' }),
+        { expectedOwnerEpoch: ep },
+      );
+      await t.claimPersona(e, {}, null, { slot, key: fakePkBytes });
+      return { claimSeq: 500n };
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'm1-post-proof-alarm',
+  });
+  await assert.rejects(() => m1Sess.claimPersona({ epoch: e, slot: 0 }), /Session not ready \(halted_compromise\)/);
+  assert.equal(m1PostCalled, false);
+  m1Sess.dispose();
+
+  // 17. Item 4 (RT-BOOT-NOTENURE & RT-COORD-NOTENURE):
+  //     Exercise REAL production `timedFetchBootstrap` AND `createDirectTransport` inside `bootV2BrowserRuntime`
+  //     (no injected `transport` or `fetchBootstrap`!) and verify tenure abort cancels BOTH production fetches!
+  for (const hangTarget of ['bootstrap_json', 'coord_bootstrap']) {
+    const prodLocks = createMemoryLockManager();
+    const prodStore = createMemoryV2Store();
+    const ProdBC = makeFakeBC();
+    let targetEnteredRes;
+    const targetEntered = new Promise(r => { targetEnteredRes = r; });
+    let capturedProdSignal = null;
+    const prodBootData = await mock3.transport.bootstrap();
+
+    const prodTab1Promise = bootV2BrowserRuntime({
+      config,
+      search: '?v2=1',
+      wasmUrl: './proxeny-core-wasm.wasm',
+      bindings: wasmBindings,
+      expectedWasmSha256: expectedSha256,
+      store: prodStore,
+      // Intentionally omit `transport` AND `fetchBootstrap` so production `createDirectTransport` & `timedFetchBootstrap` run!
+      fetchFn: (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith('.wasm')) {
+          return Promise.resolve({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() });
+        }
+        const isBootJson = u.includes('bootstrap.json');
+        const isCoordBoot = u.includes('/v2/bootstrap');
+        if ((hangTarget === 'bootstrap_json' && isBootJson) || (hangTarget === 'coord_bootstrap' && isCoordBoot)) {
+          capturedProdSignal = init.signal;
+          targetEnteredRes();
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            }, { once: true });
+          });
+        }
+        if (isBootJson) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ signed_checkpoint: mock3.signedCheckpoint }) });
+        }
+        if (isCoordBoot) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => prodBootData });
+        }
+        return Promise.reject(new TypeError(`Unexpected URL in prod abort test: ${u}`));
+      },
+      nowSec: () => 50,
+      sessionId: `prod-abort-1-${hangTarget}`,
+      setIntervalFn: () => 1,
+      clearIntervalFn: () => {},
+      visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+      focusTarget: createFakeEventTarget(),
+      unloadTarget: createFakeEventTarget(),
+      BroadcastChannelCtor: ProdBC,
+      storageTarget: null,
+      lockManager: prodLocks,
+    });
+    await targetEntered;
+    assert.ok(capturedProdSignal, `${hangTarget}: expected AbortSignal on production fetch`);
+    assert.equal(capturedProdSignal.aborted, false);
+
+    const prodTab2 = await bootV2BrowserRuntime({
+      config,
+      search: '?v2=1',
+      wasmUrl: './proxeny-core-wasm.wasm',
+      bindings: wasmBindings,
+      expectedWasmSha256: expectedSha256,
+      store: prodStore,
+      transport: mock3.transport,
+      fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+      fetchFn: async () => ({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() }),
+      nowSec: () => 55,
+      sessionId: `prod-abort-2-${hangTarget}`,
+      setIntervalFn: () => 1,
+      clearIntervalFn: () => {},
+      visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+      focusTarget: createFakeEventTarget(),
+      unloadTarget: createFakeEventTarget(),
+      BroadcastChannelCtor: ProdBC,
+      storageTarget: null,
+      lockManager: prodLocks,
+    });
+    const prodTab2Posture = await prodTab2.takeOver({ timeoutMs: 200 });
+    assert.equal(prodTab2Posture.gate, SessionGate.Ready);
+    assert.equal(capturedProdSignal.aborted, true, `${hangTarget}: production fetch MUST abort on yield/steal`);
+    const prodTab1 = await prodTab1Promise;
+    assert.equal(prodTab1.getPosture().gate, SessionGate.Parked);
+    prodTab2.dispose();
+    prodTab1.dispose();
+  }
 });

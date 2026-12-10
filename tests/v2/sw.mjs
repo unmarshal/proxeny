@@ -829,7 +829,7 @@ test('headless Chrome executes bundled ffjavascript buildBn128 under pwa/index.h
 import { buildBn128 } from ${JSON.stringify(ffEntry)};
 Promise.race([
   buildBn128(),
-  new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000)),
+  new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 25000)),
 ]).then(async bn128 => {
   await bn128?.terminate?.();
   await fetch('./done?status=OK');

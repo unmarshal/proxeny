@@ -9,6 +9,7 @@ import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js';
 import { poseidon2, poseidon3, poseidon4, poseidon5 } from 'poseidon-lite';
 import { isValidV2Ed25519PubKey } from './ed25519.mjs';
 import { decodeBase64, encodeBase64 } from './tlog.mjs';
+import { isWasmCoreInitialized, wasmDerivePersonaSeed } from './wasm.mjs';
 import {
   AdmitKind,
   AuthorityGovKind,
@@ -104,9 +105,15 @@ export function derivePersonaSeed(entropy, deploymentId, epochNum, slot) {
   if (slotNum !== 0 && slotNum !== 1) {
     throw new Error('Persona slot must be 0 or 1');
   }
+  const ent = bytes(entropy, 16);
+  const dep = deployment(deploymentId);
+  const ep = epoch(epochNum);
+  if (isWasmCoreInitialized()) {
+    return wasmDerivePersonaSeed(ent, dep, ep, slotNum);
+  }
   return deriveHkdf(
-    bytes(entropy, 16),
-    [...epochInfo('proxeny-persona-seed-v2', deploymentId, epochNum), String(slotNum)],
+    ent,
+    [...epochInfo('proxeny-persona-seed-v2', dep, ep), String(slotNum)],
     32,
   );
 }

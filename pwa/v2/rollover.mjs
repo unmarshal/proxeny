@@ -1,8 +1,11 @@
+import { V2HttpError } from '../../sdk/v2/transport.mjs';
+
 export const RolloverStep = Object.freeze({
   Idle: 'idle',
   JoinNextEpoch: 'join_next_epoch',
   AwaitEnrollmentSeal: 'await_enrollment_seal',
   ClaimNextEpoch: 'claim_next_epoch',
+  RetryPendingClaim: 'retry_pending_claim',
   FetchWraps: 'fetch_wraps',
   PeerWrap: 'peer_wrap',
 });
@@ -52,11 +55,94 @@ export const ClaimSlotStatus = Object.freeze({
 
 export const JoinStatus = ClaimSlotStatus;
 
+export const SubmitOutcome = Object.freeze({
+  Landed: 'landed',
+  NotLanded: 'not_landed',
+  Ambiguous: 'ambiguous',
+});
+
 const VALID_CLAIM_STATUSES = new Set(Object.values(ClaimSlotStatus));
 const PERSONA_PK_HEX_RE = /^[0-9a-f]{64}$/iu;
 
 export const MAX_WRAPS_PER_OPEN = 3;
+export const MAX_PENDING_CLAIM_RETRIES = 3;
 export const DAILY_TICK_SECONDS = 86400;
+
+/**
+ * Pure classification of Coordinator HTTP / transport errors on `POST /persona-claims`.
+ * Uses typed Coordinator `body.code` rather than bare HTTP status codes so:
+ *   - 400 `claim_nullifier_spent` ("Repeated claim nullifier") -> `Landed` (never `Rejected`!)
+ *   - 409 `work_token_consumed` / `constraint_conflict` -> `NotLanded` (retryable, never wedges!)
+ *   - 400 `claim_link_tag_replayed` / 408 / unknown 409 / 5xx / network -> `Ambiguous`
+ */
+export function classifyClaimPostOutcome(err) {
+  if (!(err instanceof V2HttpError)) {
+    return SubmitOutcome.Ambiguous;
+  }
+  const code = err.body && typeof err.body === 'object' && typeof err.body.code === 'string'
+    ? err.body.code
+    : null;
+  const msg = err.body && typeof err.body === 'object' && typeof err.body.error === 'string'
+    ? err.body.error
+    : (typeof err.message === 'string' ? err.message : '');
+
+  if (code === 'claim_nullifier_spent' || msg === 'Repeated claim nullifier') {
+    return SubmitOutcome.Landed;
+  }
+  if (code === 'claim_link_tag_replayed' || msg === 'Repeated claim link tag') {
+    return SubmitOutcome.Ambiguous;
+  }
+  if (code === 'work_token_consumed' || code === 'constraint_conflict') {
+    return SubmitOutcome.NotLanded;
+  }
+  if (err.status === 409) {
+    if (msg === 'Work token already consumed' || msg === 'Database constraint conflict') {
+      return SubmitOutcome.NotLanded;
+    }
+    return SubmitOutcome.Ambiguous;
+  }
+  if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+    return SubmitOutcome.NotLanded;
+  }
+  return SubmitOutcome.Ambiguous;
+}
+
+/**
+ * Pure classification of Coordinator HTTP / transport errors on `POST /join`.
+ */
+export function classifyJoinPostOutcome(err) {
+  if (!(err instanceof V2HttpError)) {
+    return SubmitOutcome.Ambiguous;
+  }
+  const code = err.body && typeof err.body === 'object' && typeof err.body.code === 'string'
+    ? err.body.code
+    : null;
+  const msg = err.body && typeof err.body === 'object' && typeof err.body.error === 'string'
+    ? err.body.error
+    : (typeof err.message === 'string' ? err.message : '');
+
+  if (code === 'join_link_tag_replayed' || msg === 'Repeated enrollment link tag') {
+    return SubmitOutcome.Ambiguous;
+  }
+  if (code === 'work_token_consumed' || msg === 'Work token already consumed') {
+    return SubmitOutcome.NotLanded;
+  }
+  if (code === 'constraint_conflict' || err.status === 409) {
+    // On `v2_pending_joins`, a constraint conflict may mean this commitment is already queued.
+    return SubmitOutcome.Ambiguous;
+  }
+  if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+    return SubmitOutcome.NotLanded;
+  }
+  return SubmitOutcome.Ambiguous;
+}
+
+export function countPendingClaims(progress) {
+  const p = normalizeProgress(progress);
+  return Object.values(p.claimedSlots).filter(
+    e => e.status === ClaimSlotStatus.Posting || e.status === ClaimSlotStatus.Unknown,
+  ).length;
+}
 
 export function emptyRolloverProgress() {
   return {
@@ -118,6 +204,9 @@ function normalizeClaimSlotEntry(rawEntry) {
   if (rawEntry.postedAtSec != null) {
     postedAtSec = validateSafeNonNegInt(rawEntry.postedAtSec, 'claimedSlots.postedAtSec');
   }
+  const retryCount = rawEntry.retryCount == null
+    ? 0
+    : validateSafeNonNegInt(rawEntry.retryCount, 'claimedSlots.retryCount');
   return {
     status: rawEntry.status,
     sessionId: rawEntry.sessionId,
@@ -125,6 +214,7 @@ function normalizeClaimSlotEntry(rawEntry) {
     nullifier,
     linkTag,
     postedAtSec,
+    retryCount,
   };
 }
 
@@ -342,6 +432,7 @@ export function assertRolloverActionAllowed({
   isZeroLeadEpoch = false,
   progress = emptyRolloverProgress(),
   sessionId,
+  expectedPersonaPkHex = null,
   peerWrapCount = 1,
 }) {
   if (!Object.values(RolloverMode).includes(mode)) {
@@ -384,7 +475,15 @@ export function assertRolloverActionAllowed({
           throw new Error(`Slot ${slotStr} already claimed in epoch ${epochStr}`);
         }
         if (existing.status === ClaimSlotStatus.Posting || existing.status === ClaimSlotStatus.Unknown) {
-          throw new Error(`Slot ${slotStr} claim in epoch ${epochStr} is pending log reconciliation`);
+          const sameDeterministicKey = typeof expectedPersonaPkHex === 'string'
+            && existing.personaPkHex !== null
+            && expectedPersonaPkHex.toLowerCase() === existing.personaPkHex;
+          if (!sameDeterministicKey) {
+            throw new Error(`Slot ${slotStr} claim in epoch ${epochStr} is pending log reconciliation`);
+          }
+          if (existing.retryCount >= MAX_PENDING_CLAIM_RETRIES) {
+            throw new Error(`Slot ${slotStr} claim in epoch ${epochStr} reached pending retry limit; sync to verify`);
+          }
         }
       }
       // Multi-Handle Separation (§2.3): slot-0 and slot-1 NEVER transmit claims in the same open,
@@ -474,6 +573,17 @@ export function planRolloverStep({
 
   const slotEntry = p.claimedSlots[`${epochStr}:${slotStr}`];
   if (!slotEntry || slotEntry.status !== ClaimSlotStatus.Confirmed) {
+    if (slotEntry && (slotEntry.status === ClaimSlotStatus.Posting || slotEntry.status === ClaimSlotStatus.Unknown)) {
+      return {
+        step: RolloverStep.RetryPendingClaim,
+        epoch: targetEpoch,
+        slot,
+        status: slotEntry.status,
+        personaPkHex: slotEntry.personaPkHex,
+        retryCount: slotEntry.retryCount,
+        retriesRemaining: Math.max(0, MAX_PENDING_CLAIM_RETRIES - slotEntry.retryCount),
+      };
+    }
     try {
       assertRolloverActionAllowed({
         action: RolloverAction.Claim,

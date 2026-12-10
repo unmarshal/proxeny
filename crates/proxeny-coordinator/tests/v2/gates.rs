@@ -64,10 +64,9 @@ fn proof_reservations_precede_verification_and_survive_restart() {
     assert_eq!(seen(), 2);
     drop(app);
     let app = dir.open(&g.deployment_id, clock);
-    assert_eq!(
-        app.post(path, good, &h, 409)["error"],
-        "Work token already consumed"
-    );
+    let consumed = app.post(path, good, &h, 409);
+    assert_eq!(consumed["error"], "Work token already consumed");
+    assert_eq!(consumed["code"], "work_token_consumed");
     app.post(path, good, &[TOKEN], 200);
 }
 

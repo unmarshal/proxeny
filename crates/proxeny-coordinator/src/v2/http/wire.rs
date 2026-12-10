@@ -260,14 +260,18 @@ pub(super) fn fail(code: u16, msg: &'static str) -> ServiceError {
 }
 
 pub(super) fn error(err: &ServiceError) -> Response {
-    let msg = match err {
-        ServiceError::Rejected(r) => r.message,
-        ServiceError::Frozen(r) => r.as_str(),
-        ServiceError::Audit(_) => "Audit alarm",
-        ServiceError::RateLimited { .. } => "Rate limited",
-        _ => "Internal service error",
+    let (msg, code) = match err {
+        ServiceError::Rejected(r) => (r.message, r.code),
+        ServiceError::Frozen(r) => (r.as_str(), None),
+        ServiceError::Audit(_) => ("Audit alarm", None),
+        ServiceError::RateLimited { .. } => ("Rate limited", Some("rate_limited")),
+        _ => ("Internal service error", None),
     };
-    let mut r = json_response(err.status(), &json!({"error":msg}));
+    let body = match code {
+        Some(c) => json!({"error": msg, "code": c}),
+        None => json!({"error": msg}),
+    };
+    let mut r = json_response(err.status(), &body);
     if let ServiceError::RateLimited { retry_after_secs } = err {
         r.headers_mut()
             .insert(header::RETRY_AFTER, (*retry_after_secs).into());

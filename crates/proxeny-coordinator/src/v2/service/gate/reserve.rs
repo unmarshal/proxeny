@@ -51,7 +51,9 @@ impl Gate<'_> {
                         |r| r.get(0),
                     )?;
                     if seen {
-                        return Err(Rejection::new(409, "Work token already consumed").into());
+                        return Err(Rejection::new(409, "Work token already consumed")
+                            .with_code("work_token_consumed")
+                            .into());
                     }
                     BudgetLane::Pow
                 }

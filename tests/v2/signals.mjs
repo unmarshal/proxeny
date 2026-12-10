@@ -52,3 +52,52 @@ test('joinEpoch supplies a fresh proof link nonce for each enrollment', async t 
   for (let i = 0; i < 2; i++) await joinEpoch({ state, epoch: e, entropy, credential: {}, transport: { joinEpoch() {} } });
   assert.deepEqual(nonces, [1, 2].map(n => v.randomLinkNonce(new Uint8Array(32).fill(n))));
 });
+test('claimPersona derives a deterministic personaSeed by default and reuses the same key across retries (M17)', async t => {
+  const seenAuthKeys = [];
+  t.mock.module('../../sdk/v2/prover.mjs', {
+    exports: {
+      proveSemaphoreMember: v.proveSemaphoreMember,
+      proveJoinGate: v.proveJoinGate,
+      async proveClaimGate({ personaPkField }) {
+        return {
+          claim_gate_inputs: {
+            link_tag_l: '11',
+            nullifier: '22',
+            persona_tag: '33',
+            tag_nonce: '44',
+            merkle_root_e: '55',
+            persona_pk_field: String(personaPkField),
+          },
+        };
+      },
+    },
+  });
+  const { claimPersona } = await import('../../sdk/v2/client.mjs?deterministic-persona-seed');
+  const state = {
+    deploymentId: d,
+    epochRecord: () => ({ enrollmentMembers: keys.commitmentMembers, frozenBans: [] }),
+  };
+  let draw = 0;
+  t.mock.method(crypto, 'getRandomValues', bytes => bytes.fill(++draw));
+  const results = [];
+  for (let i = 0; i < 2; i++) {
+    results.push(await claimPersona({
+      state,
+      epoch: e,
+      slot: 0,
+      entropy,
+      credential: { kind: 'read-token', token: new Uint8Array(32) },
+      transport: {
+        async claimPersona(_ep, _body, _cred, auth) {
+          seenAuthKeys.push(auth.key);
+          return { log_seq: '10' };
+        },
+      },
+    }));
+  }
+  const expectedSeed = v.derivePersonaSeed(entropy, d, e, 0);
+  assert.deepEqual(results[0].personaSeed, expectedSeed);
+  assert.deepEqual(results[1].personaSeed, expectedSeed);
+  assert.deepEqual(results[0].personaPk, results[1].personaPk);
+  assert.deepEqual(seenAuthKeys[0], seenAuthKeys[1]);
+});

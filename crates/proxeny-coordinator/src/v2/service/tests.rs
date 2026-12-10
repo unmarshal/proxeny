@@ -76,7 +76,7 @@ fn cosign(n: &V2Node) {
 
 fn rejected<T>(result: Result<T>, status: u16, message: &'static str) {
     match result {
-        Err(ServiceError::Rejected(r)) => assert_eq!(r, Rejection::new(status, message)),
+        Err(ServiceError::Rejected(r)) => assert_eq!((r.status, r.message), (status, message)),
         Err(e) => panic!("expected {status} {message}, received {e}"),
         Ok(_) => panic!("expected {status} {message}"),
     }

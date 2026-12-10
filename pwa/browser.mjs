@@ -320,14 +320,14 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   } catch (bootErr) {
     const errMsg = bootErr?.message || 'WASM integrity or v2 runtime verification failed.';
     if (bootErr?.name === 'AbortError') {
-      badge('Active in another tab', StatusTone.Neutral);
-      message('This community is open in another tab. Reload or click "Use here" to switch.', false);
+      badge('v2 Interrupted', StatusTone.Neutral);
+      message('Session startup was interrupted. Reload to try again.', false);
       const handoff = byId('tab-handoff-actions');
       if (handoff) handoff.hidden = true;
       globalThis.__proxenyV2Runtime = Object.freeze({
-        gate: 'parked',
+        gate: 'not_synced',
         decision,
-        getPosture: () => ({ gate: 'parked', alarmEvidence: null }),
+        getPosture: () => ({ gate: 'not_synced', alarmEvidence: null }),
       });
       return;
     }

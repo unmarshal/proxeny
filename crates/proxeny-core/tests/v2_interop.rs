@@ -201,6 +201,14 @@ fn hierarchy_and_board_secrets() {
         c::derive_admin_kem_seed(&entropy, &d).unwrap(),
         bytes(&k["adminKemSeed"])
     );
+    assert_eq!(
+        c::derive_persona_seed(&entropy, &d, e, PersonaSlot::Primary).unwrap(),
+        bytes(&k["personaSeeds"][0])
+    );
+    assert_eq!(
+        c::derive_persona_seed(&entropy, &d, e, PersonaSlot::Secondary).unwrap(),
+        bytes(&k["personaSeeds"][1])
+    );
     for (actual, expected) in [
         (s, &k["rootS"]),
         (dh, &k["dHash"]),
