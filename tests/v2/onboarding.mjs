@@ -1,0 +1,393 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import * as v from '../../sdk/v2/index.mjs';
+import { SessionGate } from '../../pwa/v2/alarm.mjs';
+import {
+  checkHandleAvailability,
+  deriveOnboardingView,
+  detectMemberStanding,
+  findOwnedHandle,
+  HandleAvailability,
+  OnboardingStep,
+} from '../../pwa/v2/onboarding.mjs';
+import { ClaimSlotStatus, emptyRolloverProgress, JoinStatus, MAX_PENDING_CLAIM_RETRIES } from '../../pwa/v2/rollover.mjs';
+import { createMemoryV2Store, PinPersistenceStatus } from '../../pwa/v2/storage.mjs';
+import {
+  createMemberVault,
+  createMemoryVaultKeyring,
+  deriveMemberIdentity,
+  encodeInviteBundleFragment,
+  generateRecoveryMnemonic,
+  normalizeVaultRecord,
+  openVaultRecord,
+  parseInviteBundle,
+  parseRecoveryMnemonic,
+  sealVaultRecord,
+  VAULT_ENTRY_PREFIX,
+  VaultStatus,
+} from '../../pwa/v2/vault.mjs';
+import { d, e, inputs } from './fixtures.mjs';
+
+test('vault mnemonic generation, strict parsing, deterministic member identity, and invite bundle validation fail closed', () => {
+  const fixedEntropy = hexToBytes(inputs.entropy);
+  const generated = generateRecoveryMnemonic(() => fixedEntropy);
+  assert.equal(generated.mnemonic.split(' ').length, 12);
+  assert.deepEqual(generated.entropy, fixedEntropy);
+
+  const parsed = parseRecoveryMnemonic(`  ${generated.mnemonic.toUpperCase().replaceAll(' ', '   ')}  `);
+  assert.equal(parsed.mnemonic, generated.mnemonic);
+  assert.deepEqual(parsed.entropy, fixedEntropy);
+
+  assert.throws(() => parseRecoveryMnemonic(123), /must be a string/);
+  assert.throws(() => parseRecoveryMnemonic('abandon abandon abandon'), /exactly 12 words/);
+  assert.throws(
+    () => parseRecoveryMnemonic('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon'),
+    /Invalid 12-word BIP-39/,
+  );
+
+  const id1 = deriveMemberIdentity({ entropy: fixedEntropy, deploymentId: d, epoch: e });
+  const id2 = deriveMemberIdentity({ entropy: fixedEntropy, deploymentId: d, epoch: e });
+  assert.equal(id1.directoryId, id2.directoryId);
+  assert.equal(id1.epochCommitment, id2.epochCommitment);
+  assert.equal(id1.personaPk0Hex, id2.personaPk0Hex);
+  assert.deepEqual(id1.personaSeed0, v.derivePersonaSeed(fixedEntropy, d, e, 0));
+
+  const validBundle = {
+    code: 'ab'.repeat(16),
+    cert: {
+      admit_kind: String(v.AdmitKind.InviteClaim),
+      code_hash_or_zero: 'cd'.repeat(32),
+      directory_id_hash: id1.directoryId,
+      e_mint: '42',
+      valid_epochs: '2',
+      admin_pk: '11'.repeat(32),
+      admin_sig: '22'.repeat(64),
+    },
+  };
+  assert.deepEqual(parseInviteBundle(validBundle), validBundle);
+  assert.deepEqual(parseInviteBundle(JSON.stringify(validBundle)), validBundle);
+  const frag = encodeInviteBundleFragment(validBundle);
+  assert.deepEqual(parseInviteBundle(`#invite=${frag}`), validBundle);
+  assert.deepEqual(parseInviteBundle(`https://community.example/?v2=1#invite=${frag}&other=1`), validBundle);
+
+  for (const [label, bad] of [
+    ['empty', '   '],
+    ['bad json', '{not-json'],
+    ['short code', { ...validBundle, code: 'abcd' }],
+    ['wrong admit_kind', { ...validBundle, cert: { ...validBundle.cert, admit_kind: String(v.AdmitKind.DirectQr) } }],
+    ['bad code_hash', { ...validBundle, cert: { ...validBundle.cert, code_hash_or_zero: 'zz' } }],
+    ['bad dir id', { ...validBundle, cert: { ...validBundle.cert, directory_id_hash: 'abc' } }],
+    ['zero e_mint', { ...validBundle, cert: { ...validBundle.cert, e_mint: '0' } }],
+    ['zero valid_epochs', { ...validBundle, cert: { ...validBundle.cert, valid_epochs: '0' } }],
+    ['bad admin_pk', { ...validBundle, cert: { ...validBundle.cert, admin_pk: '00' } }],
+    ['bad admin_sig', { ...validBundle, cert: { ...validBundle.cert, admin_sig: '00' } }],
+  ]) {
+    assert.throws(() => parseInviteBundle(bad), Error, `Expected rejection for ${label}`);
+  }
+
+  assert.throws(() => normalizeVaultRecord({ version: 2, entropyHex: inputs.entropy }), /Unsupported vault record version/);
+  assert.throws(() => normalizeVaultRecord({ version: 1, entropyHex: 'short' }), /Invalid vault entropyHex/);
+  assert.throws(() => normalizeVaultRecord({ version: 1, entropyHex: inputs.entropy, boardKeys: { '1': 'bad' } }), /Invalid vault boardKeys entry/);
+});
+
+test('encrypted member vault uses non-extractable WebCrypto AES-GCM with deployment AAD and ownerEpoch fencing', async () => {
+  const keyring = createMemoryVaultKeyring();
+  const key = await keyring.getOrCreateKey(d);
+  assert.equal(key.extractable, false, 'Vault CryptoKey MUST be non-extractable');
+  await assert.rejects(() => crypto.subtle.exportKey('raw', key));
+
+  const record = {
+    version: 1,
+    entropyHex: inputs.entropy,
+    backedUp: true,
+    boardKeys: { '42': '33'.repeat(32) },
+    handle: 'alice',
+    handleClaimSeq: '9',
+  };
+  const sealed = await sealVaultRecord({ record, deploymentId: d, key });
+  assert.equal(sealed.includes(inputs.entropy), false, 'Ciphertext must never contain plaintext entropy');
+  assert.equal(sealed.includes('33'.repeat(32)), false, 'Ciphertext must never contain plaintext board key');
+
+  const opened = await openVaultRecord({ rawEnvelope: sealed, deploymentId: d, key });
+  assert.deepEqual(opened, record);
+
+  // Cross-deployment AAD transplant MUST fail closed!
+  await assert.rejects(() => openVaultRecord({ rawEnvelope: sealed, deploymentId: 'other-deployment', key }));
+
+  // Tampered ciphertext MUST fail closed!
+  const parsedEnv = JSON.parse(sealed);
+  const tamperedCt = (parsedEnv.ct.startsWith('00') ? 'ff' : '00') + parsedEnv.ct.slice(2);
+  await assert.rejects(() => openVaultRecord({ rawEnvelope: JSON.stringify({ ...parsedEnv, ct: tamperedCt }), deploymentId: d, key }));
+
+  // Missing key MUST fail closed!
+  await assert.rejects(() => openVaultRecord({ rawEnvelope: sealed, deploymentId: d, key: null }), /Vault key missing/);
+
+  // ownerEpoch fencing through store: superseded epoch gets VaultStatus.Fenced with zero mutation.
+  const store = createMemoryV2Store();
+  const ep1 = (await store.advanceOwnerEpoch()).ownerEpoch;
+  const vaultKey = VAULT_ENTRY_PREFIX + d;
+  const vaultTab1 = createMemberVault({
+    deploymentId: d,
+    keyring,
+    readEnvelope: () => store.readOriginBinding(vaultKey),
+    saveEnvelope: (prev, next) => store.saveOriginBinding(vaultKey, prev, next, { expectedOwnerEpoch: ep1 }),
+  });
+  assert.equal(await vaultTab1.load(), null);
+  const save1 = await vaultTab1.save(record);
+  assert.equal(save1.status, VaultStatus.Saved);
+  assert.deepEqual(vaultTab1.getCached(), record);
+
+  // Tab 2 steals ownership (advances ownerEpoch to 2).
+  const ep2 = (await store.advanceOwnerEpoch()).ownerEpoch;
+  assert.equal(ep2, 2);
+  const fencedSave = await vaultTab1.save({ ...record, handle: 'stale-write' });
+  assert.equal(fencedSave.status, VaultStatus.Fenced);
+
+  // Tab 2 reads untouched Tab 1 record cleanly.
+  const vaultTab2 = createMemberVault({
+    deploymentId: d,
+    keyring,
+    readEnvelope: () => store.readOriginBinding(vaultKey),
+    saveEnvelope: (prev, next) => store.saveOriginBinding(vaultKey, prev, next, { expectedOwnerEpoch: ep2 }),
+  });
+  const loadedByTab2 = await vaultTab2.load();
+  assert.equal(loadedByTab2.handle, 'alice');
+  assert.equal(await store.saveOriginBinding(vaultKey, null, 'bad'), PinPersistenceStatus.Fenced);
+});
+
+test('deriveOnboardingView projects all 10 onboarding and restore steps purely from vault + verified state + progress', () => {
+  const entropy = hexToBytes(inputs.entropy);
+  const identity = deriveMemberIdentity({ entropy, deploymentId: d, epoch: e });
+  const readyPosture = { gate: SessionGate.Ready, banners: [] };
+
+  function makeState({ admitted = false, sealed = false, claimPk = null, claimSeq = 12n, named = false } = {}) {
+    const claims = new Map();
+    if (claimPk) {
+      claims.set(claimSeq, { epoch: e, slot: 0, pk: claimPk });
+    }
+    const names = new Map();
+    if (named && claimPk) {
+      names.set(13n, { claimSeq, epoch: e, digest: 'aa'.repeat(32) });
+    }
+    return {
+      liveEpoch: e,
+      latestEpoch: e,
+      admissionRoster: () => (admitted ? [identity.directoryId] : []),
+      epochRecord: () => ({ enrollmentMembers: sealed ? [identity.epochCommitment] : [] }),
+      claims,
+      names,
+    };
+  }
+
+  const baseVault = {
+    version: 1,
+    entropyHex: bytesToHex(entropy),
+    backedUp: true,
+    boardKeys: { [String(e)]: '44'.repeat(32) },
+    handle: null,
+    handleClaimSeq: null,
+  };
+
+  // 1. SessionNotReady when parked or halted (must not leak vault.handle into header telemetry!).
+  const haltedView = deriveOnboardingView({
+    deploymentId: d,
+    vault: { ...baseVault, handle: 'alice' },
+    protocolState: makeState(),
+    sessionPosture: { gate: SessionGate.HaltedCompromise },
+  });
+  assert.equal(haltedView.step, OnboardingStep.SessionNotReady);
+  assert.equal(haltedView.handle, null);
+  assert.equal(
+    deriveOnboardingView({ deploymentId: d, vault: baseVault, protocolState: makeState(), sessionPosture: { gate: SessionGate.Parked } }).step,
+    OnboardingStep.SessionNotReady,
+  );
+
+  // 2. CreateOrRestoreSeed when no vault exists.
+  assert.equal(
+    deriveOnboardingView({ deploymentId: d, vault: null, protocolState: makeState(), sessionPosture: readyPosture }).step,
+    OnboardingStep.CreateOrRestoreSeed,
+  );
+
+  // 3. ConfirmSeedBackup when backedUp is false.
+  assert.equal(
+    deriveOnboardingView({ deploymentId: d, vault: { ...baseVault, backedUp: false }, protocolState: makeState(), sessionPosture: readyPosture }).step,
+    OnboardingStep.ConfirmSeedBackup,
+  );
+
+  // 4. AwaitAdmission when directoryId not in admissionRoster.
+  const awaitAdmit = deriveOnboardingView({ deploymentId: d, vault: baseVault, protocolState: makeState({ admitted: false }), sessionPosture: readyPosture });
+  assert.equal(awaitAdmit.step, OnboardingStep.AwaitAdmission);
+  assert.equal(awaitAdmit.identity.directoryId, identity.directoryId);
+
+  // 5. ReadyToJoinEpoch when admitted but not sealed and no join pending.
+  assert.equal(
+    deriveOnboardingView({
+      deploymentId: d,
+      vault: baseVault,
+      protocolState: makeState({ admitted: true, sealed: false }),
+      progress: emptyRolloverProgress(),
+      sessionPosture: readyPosture,
+    }).step,
+    OnboardingStep.ReadyToJoinEpoch,
+  );
+
+  // Rejected join also returns ReadyToJoinEpoch (retryable!).
+  assert.equal(
+    deriveOnboardingView({
+      deploymentId: d,
+      vault: baseVault,
+      protocolState: makeState({ admitted: true, sealed: false }),
+      progress: { ...emptyRolloverProgress(), joinedEpoch: String(e), joinSessionId: 's1', joinStatus: JoinStatus.Rejected },
+      sessionPosture: readyPosture,
+    }).step,
+    OnboardingStep.ReadyToJoinEpoch,
+  );
+
+  // 6. AwaitEnrollmentSeal when join is Posting/Confirmed/Unknown and not yet sealed.
+  for (const status of [JoinStatus.Posting, JoinStatus.Confirmed, JoinStatus.Unknown]) {
+    assert.equal(
+      deriveOnboardingView({
+        deploymentId: d,
+        vault: baseVault,
+        protocolState: makeState({ admitted: true, sealed: false }),
+        progress: { ...emptyRolloverProgress(), joinedEpoch: String(e), joinSessionId: 's1', joinStatus: status },
+        sessionPosture: readyPosture,
+      }).step,
+      OnboardingStep.AwaitEnrollmentSeal,
+    );
+  }
+
+  // 7. ClaimHandle when sealed and no slot-0 claim yet (or another member's pk is in claims!).
+  assert.equal(
+    deriveOnboardingView({
+      deploymentId: d,
+      vault: baseVault,
+      protocolState: makeState({ admitted: true, sealed: true, claimPk: 'ff'.repeat(32) }),
+      progress: emptyRolloverProgress(),
+      sessionPosture: readyPosture,
+    }).step,
+    OnboardingStep.ClaimHandle,
+  );
+
+  // 8. RetryPendingClaim when slot 0 is Posting or Unknown.
+  const retryView = deriveOnboardingView({
+    deploymentId: d,
+    vault: baseVault,
+    protocolState: makeState({ admitted: true, sealed: true }),
+    progress: {
+      ...emptyRolloverProgress(),
+      claimedSlots: {
+        [`${String(e)}:0`]: {
+          status: ClaimSlotStatus.Unknown,
+          sessionId: 's1',
+          personaPkHex: identity.personaPk0Hex,
+          nullifier: null,
+          linkTag: null,
+          retryCount: 1,
+        },
+      },
+    },
+    sessionPosture: readyPosture,
+  });
+  assert.equal(retryView.step, OnboardingStep.RetryPendingClaim);
+  assert.equal(retryView.pendingClaim.retriesRemaining, MAX_PENDING_CLAIM_RETRIES - 1);
+
+  // 8b. AwaitClaimConfirmation when slot 0 is Confirmed locally but the Coordinator checkpoint has not yet flushed.
+  const awaitConfirmView = deriveOnboardingView({
+    deploymentId: d,
+    vault: { ...baseVault, handle: 'alice', handleClaimSeq: '77' },
+    protocolState: makeState({ admitted: true, sealed: true }),
+    progress: {
+      ...emptyRolloverProgress(),
+      claimedSlots: {
+        [`${String(e)}:0`]: {
+          status: ClaimSlotStatus.Confirmed,
+          sessionId: 's1',
+          personaPkHex: identity.personaPk0Hex,
+          nullifier: null,
+          linkTag: null,
+          retryCount: 0,
+        },
+      },
+    },
+    sessionPosture: readyPosture,
+  });
+  assert.equal(awaitConfirmView.step, OnboardingStep.AwaitClaimConfirmation);
+  assert.equal(awaitConfirmView.handle, 'alice');
+
+  // 9. NameHandle when slot-0 claim landed on-chain for our personaPk0Hex, without a published name yet.
+  const nameView = deriveOnboardingView({
+    deploymentId: d,
+    vault: baseVault,
+    protocolState: makeState({ admitted: true, sealed: true, claimPk: identity.personaPk0Hex, claimSeq: 77n, named: false }),
+    progress: emptyRolloverProgress(),
+    sessionPosture: readyPosture,
+  });
+  assert.equal(nameView.step, OnboardingStep.NameHandle);
+  assert.equal(nameView.standing.confirmedClaimSeq, '77');
+
+  // 10. EnrolledReady when slot-0 claim AND name exist (including fresh 12-word restore with vault.handle === null!).
+  const resolvedOwned = {
+    owners: new Map([
+      ['alice', { status: 'active', ownerNameSeq: 13n, ownerClaimSeq: 77n, personaPk: identity.personaPk0 }],
+      ['taken-mod', { status: 'suspended', ownerNameSeq: 14n, ownerClaimSeq: 78n, personaPk: new Uint8Array(32).fill(9) }],
+    ]),
+  };
+  const restoredReady = deriveOnboardingView({
+    deploymentId: d,
+    vault: baseVault,
+    protocolState: makeState({ admitted: true, sealed: true, claimPk: identity.personaPk0Hex, claimSeq: 77n, named: true }),
+    progress: emptyRolloverProgress(),
+    sessionPosture: readyPosture,
+    resolvedHandles: resolvedOwned,
+  });
+  assert.equal(restoredReady.step, OnboardingStep.EnrolledReady);
+  assert.equal(restoredReady.handle, 'alice', '12-word restore must recover verified @handle from resolvedHandles');
+  assert.equal(restoredReady.handleCollision, false);
+  assert.equal(detectMemberStanding({ identity, protocolState: makeState({ admitted: true, sealed: true, claimPk: identity.personaPk0Hex, named: true }), targetEpoch: e }).hasPublishedName, true);
+
+  // Handle collision: our PersonaName leaf landed, but resolvedHandles shows another persona owns it!
+  const resolvedOtherWinner = {
+    owners: new Map([
+      ['alice', { status: 'active', ownerNameSeq: 10n, ownerClaimSeq: 50n, personaPk: new Uint8Array(32).fill(7) }],
+    ]),
+  };
+  const collisionView = deriveOnboardingView({
+    deploymentId: d,
+    vault: { ...baseVault, handle: 'alice', handleClaimSeq: '77' },
+    protocolState: makeState({ admitted: true, sealed: true, claimPk: identity.personaPk0Hex, claimSeq: 77n, named: true }),
+    progress: emptyRolloverProgress(),
+    sessionPosture: readyPosture,
+    resolvedHandles: resolvedOtherWinner,
+  });
+  assert.equal(collisionView.step, OnboardingStep.EnrolledReady);
+  assert.equal(collisionView.handleCollision, true);
+  assert.equal(collisionView.handle, null, 'Losing a handle race must never display the winner handle as ours');
+
+  // Fail-closed handle availability checks against resolvedHandles.
+  const validate = s => /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,23}$/u.test(s);
+  const normalize = s => s.toLowerCase();
+  assert.equal(
+    checkHandleAvailability({ rawHandle: 'alice', resolvedHandles: null, validateHandle: validate, normalizeHandle: normalize }).status,
+    HandleAvailability.Unknown,
+    'Unresolved handle registry MUST fail closed as Unknown',
+  );
+  assert.equal(
+    checkHandleAvailability({ rawHandle: '@alice', resolvedHandles: resolvedOwned, validateHandle: validate, normalizeHandle: normalize }).status,
+    HandleAvailability.Taken,
+  );
+  assert.equal(
+    checkHandleAvailability({ rawHandle: 'taken-mod', resolvedHandles: resolvedOwned, validateHandle: validate, normalizeHandle: normalize }).status,
+    HandleAvailability.Suspended,
+  );
+  assert.equal(
+    checkHandleAvailability({ rawHandle: 'fresh-name', resolvedHandles: resolvedOwned, validateHandle: validate, normalizeHandle: normalize }).status,
+    HandleAvailability.Available,
+  );
+  assert.equal(
+    checkHandleAvailability({ rawHandle: '-bad', resolvedHandles: resolvedOwned, validateHandle: validate, normalizeHandle: normalize }).status,
+    HandleAvailability.Invalid,
+  );
+  assert.equal(findOwnedHandle({ resolvedHandles: resolvedOwned, personaPkHex: identity.personaPk0Hex })?.handle, 'alice');
+});

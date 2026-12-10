@@ -37,6 +37,16 @@ web-build:
     just wasm-build
     node scripts/build.mjs
 
+dev:
+    just build
+    just wasm-build
+    node scripts/dev.mjs
+
+dev-fresh:
+    just build
+    just wasm-build
+    node scripts/dev.mjs --fresh
+
 e2e:
     just build
     just wasm-build

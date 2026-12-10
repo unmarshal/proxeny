@@ -3,11 +3,13 @@ import { equalBytes } from '@noble/curves/utils.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import {
   bootstrapAndSync,
+  claimInviteAndAck,
   claimPersona,
   fetchWrapForClaim,
   joinEpoch,
   postContent,
   publishPersonaName,
+  resolveHandles,
   uploadMemberWrapBatch,
   votePoll,
 } from '../../sdk/v2/client.mjs';
@@ -56,6 +58,7 @@ import {
   SubmitOutcome,
 } from './rollover.mjs';
 import { PinPersistenceStatus } from './storage.mjs';
+import { VAULT_ENTRY_PREFIX } from './vault.mjs';
 
 export const ORIGIN_BINDING_KEY = '__proxeny_origin_binding__';
 export const ORIGIN_ALARM_KEY = '__proxeny_origin_alarm__';
@@ -1456,9 +1459,44 @@ export async function bootV2Session({
       }
     },
 
+    async readVaultEnvelope() {
+      return store.readOriginBinding(VAULT_ENTRY_PREFIX + config.deploymentId);
+    },
+
+    async saveVaultEnvelope(previous, value) {
+      if (!(await verifyOwnerEpochStillCurrent())) {
+        return PinPersistenceStatus.Fenced;
+      }
+      const status = await store.saveOriginBinding(
+        VAULT_ENTRY_PREFIX + config.deploymentId,
+        previous,
+        value,
+        writeOpts,
+      );
+      if (status === PinPersistenceStatus.Fenced) {
+        markFencedOut();
+      }
+      return status;
+    },
+
+    async claimInviteAndAck(options) {
+      await requireReadyNotHalted();
+      await refreshLeaseForAction(options.nowSec);
+      return withStateLease(liveState => claimInviteAndAck({
+        transport,
+        state: liveState,
+        ...options,
+      }));
+    },
+
     publishPersonaName(options) {
       requireReady();
       return withStateLease(liveState => publishPersonaName({ transport, state: liveState, ...options }));
+    },
+
+    resolveHandles(options) {
+      requireReady();
+      return withStateLease(liveState => resolveHandles({ transport, state: liveState, ...options }));
     },
 
     async fetchWrapForClaim(options) {

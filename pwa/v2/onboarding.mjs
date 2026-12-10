@@ -1,0 +1,330 @@
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { SessionGate } from './alarm.mjs';
+import { ClaimSlotStatus, JoinStatus, MAX_PENDING_CLAIM_RETRIES } from './rollover.mjs';
+import { deriveMemberIdentity } from './vault.mjs';
+
+export const HandleAvailability = Object.freeze({
+  Available: 'available',
+  Taken: 'taken',
+  Suspended: 'suspended',
+  Invalid: 'invalid',
+  Unknown: 'unknown',
+});
+
+/**
+ * Pure, fail-closed handle availability check against the WASM-verified handle registry.
+ * Because the Coordinator is operator-blind to encrypted PersonaName ciphertexts, uniqueness
+ * ("FirstClaimWinsByPersonaName") is enforced by clients via `resolveHandles`.
+ */
+export function checkHandleAvailability({
+  rawHandle,
+  resolvedHandles,
+  validateHandle,
+  normalizeHandle,
+}) {
+  const cleaned = typeof rawHandle === 'string' ? rawHandle.trim().replace(/^@/u, '') : '';
+  if (!cleaned || !validateHandle(cleaned)) {
+    return { status: HandleAvailability.Invalid, normalized: null, owner: null };
+  }
+  const normalized = normalizeHandle(cleaned);
+  if (!resolvedHandles || !(resolvedHandles.owners instanceof Map)) {
+    return { status: HandleAvailability.Unknown, normalized, owner: null };
+  }
+  const owner = resolvedHandles.owners.get(normalized) ?? null;
+  if (!owner) {
+    return { status: HandleAvailability.Available, normalized, owner: null };
+  }
+  if (owner.status === 'suspended') {
+    return { status: HandleAvailability.Suspended, normalized, owner };
+  }
+  return { status: HandleAvailability.Taken, normalized, owner };
+}
+
+/**
+ * Finds the cryptographically verified handle owned by `personaPkHex` in `resolvedHandles`.
+ */
+export function findOwnedHandle({ resolvedHandles, personaPkHex }) {
+  if (!resolvedHandles || !(resolvedHandles.owners instanceof Map) || typeof personaPkHex !== 'string') {
+    return null;
+  }
+  const target = personaPkHex.toLowerCase();
+  for (const [handle, owner] of resolvedHandles.owners.entries()) {
+    const ownerPkHex = owner?.personaPk instanceof Uint8Array
+      ? bytesToHex(owner.personaPk).toLowerCase()
+      : (typeof owner?.personaPk === 'string' ? owner.personaPk.toLowerCase() : '');
+    if (ownerPkHex === target) {
+      return {
+        handle,
+        status: owner.status,
+        ownerClaimSeq: String(owner.ownerClaimSeq),
+      };
+    }
+  }
+  return null;
+}
+
+export const OnboardingStep = Object.freeze({
+  SessionNotReady: 'session_not_ready',
+  CreateOrRestoreSeed: 'create_or_restore_seed',
+  ConfirmSeedBackup: 'confirm_seed_backup',
+  AwaitAdmission: 'await_admission',
+  ReadyToJoinEpoch: 'ready_to_join_epoch',
+  AwaitEnrollmentSeal: 'await_enrollment_seal',
+  ClaimHandle: 'claim_handle',
+  RetryPendingClaim: 'retry_pending_claim',
+  AwaitClaimConfirmation: 'await_claim_confirmation',
+  NameHandle: 'name_handle',
+  EnrolledReady: 'enrolled_ready',
+});
+
+/**
+ * Pure inspection of a member's cryptographic standing in the verified `protocolState`
+ * for `targetEpoch` (works identically on fresh onboarding AND 12-word restore on a new device).
+ */
+export function detectMemberStanding({ identity, protocolState, targetEpoch }) {
+  if (!identity || !protocolState || targetEpoch == null) {
+    return {
+      admitted: false,
+      sealedInEpoch: false,
+      confirmedClaimSeq: null,
+      hasPublishedName: false,
+    };
+  }
+  const ep = BigInt(targetEpoch);
+  let admitted = false;
+  try {
+    const roster = protocolState.admissionRoster(ep);
+    admitted = Array.isArray(roster) && roster.some(entry => String(entry) === identity.directoryId);
+  } catch {
+    admitted = false;
+  }
+
+  let sealedInEpoch = false;
+  try {
+    const record = protocolState.epochRecord(ep);
+    const members = record?.enrollmentMembers ?? [];
+    sealedInEpoch = Array.isArray(members) && members.some(m => String(m) === identity.epochCommitment);
+  } catch {
+    sealedInEpoch = false;
+  }
+
+  let confirmedClaimSeq = null;
+  const claims = protocolState.claims;
+  if (claims instanceof Map) {
+    for (const [seq, claim] of claims.entries()) {
+      if (
+        BigInt(claim.epoch) === ep
+        && Number(claim.slot) === 0
+        && typeof claim.pk === 'string'
+        && claim.pk.toLowerCase() === identity.personaPk0Hex
+      ) {
+        confirmedClaimSeq = String(seq);
+        break;
+      }
+    }
+  }
+
+  let hasPublishedName = false;
+  if (confirmedClaimSeq !== null && protocolState.names instanceof Map) {
+    for (const name of protocolState.names.values()) {
+      if (String(name.claimSeq) === confirmedClaimSeq && BigInt(name.epoch) === ep) {
+        hasPublishedName = true;
+        break;
+      }
+    }
+  }
+
+  return {
+    admitted,
+    sealedInEpoch,
+    confirmedClaimSeq,
+    hasPublishedName,
+  };
+}
+
+/**
+ * Pure onboarding state-machine projection:
+ * `(vault, protocolState, progress, sessionPosture, deploymentId) -> OnboardingView`.
+ * Zero DOM access, zero network calls, zero clocks.
+ */
+export function deriveOnboardingView({
+  deploymentId,
+  vault = null,
+  protocolState = null,
+  progress = null,
+  sessionPosture = null,
+  resolvedHandles = null,
+}) {
+  if (!sessionPosture || sessionPosture.gate !== SessionGate.Ready || !protocolState) {
+    return {
+      step: OnboardingStep.SessionNotReady,
+      targetEpoch: null,
+      identity: null,
+      standing: null,
+      boardKeyHex: null,
+      pendingClaim: null,
+      handle: null,
+      verifiedHandle: null,
+      handleCollision: false,
+    };
+  }
+
+  const targetEpoch = protocolState.liveEpoch ?? protocolState.latestEpoch ?? null;
+  if (targetEpoch == null) {
+    return {
+      step: OnboardingStep.SessionNotReady,
+      targetEpoch: null,
+      identity: null,
+      standing: null,
+      boardKeyHex: null,
+      pendingClaim: null,
+      handle: null,
+      verifiedHandle: null,
+      handleCollision: false,
+    };
+  }
+  const epochStr = String(targetEpoch);
+
+  if (!vault) {
+    return {
+      step: OnboardingStep.CreateOrRestoreSeed,
+      targetEpoch: epochStr,
+      identity: null,
+      standing: null,
+      boardKeyHex: null,
+      pendingClaim: null,
+      handle: null,
+      verifiedHandle: null,
+      handleCollision: false,
+    };
+  }
+
+  const entropy = hexToBytes(vault.entropyHex);
+  const identity = deriveMemberIdentity({ entropy, deploymentId, epoch: targetEpoch });
+  const standing = detectMemberStanding({ identity, protocolState, targetEpoch });
+  const boardKeyHex = vault.boardKeys?.[epochStr] ?? null;
+  const verifiedHandle = findOwnedHandle({ resolvedHandles, personaPkHex: identity.personaPk0Hex });
+  const handleCollision = standing.hasPublishedName && resolvedHandles !== null && verifiedHandle === null;
+
+  if (!vault.backedUp) {
+    return {
+      step: OnboardingStep.ConfirmSeedBackup,
+      targetEpoch: epochStr,
+      identity,
+      standing,
+      boardKeyHex,
+      pendingClaim: null,
+      handle: vault.handle ?? null,
+      verifiedHandle,
+      handleCollision: false,
+    };
+  }
+
+  const slotKey = `${epochStr}:0`;
+  const slotEntry = progress?.claimedSlots?.[slotKey] ?? null;
+
+  if (standing.confirmedClaimSeq !== null) {
+    if (standing.hasPublishedName || vault.handle) {
+      const displayHandle = handleCollision
+        ? null
+        : (verifiedHandle?.handle ?? vault.handle ?? null);
+      return {
+        step: OnboardingStep.EnrolledReady,
+        targetEpoch: epochStr,
+        identity,
+        standing,
+        boardKeyHex,
+        pendingClaim: null,
+        handle: displayHandle,
+        verifiedHandle,
+        handleCollision,
+      };
+    }
+    return {
+      step: OnboardingStep.NameHandle,
+      targetEpoch: epochStr,
+      identity,
+      standing,
+      boardKeyHex,
+      pendingClaim: null,
+      handle: null,
+      verifiedHandle,
+      handleCollision: false,
+    };
+  }
+
+  if (!standing.admitted) {
+    return {
+      step: OnboardingStep.AwaitAdmission,
+      targetEpoch: epochStr,
+      identity,
+      standing,
+      boardKeyHex,
+      pendingClaim: null,
+      handle: vault.handle ?? null,
+      verifiedHandle,
+      handleCollision: false,
+    };
+  }
+
+  if (!standing.sealedInEpoch) {
+    const joinPending = progress?.joinedEpoch === epochStr
+      && progress?.joinStatus !== null
+      && progress?.joinStatus !== JoinStatus.Rejected;
+    return {
+      step: joinPending ? OnboardingStep.AwaitEnrollmentSeal : OnboardingStep.ReadyToJoinEpoch,
+      targetEpoch: epochStr,
+      identity,
+      standing,
+      boardKeyHex,
+      pendingClaim: null,
+      handle: vault.handle ?? null,
+      verifiedHandle,
+      handleCollision: false,
+    };
+  }
+
+  if (slotEntry && slotEntry.status === ClaimSlotStatus.Confirmed) {
+    return {
+      step: OnboardingStep.AwaitClaimConfirmation,
+      targetEpoch: epochStr,
+      identity,
+      standing,
+      boardKeyHex,
+      pendingClaim: null,
+      handle: vault.handle ?? null,
+      verifiedHandle,
+      handleCollision: false,
+    };
+  }
+
+  if (slotEntry && (slotEntry.status === ClaimSlotStatus.Posting || slotEntry.status === ClaimSlotStatus.Unknown)) {
+    return {
+      step: OnboardingStep.RetryPendingClaim,
+      targetEpoch: epochStr,
+      identity,
+      standing,
+      boardKeyHex,
+      pendingClaim: {
+        status: slotEntry.status,
+        retryCount: slotEntry.retryCount,
+        retriesRemaining: Math.max(0, MAX_PENDING_CLAIM_RETRIES - slotEntry.retryCount),
+      },
+      handle: vault.handle ?? null,
+      verifiedHandle,
+      handleCollision: false,
+    };
+  }
+
+  return {
+    step: OnboardingStep.ClaimHandle,
+    targetEpoch: epochStr,
+    identity,
+    standing,
+    boardKeyHex,
+    pendingClaim: null,
+    handle: vault.handle ?? null,
+    verifiedHandle,
+    handleCollision: false,
+  };
+}

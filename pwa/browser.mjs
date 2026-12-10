@@ -12,6 +12,7 @@ import {
   V2_ORIGIN_BOUND_MARKER_KEY,
   V2_STORAGE_FLAG_KEY,
 } from './v2/runtime.mjs';
+import { mountOnboardingController } from './v2/onboarding_ui.mjs';
 import { createIndexedDbV2Store } from './v2/storage.mjs';
 
 const StatusTone = Object.freeze({
@@ -307,7 +308,13 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
   }
 
-  let v2Runtime;
+  let v2Runtime = null;
+  const onboarding = mountOnboardingController({
+    rootEl: byId('onboarding-root'),
+    handleEl: byId('telemetry-handle'),
+    getRuntime: () => v2Runtime,
+  });
+
   try {
     v2Runtime = await bootV2BrowserRuntime({
       config: loaded.raw,
@@ -315,9 +322,13 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       storageFlag,
       bindings: bundledWasmBindings,
       store: v2Store,
-      onPosture: renderV2Posture,
+      onPosture: posture => {
+        renderV2Posture(posture);
+        void onboarding.refresh();
+      },
     });
   } catch (bootErr) {
+    onboarding.dispose();
     const errMsg = bootErr?.message || 'WASM integrity or v2 runtime verification failed.';
     if (bootErr?.name === 'AbortError') {
       badge('v2 Interrupted', StatusTone.Neutral);
@@ -359,13 +370,15 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     try { storageTarget?.setItem(V2_ORIGIN_BOUND_MARKER_KEY, '1'); } catch { /* Ignore unavailable localStorage. */ }
     applyCommunityChrome(v2Runtime.config);
   }
+  await onboarding.refresh();
   byId('take-over-tab')?.addEventListener('click', () => {
     void v2Runtime.takeOver()
-      .then(() => {
+      .then(async () => {
         if (v2Runtime.config) {
           try { storageTarget?.setItem(V2_ORIGIN_BOUND_MARKER_KEY, '1'); } catch { /* Ignore unavailable localStorage. */ }
           applyCommunityChrome(v2Runtime.config);
         }
+        await onboarding.refresh();
       })
       .catch(err => {
         const latest = v2Runtime.getPosture?.();
@@ -385,19 +398,28 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     decision,
     get wasmSha256() { return v2Runtime.wasm?.sha256 ?? null; },
     getPosture: () => v2Runtime.getPosture(),
+    getOnboardingStep: () => onboarding.getStep(),
     getEffectiveOpenId: () => v2Runtime.session?.getEffectiveOpenId() ?? null,
     getTreeSize: () => {
       const s = v2Runtime.session?.getState();
       return s ? String(s.treeSize) : null;
     },
-    sync: nextNowSec => v2Runtime.sync(nextNowSec),
+    sync: async nextNowSec => {
+      const p = await v2Runtime.sync(nextNowSec);
+      await onboarding.refresh();
+      return p;
+    },
     beatHeartbeat: () => v2Runtime.heartbeat?.beat() ?? Promise.resolve(),
     takeOver: async () => {
       const posture = await v2Runtime.takeOver();
       if (v2Runtime.config) applyCommunityChrome(v2Runtime.config);
+      await onboarding.refresh();
       return posture;
     },
-    dispose: () => v2Runtime.dispose(),
+    dispose: () => {
+      onboarding.dispose();
+      v2Runtime.dispose();
+    },
   });
 }
 

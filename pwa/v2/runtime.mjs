@@ -1,6 +1,14 @@
 import { solveRoutePow } from '../../sdk/v2/client.mjs';
-import { detectProtocolVersion, isParsedV2Config, parseV2CommunityConfig, ProtocolVersion } from '../../sdk/v2/config.mjs';
+import {
+  ArtifactKind,
+  contentAddressedArtifactPath,
+  detectProtocolVersion,
+  isParsedV2Config,
+  parseV2CommunityConfig,
+  ProtocolVersion,
+} from '../../sdk/v2/config.mjs';
 import { PowScope } from '../../sdk/v2/pow.mjs';
+import { DEFAULT_ARTIFACT_MANIFEST } from '../../sdk/v2/prover.mjs';
 import { AuditAlarmKind } from '../../sdk/v2/state.mjs';
 import { createDirectTransport } from '../../sdk/v2/transport.mjs';
 import { DEFAULT_V2_VERIFYING_KEYS } from '../../sdk/v2/vkeys.mjs';
@@ -99,6 +107,28 @@ export const ALARM_STORAGE_EVENT_KEY = 'proxeny-v2-origin-alarm-broadcast';
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 export const DEFAULT_SYNC_INTERVAL_MS = 30_000;
 export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+export const DEFAULT_ARTIFACT_FETCH_TIMEOUT_MS = 60_000;
+
+/**
+ * Builds the pinned content-addressed Groth16 circuit artifact map served from `./artifacts/`
+ * by the Service Worker, verified against the immutable SDK `DEFAULT_ARTIFACT_MANIFEST`.
+ */
+export function createPinnedBrowserProverArtifacts(fetchFn = (...args) => globalThis.fetch(...args)) {
+  const artifacts = { fetch: fetchFn };
+  for (const [circuit, hashes] of Object.entries(DEFAULT_ARTIFACT_MANIFEST)) {
+    artifacts[circuit] = {
+      wasm: {
+        source: contentAddressedArtifactPath(circuit, ArtifactKind.Wasm, hashes.wasm),
+        sha256: hashes.wasm,
+      },
+      zkey: {
+        source: contentAddressedArtifactPath(circuit, ArtifactKind.Zkey, hashes.zkey),
+        sha256: hashes.zkey,
+      },
+    };
+  }
+  return artifacts;
+}
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
 
 /** Pure feature-gate decision: v2 PWA session stays disabled unless explicitly enabled. */
@@ -702,6 +732,7 @@ export async function bootV2BrowserRuntime({
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
   syncIntervalMs = DEFAULT_SYNC_INTERVAL_MS,
   verifyingKeys = DEFAULT_V2_VERIFYING_KEYS,
+  proverArtifacts = null,
   blobCredential = null,
   bootstrapSth,
   fetchBootstrap,
@@ -1007,6 +1038,14 @@ export async function bootV2BrowserRuntime({
         return response.json();
       }));
 
+      const artifactFetch = createTimeoutFetch(
+        fetchFn,
+        Math.max(fetchTimeoutMs, DEFAULT_ARTIFACT_FETCH_TIMEOUT_MS),
+        'Circuit artifact fetch',
+        tenureSignal,
+      );
+      const effectiveProverArtifacts = proverArtifacts ?? createPinnedBrowserProverArtifacts(artifactFetch);
+
       session = await bootV2Session({
         config,
         store: activeStore,
@@ -1017,6 +1056,7 @@ export async function bootV2BrowserRuntime({
         ownerEpoch,
         signal: tenureSignal,
         verifyingKeys,
+        proverArtifacts: effectiveProverArtifacts,
         blobCredential: effectiveBlobCredential,
         bootstrapSth,
         fetchBootstrap: timedFetchBootstrap,

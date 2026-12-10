@@ -1,0 +1,417 @@
+import { ed25519 } from '@noble/curves/ed25519.js';
+import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from '@scure/bip39';
+import { wordlist as englishWordlist } from '@scure/bip39/wordlists/english.js';
+import {
+  deploymentHash,
+  deriveDirectoryId,
+  deriveEpochCommitment,
+  derivePersonaSeed,
+  deriveRootSecretS,
+} from '../../sdk/v2/crypto.mjs';
+import { AdmitKind, canonical } from '../../sdk/v2/types.mjs';
+import { PinPersistenceStatus } from './storage.mjs';
+
+export const VAULT_ENTRY_PREFIX = '__proxeny_vault_v1__:';
+const HEX_16B_RE = /^[0-9a-f]{32}$/u;
+const HEX_32B_RE = /^[0-9a-f]{64}$/u;
+const HEX_64B_RE = /^[0-9a-f]{128}$/u;
+const DECIMAL_RE = /^(?:0|[1-9]\d*)$/u;
+
+export const VaultStatus = Object.freeze({
+  Saved: 'saved',
+  Fenced: 'fenced',
+  Unavailable: 'unavailable',
+});
+
+function defaultRandomBytes(len) {
+  const out = new Uint8Array(len);
+  globalThis.crypto.getRandomValues(out);
+  return out;
+}
+
+export function normalizeMnemonicInput(raw) {
+  if (typeof raw !== 'string') {
+    throw new Error('Recovery phrase must be a string');
+  }
+  return raw.trim().toLowerCase().replace(/\s+/gu, ' ');
+}
+
+/**
+ * Generates a fresh 128-bit (12-word English BIP-39) recovery phrase and 16-byte entropy.
+ */
+export function generateRecoveryMnemonic(randomBytesFn = defaultRandomBytes) {
+  const entropy = randomBytesFn(16);
+  if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
+    throw new Error('Expected 16 bytes of entropy');
+  }
+  const mnemonic = entropyToMnemonic(entropy, englishWordlist);
+  return { mnemonic, entropy };
+}
+
+/**
+ * Strictly validates a 12-word BIP-39 recovery phrase and returns `{ mnemonic, entropy }`.
+ */
+export function parseRecoveryMnemonic(rawPhrase) {
+  const mnemonic = normalizeMnemonicInput(rawPhrase);
+  const words = mnemonic ? mnemonic.split(' ') : [];
+  if (words.length !== 12) {
+    throw new Error('Recovery phrase must be exactly 12 words');
+  }
+  if (!validateMnemonic(mnemonic, englishWordlist)) {
+    throw new Error('Invalid 12-word BIP-39 recovery phrase');
+  }
+  const entropy = mnemonicToEntropy(mnemonic, englishWordlist);
+  if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
+    throw new Error('Recovery phrase did not decode to 16-byte entropy');
+  }
+  return { mnemonic, entropy };
+}
+
+/**
+ * Pure derivation of a member's v2 protocol identity and deterministic slot-0 persona key
+ * for a given `(entropy, deploymentId, epoch)`.
+ */
+export function deriveMemberIdentity({ entropy, deploymentId, epoch }) {
+  if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
+    throw new Error('Expected 16-byte member entropy');
+  }
+  const dHash = deploymentHash(deploymentId);
+  const rootS = deriveRootSecretS(entropy, deploymentId);
+  const directoryId = String(deriveDirectoryId(dHash, rootS));
+  const targetEpoch = BigInt(epoch);
+  const [, commitment] = deriveEpochCommitment(dHash, rootS, targetEpoch);
+  const personaSeed0 = derivePersonaSeed(entropy, deploymentId, targetEpoch, 0);
+  const personaPk0 = ed25519.getPublicKey(personaSeed0);
+  return {
+    directoryId,
+    rootS,
+    epochCommitment: String(commitment),
+    personaSeed0,
+    personaPk0,
+    personaPk0Hex: bytesToHex(personaPk0).toLowerCase(),
+  };
+}
+
+function decodeBase64UrlJson(encoded) {
+  const normalized = encoded.replace(/-/gu, '+').replace(/_/gu, '/');
+  const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+  const raw = globalThis.atob(normalized + pad);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+export function encodeInviteBundleFragment(bundle) {
+  const validated = parseInviteBundle(bundle);
+  const jsonBytes = utf8ToBytes(JSON.stringify(validated));
+  let bin = '';
+  for (let i = 0; i < jsonBytes.length; i += 1) bin += String.fromCharCode(jsonBytes[i]);
+  return globalThis.btoa(bin).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '');
+}
+
+/**
+ * Strict boundary parser for an Admin-issued v2 invite bundle (`{ code, cert }`),
+ * accepting a raw object, JSON string, `#invite=<base64url>` fragment, or full URL.
+ */
+export function parseInviteBundle(input) {
+  let parsed = input;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) {
+      throw new Error('Invite bundle is empty');
+    }
+    if (trimmed.startsWith('{')) {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        throw new Error('Invalid invite bundle JSON');
+      }
+    } else {
+      const hashIdx = trimmed.indexOf('#invite=');
+      const encoded = hashIdx >= 0
+        ? trimmed.slice(hashIdx + '#invite='.length).split('&')[0]
+        : (trimmed.startsWith('invite=') ? trimmed.slice('invite='.length).split('&')[0] : trimmed);
+      try {
+        parsed = decodeBase64UrlJson(encoded);
+      } catch {
+        throw new Error('Invalid invite link or bundle format');
+      }
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invite bundle must be an object with code and cert');
+  }
+  const { code, cert } = parsed;
+  if (typeof code !== 'string' || !HEX_16B_RE.test(code)) {
+    throw new Error('Invite code must be 32 lowercase hex characters');
+  }
+  if (!cert || typeof cert !== 'object' || Array.isArray(cert)) {
+    throw new Error('Invite bundle missing admission certificate');
+  }
+  if (String(cert.admit_kind) !== String(AdmitKind.InviteClaim)) {
+    throw new Error('Invite certificate must have admit_kind InviteClaim');
+  }
+  if (typeof cert.code_hash_or_zero !== 'string' || !HEX_32B_RE.test(cert.code_hash_or_zero)) {
+    throw new Error('Invite certificate has invalid code_hash_or_zero');
+  }
+  if (typeof cert.directory_id_hash !== 'string' || !DECIMAL_RE.test(cert.directory_id_hash)) {
+    throw new Error('Invite certificate has invalid directory_id_hash');
+  }
+  if (typeof cert.e_mint !== 'string' || !DECIMAL_RE.test(cert.e_mint) || BigInt(cert.e_mint) < 1n) {
+    throw new Error('Invite certificate has invalid e_mint');
+  }
+  const validEpochsStr = String(cert.valid_epochs);
+  if (!DECIMAL_RE.test(validEpochsStr) || BigInt(validEpochsStr) < 1n) {
+    throw new Error('Invite certificate has invalid valid_epochs');
+  }
+  if (typeof cert.admin_pk !== 'string' || !HEX_32B_RE.test(cert.admin_pk)) {
+    throw new Error('Invite certificate has invalid admin_pk');
+  }
+  if (typeof cert.admin_sig !== 'string' || !HEX_64B_RE.test(cert.admin_sig)) {
+    throw new Error('Invite certificate has invalid admin_sig');
+  }
+  return {
+    code,
+    cert: {
+      admit_kind: String(AdmitKind.InviteClaim),
+      code_hash_or_zero: cert.code_hash_or_zero,
+      directory_id_hash: cert.directory_id_hash,
+      e_mint: cert.e_mint,
+      valid_epochs: validEpochsStr,
+      admin_pk: cert.admin_pk,
+      admin_sig: cert.admin_sig,
+    },
+  };
+}
+
+export function normalizeVaultRecord(raw) {
+  if (raw == null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid vault record');
+  }
+  if (raw.version !== 1) {
+    throw new Error('Unsupported vault record version');
+  }
+  if (typeof raw.entropyHex !== 'string' || !HEX_16B_RE.test(raw.entropyHex)) {
+    throw new Error('Invalid vault entropyHex');
+  }
+  const boardKeys = {};
+  if (raw.boardKeys != null) {
+    if (typeof raw.boardKeys !== 'object' || Array.isArray(raw.boardKeys)) {
+      throw new Error('Invalid vault boardKeys map');
+    }
+    for (const [ep, keyHex] of Object.entries(raw.boardKeys)) {
+      if (!DECIMAL_RE.test(ep) || typeof keyHex !== 'string' || !HEX_32B_RE.test(keyHex)) {
+        throw new Error('Invalid vault boardKeys entry');
+      }
+      boardKeys[ep] = keyHex;
+    }
+  }
+  const backedUp = raw.backedUp === true;
+  const handle = raw.handle == null ? null : String(raw.handle);
+  const handleClaimSeq = raw.handleClaimSeq == null ? null : String(raw.handleClaimSeq);
+  if (handleClaimSeq !== null && !DECIMAL_RE.test(handleClaimSeq)) {
+    throw new Error('Invalid vault handleClaimSeq');
+  }
+  return {
+    version: 1,
+    entropyHex: raw.entropyHex,
+    backedUp,
+    boardKeys,
+    handle,
+    handleClaimSeq,
+  };
+}
+
+function vaultAad(deploymentId) {
+  return canonical(['proxeny-v2-vault-v1', deploymentId]);
+}
+
+async function generateNonExtractableAesKey(subtle) {
+  if (!subtle || typeof subtle.generateKey !== 'function') {
+    throw new Error('WebCrypto AES-GCM is unavailable');
+  }
+  return subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+/**
+ * In-memory non-extractable WebCrypto keyring for deterministic Node unit tests.
+ */
+export function createMemoryVaultKeyring({ subtle = globalThis.crypto?.subtle } = {}) {
+  const keys = new Map();
+  return {
+    isAvailable: Boolean(subtle),
+    async getOrCreateKey(deploymentId) {
+      if (!keys.has(deploymentId)) {
+        keys.set(deploymentId, await generateNonExtractableAesKey(subtle));
+      }
+      return keys.get(deploymentId);
+    },
+    async readKey(deploymentId) {
+      return keys.get(deploymentId) ?? null;
+    },
+  };
+}
+
+/**
+ * Browser IndexedDB keyring storing a non-extractable WebCrypto AES-256-GCM CryptoKey
+ * per deploymentId (frictionless auto-unlock on the same browser; key bytes never leave WebCrypto).
+ */
+export async function createIndexedDbVaultKeyring({
+  dbName = 'proxeny-v2-vault-keys',
+  subtle = globalThis.crypto?.subtle,
+} = {}) {
+  let db = null;
+  if (globalThis.indexedDB && subtle) {
+    db = await new Promise(resolve => {
+      const request = indexedDB.open(dbName, 1);
+      request.onupgradeneeded = () => {
+        const database = request.result;
+        if (!database.objectStoreNames.contains('keys')) {
+          database.createObjectStore('keys');
+        }
+      };
+      request.onerror = request.onblocked = () => resolve(null);
+      request.onsuccess = () => resolve(request.result);
+    });
+  }
+
+  function readKey(deploymentId) {
+    if (!db) return Promise.resolve(null);
+    return new Promise((resolve, reject) => {
+      const req = db.transaction('keys').objectStore('keys').get(deploymentId);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  function saveKey(deploymentId, key) {
+    if (!db) return Promise.resolve(false);
+    return new Promise(resolve => {
+      let tx;
+      try {
+        tx = db.transaction('keys', 'readwrite', { durability: 'strict' });
+      } catch {
+        resolve(false);
+        return;
+      }
+      if (tx.durability !== 'strict') {
+        tx.abort();
+        resolve(false);
+        return;
+      }
+      tx.objectStore('keys').put(key, deploymentId);
+      tx.oncomplete = () => resolve(true);
+      tx.onabort = () => resolve(false);
+    });
+  }
+
+  return {
+    isAvailable: Boolean(db && subtle),
+    readKey,
+    async getOrCreateKey(deploymentId) {
+      if (!db || !subtle) throw new Error('Strict IndexedDB vault keyring unavailable');
+      const existing = await readKey(deploymentId);
+      if (existing) return existing;
+      const fresh = await generateNonExtractableAesKey(subtle);
+      const ok = await saveKey(deploymentId, fresh);
+      if (!ok) throw new Error('Could not persist non-extractable vault key');
+      return fresh;
+    },
+  };
+}
+
+export async function sealVaultRecord({ record, deploymentId, key, subtle = globalThis.crypto?.subtle, randomBytesFn = defaultRandomBytes }) {
+  if (!subtle) throw new Error('WebCrypto AES-GCM is unavailable');
+  const normalized = normalizeVaultRecord(record);
+  const iv = randomBytesFn(12);
+  if (!(iv instanceof Uint8Array) || iv.length !== 12) {
+    throw new Error('Expected 12-byte AES-GCM nonce');
+  }
+  const plaintext = utf8ToBytes(JSON.stringify(normalized));
+  const ctBuf = await subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: vaultAad(deploymentId) },
+    key,
+    plaintext,
+  );
+  return JSON.stringify({
+    v: 1,
+    iv: bytesToHex(iv),
+    ct: bytesToHex(new Uint8Array(ctBuf)),
+  });
+}
+
+export async function openVaultRecord({ rawEnvelope, deploymentId, key, subtle = globalThis.crypto?.subtle }) {
+  if (rawEnvelope == null) return null;
+  if (!subtle) throw new Error('WebCrypto AES-GCM is unavailable');
+  if (!key) throw new Error('Vault key missing for encrypted vault record');
+  const env = JSON.parse(rawEnvelope);
+  if (!env || typeof env !== 'object' || env.v !== 1 || typeof env.iv !== 'string' || typeof env.ct !== 'string') {
+    throw new Error('Corrupted encrypted vault envelope');
+  }
+  const iv = hexToBytes(env.iv);
+  const ct = hexToBytes(env.ct);
+  const ptBuf = await subtle.decrypt(
+    { name: 'AES-GCM', iv, additionalData: vaultAad(deploymentId) },
+    key,
+    ct,
+  );
+  const parsed = JSON.parse(new TextDecoder().decode(new Uint8Array(ptBuf)));
+  return normalizeVaultRecord(parsed);
+}
+
+/**
+ * High-level fenced encrypted vault backed by `session`'s `ownerEpoch`-fenced storage
+ * (`readVaultEnvelope` / `saveVaultEnvelope`) and a non-extractable WebCrypto keyring.
+ */
+export function createMemberVault({
+  deploymentId,
+  keyring,
+  readEnvelope,
+  saveEnvelope,
+  subtle = globalThis.crypto?.subtle,
+  randomBytesFn = defaultRandomBytes,
+}) {
+  if (!keyring) throw new Error('Vault keyring is required');
+  let cachedPrevRaw = null;
+  let cachedRecord = null;
+
+  return {
+    async load() {
+      const raw = await readEnvelope();
+      cachedPrevRaw = raw;
+      if (raw == null) {
+        cachedRecord = null;
+        return null;
+      }
+      const key = await keyring.readKey(deploymentId);
+      cachedRecord = await openVaultRecord({ rawEnvelope: raw, deploymentId, key, subtle });
+      return structuredClone(cachedRecord);
+    },
+
+    getCached: () => (cachedRecord ? structuredClone(cachedRecord) : null),
+
+    async save(nextRecord) {
+      const normalized = normalizeVaultRecord(nextRecord);
+      const key = await keyring.getOrCreateKey(deploymentId);
+      const sealed = await sealVaultRecord({
+        record: normalized,
+        deploymentId,
+        key,
+        subtle,
+        randomBytesFn,
+      });
+      const status = await saveEnvelope(cachedPrevRaw, sealed);
+      if (status === PinPersistenceStatus.Saved) {
+        cachedPrevRaw = sealed;
+        cachedRecord = normalized;
+        return { status: VaultStatus.Saved, record: structuredClone(normalized) };
+      }
+      if (status === PinPersistenceStatus.Fenced) {
+        return { status: VaultStatus.Fenced, record: null };
+      }
+      return { status: VaultStatus.Unavailable, record: null };
+    },
+  };
+}
