@@ -59,7 +59,7 @@ import {
   SubmitOutcome,
 } from './rollover.mjs';
 import { PinPersistenceStatus } from './storage.mjs';
-import { VAULT_ENTRY_PREFIX } from './vault.mjs';
+import { VAULT_ENTRY_PREFIX, VAULT_PASSKEY_PREFIX, VAULT_PASSPHRASE_PREFIX } from './vault.mjs';
 
 export const ORIGIN_BINDING_KEY = '__proxeny_origin_binding__';
 export const ORIGIN_ALARM_KEY = '__proxeny_origin_alarm__';
@@ -1474,6 +1474,46 @@ export async function bootV2Session({
       }
       const status = await store.saveOriginBinding(
         VAULT_ENTRY_PREFIX + config.deploymentId,
+        previous,
+        value,
+        writeOpts,
+      );
+      if (status === PinPersistenceStatus.Fenced) {
+        markFencedOut();
+      }
+      return status;
+    },
+
+    async readPasskeyEnvelope() {
+      return store.readOriginBinding(VAULT_PASSKEY_PREFIX + config.deploymentId);
+    },
+
+    async savePasskeyEnvelope(previous, value) {
+      if (!(await verifyOwnerEpochStillCurrent())) {
+        return PinPersistenceStatus.Fenced;
+      }
+      const status = await store.saveOriginBinding(
+        VAULT_PASSKEY_PREFIX + config.deploymentId,
+        previous,
+        value,
+        writeOpts,
+      );
+      if (status === PinPersistenceStatus.Fenced) {
+        markFencedOut();
+      }
+      return status;
+    },
+
+    async readPassphraseEnvelope() {
+      return store.readOriginBinding(VAULT_PASSPHRASE_PREFIX + config.deploymentId);
+    },
+
+    async savePassphraseEnvelope(previous, value) {
+      if (!(await verifyOwnerEpochStillCurrent())) {
+        return PinPersistenceStatus.Fenced;
+      }
+      const status = await store.saveOriginBinding(
+        VAULT_PASSPHRASE_PREFIX + config.deploymentId,
         previous,
         value,
         writeOpts,

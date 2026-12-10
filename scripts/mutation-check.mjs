@@ -1839,6 +1839,40 @@ const MUTANTS = [
     description: 'projectBoardThreads allows another member to edit someone else comment',
   },
 
+  // --- pwa/v2/passkey.mjs ---
+  {
+    id: 'PK01',
+    file: 'pwa/v2/passkey.mjs',
+    suite: 'tests/v2/onboarding.mjs',
+    target: "  return canonical(['proxeny-v2-device-passkey-wrap-v1', deploymentId, origin, credentialIdHex]);",
+    replacement: "  return canonical(['proxeny-v2-device-passkey-wrap-v1', deploymentId, credentialIdHex]);",
+    description: 'passkeyWrapContext omits origin allowing cross-origin passkey wrap transplant',
+  },
+  {
+    id: 'PK02',
+    file: 'pwa/v2/passkey.mjs',
+    suite: 'tests/v2/onboarding.mjs',
+    target: "  return canonical(['proxeny-v2-device-passphrase-wrap-v1', deploymentId, origin]);",
+    replacement: "  return canonical(['proxeny-v2-device-passphrase-wrap-v1', deploymentId]);",
+    description: 'passphraseWrapContext omits origin allowing cross-origin passphrase wrap transplant',
+  },
+  {
+    id: 'PK03',
+    file: 'pwa/v2/passkey.mjs',
+    suite: 'tests/v2/onboarding.mjs',
+    target: '    !Number.isSafeInteger(raw.iterations) || raw.iterations < 100_000',
+    replacement: '    !Number.isSafeInteger(raw.iterations) || raw.iterations < 1',
+    description: 'parsePassphraseWrap accepts dangerously low PBKDF2 iteration count',
+  },
+  {
+    id: 'PK04',
+    file: 'pwa/v2/vault.mjs',
+    suite: 'tests/v2/onboarding.mjs',
+    target: '    lock() {\n      unlockedRecord = null;\n      unlockMethod = VaultUnlockMethod.Locked;\n      activePasskeyKey = null;\n      activePasskeyContext = null;\n      activePassphraseKey = null;\n      activePassphraseContext = null;\n    },',
+    replacement: '    lock() {\n      unlockMethod = VaultUnlockMethod.Locked;\n    },',
+    description: 'protected vault lock() leaves decrypted record and keys in memory',
+  },
+
   // --- scripts/mutation-check.mjs ---
   {
     id: 'MC01',

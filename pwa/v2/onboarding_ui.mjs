@@ -1,6 +1,7 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist as englishWordlist } from '@scure/bip39/wordlists/english.js';
+import qrcode from 'qrcode-generator';
 import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { wasmNormalizeHandle, wasmValidateHandle } from '../../sdk/v2/wasm.mjs';
 import {
@@ -9,28 +10,26 @@ import {
   HandleAvailability,
   OnboardingStep,
 } from './onboarding.mjs';
+import {
+  classifyPasskeyFailure,
+  detectInAppBrowser,
+  generateRandomHandle,
+  inAppBrowserLabel,
+  InAppBrowserKind,
+  isIosNonStandalone,
+  MIN_PASSPHRASE_LENGTH,
+  passkeyApiAvailable,
+  recoveryKeyFilename,
+} from './passkey.mjs';
 import { RolloverMode } from './rollover.mjs';
 import {
-  createIndexedDbVaultKeyring,
-  createMemberVault,
+  createProtectedMemberVault,
   generateRecoveryMnemonic,
   parseInviteBundle,
   parseRecoveryMnemonic,
   VaultStatus,
+  VaultUnlockMethod,
 } from './vault.mjs';
-
-const STEP_INDEX = Object.freeze({
-  [OnboardingStep.CreateOrRestoreSeed]: 1,
-  [OnboardingStep.ConfirmSeedBackup]: 2,
-  [OnboardingStep.AwaitAdmission]: 3,
-  [OnboardingStep.ReadyToJoinEpoch]: 4,
-  [OnboardingStep.AwaitEnrollmentSeal]: 4,
-  [OnboardingStep.ClaimHandle]: 5,
-  [OnboardingStep.RetryPendingClaim]: 5,
-  [OnboardingStep.AwaitClaimConfirmation]: 5,
-  [OnboardingStep.NameHandle]: 5,
-  [OnboardingStep.EnrolledReady]: 5,
-});
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -59,16 +58,49 @@ function buildStatusRow(text) {
   ]);
 }
 
-function buildProgressMeter(step) {
-  const activeIdx = STEP_INDEX[step] ?? 1;
+function buildQrSvgNode(text) {
+  const qr = qrcode(0, 'M');
+  qr.addData(String(text));
+  qr.make();
+  const count = qr.getModuleCount();
+  const margin = 4;
+  const size = count + margin * 2;
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNs, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${size} ${size}`);
+  svg.setAttribute('width', '168');
+  svg.setAttribute('height', '168');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'Directory ID QR code');
+  const bg = document.createElementNS(svgNs, 'rect');
+  bg.setAttribute('width', String(size));
+  bg.setAttribute('height', String(size));
+  bg.setAttribute('fill', '#ffffff');
+  svg.appendChild(bg);
+  let d = '';
+  for (let r = 0; r < count; r += 1) {
+    for (let c = 0; c < count; c += 1) {
+      if (qr.isDark(r, c)) {
+        d += `M${c + margin},${r + margin}h1v1h-1z`;
+      }
+    }
+  }
+  const path = document.createElementNS(svgNs, 'path');
+  path.setAttribute('d', d);
+  path.setAttribute('fill', '#111111');
+  svg.appendChild(path);
+  return svg;
+}
+
+function buildProgressMeter(stepIndex, labelText) {
   const spans = [];
-  for (let i = 1; i <= 5; i += 1) {
-    const cls = i < activeIdx ? 'is-done' : (i === activeIdx ? 'is-current' : '');
+  for (let i = 1; i <= 4; i += 1) {
+    const cls = i < stepIndex ? 'is-done' : (i === stepIndex ? 'is-current' : '');
     spans.push(el('span', { className: cls }));
   }
   return el('div', { className: 'onboarding-progress' }, [
-    el('span', { className: 'eyebrow', textContent: `Step ${activeIdx} of 5` }),
-    el('div', { className: 'onboarding-meter' }, spans),
+    el('div', { className: 'onboarding-meter', 'aria-hidden': 'true' }, spans),
+    el('span', { className: 'eyebrow', textContent: labelText }),
   ]);
 }
 
@@ -84,24 +116,42 @@ function readHashInvite() {
   }
 }
 
+function detectBrowserContext() {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const maxTouchPoints = typeof navigator !== 'undefined' ? (navigator.maxTouchPoints ?? 0) : 0;
+  const standalone = typeof navigator !== 'undefined' ? Boolean(navigator.standalone) : false;
+  const matchStandalone = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(display-mode: standalone)').matches
+    : false;
+  const inAppKind = detectInAppBrowser({ userAgent: ua, maxTouchPoints, standalone, matchStandalone });
+  const iosNonStandalone = isIosNonStandalone({ userAgent: ua, maxTouchPoints, standalone, matchStandalone });
+  const canShareFile = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+  return { inAppKind, iosNonStandalone, canShareFile };
+}
+
 /**
- * Mounts the v2 member onboarding & handle-claim flow on `#onboarding-root`.
- * Strictly driven by pure `deriveOnboardingView()` and `session`'s `ownerEpoch`-fenced APIs.
+ * Mounts the v1-parity Member Auth / Guided Invite Wizard / Passkey & Passphrase Vault /
+ * and `4 Membership` controller backed by v2's `ownerEpoch`-fenced session.
  */
 export function mountOnboardingController({
   rootEl,
+  membershipRootEl = null,
   handleEl,
+  lockBtnEl = null,
   getRuntime,
+  onOpenHowItWorks = () => {},
   onStatusError = () => {},
   onStateChange = () => {},
 }) {
-  let keyringPromise = null;
   let activeVault = null;
   let activeSessionRef = null;
   let busyMessage = null;
   let errorMessage = null;
   let sealPollTimer = null;
   let draftInvite = readHashInvite();
+  let inviteModeDismissed = false;
+  let quickUnlockPending = false;
+  let quickUnlockError = null;
   let draftHandle = '';
   let lastView = null;
   let resolvedHandles = null;
@@ -110,12 +160,39 @@ export function mountOnboardingController({
   let wrapRecoverAttemptedKey = null;
   let wrapRecoverInFlight = null;
   let suppressCard = false;
+  let showMembershipTab = false;
+  let membershipMessage = null;
+
+  const browserCtx = detectBrowserContext();
 
   function stopSealPoll() {
     if (sealPollTimer !== null) {
       window.clearInterval(sealPollTimer);
       sealPollTimer = null;
     }
+  }
+
+  async function ensureVault(runtime) {
+    const session = runtime?.session;
+    if (!session || !runtime?.config) {
+      activeVault = null;
+      activeSessionRef = null;
+      return null;
+    }
+    if (activeSessionRef === session && activeVault) {
+      return activeVault;
+    }
+    const vault = createProtectedMemberVault({
+      config: runtime.config,
+      readPasskeyEnvelope: () => session.readPasskeyEnvelope(),
+      savePasskeyEnvelope: (prev, next) => session.savePasskeyEnvelope(prev, next),
+      readPassphraseEnvelope: () => session.readPassphraseEnvelope(),
+      savePassphraseEnvelope: (prev, next) => session.savePassphraseEnvelope(prev, next),
+    });
+    await vault.inspectSavedMethods();
+    activeVault = vault;
+    activeSessionRef = session;
+    return vault;
   }
 
   async function ensureResolvedHandles(runtime, { force = false } = {}) {
@@ -198,35 +275,6 @@ export function mountOnboardingController({
     return true;
   }
 
-  async function ensureVault(runtime) {
-    const session = runtime?.session;
-    if (!session || !runtime?.config) {
-      activeVault = null;
-      activeSessionRef = null;
-      return null;
-    }
-    if (activeSessionRef === session && activeVault) {
-      return activeVault;
-    }
-    if (!keyringPromise) {
-      keyringPromise = createIndexedDbVaultKeyring();
-    }
-    const keyring = await keyringPromise;
-    if (!keyring.isAvailable) {
-      throw new Error('Strict IndexedDB encrypted vault is unavailable in this browser.');
-    }
-    const vault = createMemberVault({
-      deploymentId: runtime.config.deploymentId,
-      keyring,
-      readEnvelope: () => session.readVaultEnvelope(),
-      saveEnvelope: (prev, next) => session.saveVaultEnvelope(prev, next),
-    });
-    await vault.load();
-    activeVault = vault;
-    activeSessionRef = session;
-    return vault;
-  }
-
   function setBusy(label) {
     busyMessage = label;
     render();
@@ -245,6 +293,370 @@ export function mountOnboardingController({
       busyMessage = null;
       render();
     }
+  }
+
+  function buildInAppBanner(inviteText) {
+    if (browserCtx.inAppKind === InAppBrowserKind.None) return null;
+    const label = inAppBrowserLabel(browserCtx.inAppKind);
+    return el('div', { className: 'notice onboarding-webview-banner', role: 'status' }, [
+      el('p', {
+        textContent: `Opened inside ${label}. For Face ID / passkeys and persistent storage, copy this link and open it in Safari or your main browser.`,
+      }),
+      inviteText
+        ? el('button', {
+          type: 'button',
+          className: 'secondary compact',
+          textContent: 'Copy invitation link',
+          onClick: () => void navigator.clipboard?.writeText?.(window.location.origin + window.location.pathname + window.location.search + inviteText).catch(() => {}),
+        })
+        : null,
+    ]);
+  }
+
+  function renderMembershipPanel({ view, vaultRecord, config, runtime }) {
+    if (!membershipRootEl) return;
+    if (!showMembershipTab || !vaultRecord || !view || view.step === OnboardingStep.SessionNotReady) {
+      membershipRootEl.hidden = true;
+      membershipRootEl.replaceChildren();
+      return;
+    }
+
+    membershipRootEl.hidden = false;
+    const disabled = Boolean(busyMessage);
+    const hasPasskey = activeVault?.hasSavedPasskey?.() ?? false;
+    const hasPassphrase = activeVault?.hasSavedPassphrase?.() ?? false;
+    const unlockMethod = activeVault?.getUnlockMethod?.() ?? VaultUnlockMethod.MemoryOnly;
+    const mnemonic = entropyToMnemonic(hexToBytes(vaultRecord.entropyHex), englishWordlist);
+    const mutedPks = vaultRecord.mutedPks ?? [];
+
+    // Resolve muted PKs to handles where known.
+    const handleByPk = new Map();
+    if (resolvedHandles?.owners instanceof Map) {
+      for (const [h, owner] of resolvedHandles.owners.entries()) {
+        if (owner?.personaPk instanceof Uint8Array) {
+          handleByPk.set(bytesToHex(owner.personaPk).toLowerCase(), h);
+        }
+      }
+    }
+
+    const passphraseInput = el('input', {
+      id: 'membership-passphrase',
+      type: 'password',
+      minlength: String(MIN_PASSPHRASE_LENGTH),
+      autocomplete: 'new-password',
+      placeholder: `At least ${MIN_PASSPHRASE_LENGTH} characters`,
+    });
+
+    const inviteInput = el('input', {
+      id: 'membership-invite-input',
+      type: 'text',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      placeholder: 'Paste an invitation link or JSON bundle',
+    });
+
+    const leftStack = el('div', { className: 'panel-stack' }, [
+      el('section', { className: 'card' }, [
+        el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Community handle' })]),
+        el('div', { className: 'panel-body stack' }, [
+          el('div', { className: 'field-row' }, [
+            el('span', { className: 'eyebrow', textContent: 'Active handle' }),
+            el('strong', {
+              textContent: view.handleCollision
+                ? 'Handle collision'
+                : (view.handle ? `@${view.handle}` : 'Unnamed persona'),
+            }),
+          ]),
+          el('div', { className: 'field-row' }, [
+            el('span', { className: 'eyebrow', textContent: 'Unlock session' }),
+            el('span', {
+              className: 'badge neutral',
+              textContent: unlockMethod === VaultUnlockMethod.Passkey
+                ? 'Passkey'
+                : (unlockMethod === VaultUnlockMethod.Passphrase ? 'Passphrase' : 'In-memory only'),
+            }),
+          ]),
+        ]),
+      ]),
+
+      el('section', { className: 'card' }, [
+        el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Device protection & identity' })]),
+        el('div', { className: 'panel-body stack' }, [
+          el('div', { className: 'stack' }, [
+            el('div', { className: 'field-row' }, [
+              el('span', { className: 'eyebrow', textContent: 'Passkey unlock' }),
+              el('span', {
+                className: `badge ${hasPasskey ? 'standing' : 'neutral'}`,
+                textContent: hasPasskey ? 'Configured' : 'Not configured',
+              }),
+            ]),
+            el('p', {
+              className: 'hint',
+              textContent: 'Wrap your recovery phrase locally with Face ID, Touch ID, or a platform passkey (WebAuthn PRF). Nothing is sent to any server.',
+            }),
+            el('div', { className: 'actions' }, [
+              el('button', {
+                id: 'btn-save-passkey',
+                type: 'button',
+                className: 'compact',
+                disabled: disabled || !passkeyApiAvailable(),
+                textContent: hasPasskey ? 'Replace passkey' : 'Save with Face ID / passkey',
+                onClick: () => void runBusy('Creating local passkey…', async () => {
+                  const res = await activeVault.enablePasskey();
+                  if (res.status !== VaultStatus.Saved) {
+                    throw new Error(`Could not save passkey (${res.status})`);
+                  }
+                  membershipMessage = 'Passkey unlock enabled on this device.';
+                }),
+              }),
+              hasPasskey
+                ? el('button', {
+                  id: 'btn-remove-passkey',
+                  type: 'button',
+                  className: 'danger compact',
+                  disabled,
+                  textContent: 'Remove passkey',
+                  onClick: () => void runBusy('Removing passkey…', async () => {
+                    const res = await activeVault.removePasskey();
+                    if (res.status !== VaultStatus.Saved) {
+                      throw new Error(`Could not remove passkey (${res.status})`);
+                    }
+                    membershipMessage = 'Passkey removed from this device.';
+                  }),
+                })
+                : null,
+            ]),
+          ]),
+
+          el('div', { className: 'stack divider' }, [
+            el('div', { className: 'field-row' }, [
+              el('span', { className: 'eyebrow', textContent: 'Device passphrase' }),
+              el('span', {
+                className: `badge ${hasPassphrase ? 'standing' : 'neutral'}`,
+                textContent: hasPassphrase ? 'Configured' : 'Not configured',
+              }),
+            ]),
+            el('label', {}, [
+              hasPassphrase ? 'Change device passphrase' : 'Save with a device passphrase (optional)',
+              passphraseInput,
+            ]),
+            el('div', { className: 'actions' }, [
+              el('button', {
+                id: 'btn-save-passphrase',
+                type: 'button',
+                className: 'secondary compact',
+                disabled,
+                textContent: hasPassphrase ? 'Update passphrase' : 'Save passphrase',
+                onClick: () => void runBusy('Encrypting with device passphrase…', async () => {
+                  const res = await activeVault.enablePassphrase(passphraseInput.value);
+                  if (res.status !== VaultStatus.Saved) {
+                    throw new Error(`Could not save passphrase (${res.status})`);
+                  }
+                  passphraseInput.value = '';
+                  membershipMessage = 'Device passphrase saved.';
+                }),
+              }),
+              hasPassphrase
+                ? el('button', {
+                  id: 'btn-remove-passphrase',
+                  type: 'button',
+                  className: 'danger compact',
+                  disabled,
+                  textContent: 'Remove passphrase',
+                  onClick: () => void runBusy('Removing saved passphrase…', async () => {
+                    const res = await activeVault.removePassphrase();
+                    if (res.status !== VaultStatus.Saved) {
+                      throw new Error(`Could not remove passphrase (${res.status})`);
+                    }
+                    membershipMessage = 'Saved passphrase removed.';
+                  }),
+                })
+                : null,
+            ]),
+          ]),
+
+          el('details', { className: 'divider' }, [
+            el('summary', { textContent: 'Show Directory ID & QR for in-person registration' }),
+            el('div', { className: 'stack details-body' }, [
+              el('div', { className: 'auth-key-qr' }, [buildQrSvgNode(view.identity.directoryId)]),
+              el('code', { className: 'wrap', textContent: view.identity.directoryId }),
+              el('div', { className: 'actions' }, [
+                el('button', {
+                  type: 'button',
+                  className: 'secondary compact',
+                  textContent: 'Copy Directory ID',
+                  onClick: () => void navigator.clipboard?.writeText?.(view.identity.directoryId).catch(() => {}),
+                }),
+              ]),
+            ]),
+          ]),
+
+          mutedPks.length > 0
+            ? el('div', { className: 'stack divider' }, [
+              el('span', { className: 'eyebrow', textContent: `Muted handles (${mutedPks.length})` }),
+              ...mutedPks.map(pk => {
+                const label = handleByPk.has(pk) ? `@${handleByPk.get(pk)}` : `key:${pk.slice(0, 10)}…`;
+                return el('div', { className: 'field-row' }, [
+                  el('span', { className: 'mono', textContent: label }),
+                  el('button', {
+                    type: 'button',
+                    className: 'ghost compact',
+                    disabled,
+                    textContent: 'Unmute',
+                    onClick: () => void runBusy(`Unmuting ${label}…`, async () => {
+                      const nextMuted = mutedPks.filter(m => m !== pk);
+                      const saved = await activeVault.save({ ...vaultRecord, mutedPks: nextMuted });
+                      if (saved.status !== VaultStatus.Saved) {
+                        throw new Error(`Could not update mute list (${saved.status})`);
+                      }
+                    }),
+                  }),
+                ]);
+              }),
+            ])
+            : null,
+
+          el('div', { className: 'stack divider' }, [
+            el('label', {}, [
+              'Apply an invitation link or bundle',
+              el('div', { className: 'input-action' }, [
+                inviteInput,
+                el('button', {
+                  type: 'button',
+                  className: 'secondary compact',
+                  disabled,
+                  textContent: 'Redeem',
+                  onClick: () => void runBusy('Verifying invitation…', async () => {
+                    const bundle = parseInviteBundle(inviteInput.value);
+                    const { boardKey, mintEpoch } = await runtime.session.claimInviteAndAck({
+                      epoch: BigInt(view.targetEpoch),
+                      code: bundle.code,
+                      cert: bundle.cert,
+                      entropy: hexToBytes(vaultRecord.entropyHex),
+                      expectedDirectoryId: BigInt(view.identity.directoryId),
+                    });
+                    const saved = await activeVault.save({
+                      ...vaultRecord,
+                      boardKeys: {
+                        ...vaultRecord.boardKeys,
+                        [String(mintEpoch)]: bytesToHex(boardKey),
+                        [view.targetEpoch]: bytesToHex(boardKey),
+                      },
+                    });
+                    if (saved.status !== VaultStatus.Saved) {
+                      throw new Error(`Could not save board key (${saved.status})`);
+                    }
+                    inviteInput.value = '';
+                    await runtime.sync();
+                    membershipMessage = 'Invitation applied.';
+                  }),
+                }),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+
+      browserCtx.iosNonStandalone
+        ? el('section', { className: 'card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Add to Home Screen (optional)' })]),
+          el('div', { className: 'panel-body' }, [
+            el('p', {
+              className: 'hint',
+              textContent: 'Tap the Safari Share button and choose Add to Home Screen for one-tap app access. Keep your recovery phrase handy first — Home Screen apps keep separate browser storage on iPhone.',
+            }),
+          ]),
+        ])
+        : null,
+    ]);
+
+    const treeSize = runtime?.session?.getState?.()?.treeSize;
+    const rightCard = el('section', { className: 'card' }, [
+      el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Membership record' })]),
+      el('div', { className: 'panel-body stack' }, [
+        el('div', { className: 'field-row' }, [
+          el('span', { className: 'eyebrow', textContent: 'Current term' }),
+          el('strong', { textContent: `Term ${view.targetEpoch}` }),
+        ]),
+        el('div', { className: 'field-row' }, [
+          el('span', { className: 'eyebrow', textContent: 'Standing' }),
+          el('span', {
+            className: `badge ${view.standing.confirmedClaimSeq ? 'standing' : 'neutral'}`,
+            textContent: view.standing.confirmedClaimSeq ? 'Active on roll' : 'Pending',
+          }),
+        ]),
+        el('div', { className: 'field-row' }, [
+          el('span', { className: 'eyebrow', textContent: 'Community key' }),
+          el('strong', { textContent: view.boardKeyHex ? 'Verified' : 'Awaiting wrap' }),
+        ]),
+        el('div', { className: 'field-row' }, [
+          el('span', { className: 'eyebrow', textContent: 'Verified log entries' }),
+          el('code', { textContent: treeSize != null ? String(treeSize) : '—' }),
+        ]),
+        el('div', { className: 'actions' }, [
+          el('button', {
+            id: 'btn-sync-now',
+            type: 'button',
+            className: 'secondary compact',
+            disabled,
+            textContent: 'Check now',
+            onClick: () => void runBusy('Verifying latest state log…', async () => {
+              await runtime.sync();
+              await ensureResolvedHandles(runtime, { force: true });
+            }),
+          }),
+        ]),
+        el('details', { className: 'divider' }, [
+          el('summary', { textContent: 'View 12-word recovery phrase' }),
+          el('div', { className: 'stack details-body' }, [
+            el('p', {
+              className: 'hint',
+              textContent: 'Keep these 12 words private. Anyone with them can recover your membership on another device.',
+            }),
+            el('ol', { className: 'words onboarding-words' }, mnemonic.split(' ').map(w => el('li', { textContent: w }))),
+            el('div', { className: 'actions' }, [
+              el('button', {
+                type: 'button',
+                className: 'secondary compact',
+                textContent: 'Copy recovery phrase',
+                onClick: () => void navigator.clipboard?.writeText?.(mnemonic).catch(() => {}),
+              }),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]);
+
+    const children = [
+      el('div', { className: 'view-head' }, [
+        el('div', {}, [
+          el('span', { className: 'eyebrow', textContent: '04 / Standing and terms' }),
+          el('h2', { textContent: 'Membership' }),
+        ]),
+        el('div', { className: 'view-actions' }, [
+          el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch}` }),
+          el('button', {
+            type: 'button',
+            className: 'ghost compact',
+            textContent: 'How does this work?',
+            onClick: () => onOpenHowItWorks(),
+          }),
+        ]),
+      ]),
+    ];
+
+    if (membershipMessage) {
+      children.push(el('p', { className: 'notice', role: 'status', textContent: membershipMessage }));
+    }
+    if (errorMessage) {
+      children.push(el('p', { className: 'notice error', role: 'alert', textContent: errorMessage }));
+    }
+    if (busyMessage) {
+      children.push(buildStatusRow(busyMessage));
+    }
+    children.push(el('div', { className: 'panel-grid' }, [leftStack, rightCard]));
+
+    membershipRootEl.replaceChildren(...children);
   }
 
   function render() {
@@ -271,20 +683,17 @@ export function mountOnboardingController({
       handleEl.textContent = view.handle ? `@${view.handle}` : '';
       handleEl.hidden = !view.handle;
     }
+    if (lockBtnEl) {
+      lockBtnEl.hidden = !vaultRecord || view.step === OnboardingStep.SessionNotReady;
+    }
 
-    onStateChange({ view, resolvedHandles, vaultRecord });
+    onStateChange({ view, resolvedHandles, vaultRecord, unlocked: Boolean(vaultRecord) });
 
     if (view.step === OnboardingStep.SessionNotReady) {
       stopSealPoll();
       rootEl.hidden = true;
       rootEl.replaceChildren();
-      return;
-    }
-
-    if (suppressCard && view.step === OnboardingStep.EnrolledReady && Boolean(view.boardKeyHex)) {
-      stopSealPoll();
-      rootEl.hidden = true;
-      rootEl.replaceChildren();
+      renderMembershipPanel({ view, vaultRecord: null, config, runtime });
       return;
     }
 
@@ -317,7 +726,7 @@ export function mountOnboardingController({
       const attemptKey = `${config?.deploymentId ?? ''}:${view.targetEpoch}:${view.standing.confirmedClaimSeq}`;
       if (wrapRecoverAttemptedKey !== attemptKey) {
         wrapRecoverAttemptedKey = attemptKey;
-        wrapRecoverInFlight = runBusy('Recovering encrypted board key from wrap…', async () => {
+        wrapRecoverInFlight = runBusy('Recovering encrypted community key…', async () => {
           await tryRecoverBoardKeyFromWrap(runtime, view, vaultRecord);
         }).finally(() => {
           wrapRecoverInFlight = null;
@@ -340,12 +749,36 @@ export function mountOnboardingController({
       }
     }
 
+    // Render 4 Membership panel when active; hide onboarding wizard once enrolled & tabs take over.
+    renderMembershipPanel({ view, vaultRecord, config, runtime });
+
+    if (suppressCard && view.step === OnboardingStep.EnrolledReady && Boolean(view.boardKeyHex)) {
+      stopSealPoll();
+      rootEl.hidden = true;
+      rootEl.replaceChildren();
+      return;
+    }
+
     rootEl.hidden = false;
     const children = [];
+    const hasPendingInvite = Boolean(draftInvite && !inviteModeDismissed);
 
-    if (view.step !== OnboardingStep.EnrolledReady) {
-      children.push(buildProgressMeter(view.step));
+    // Step progress meter for guided onboarding steps (matching v1's 4-step meter).
+    if (quickUnlockPending && vaultRecord) {
+      children.push(buildProgressMeter(3, 'Step 3 of 4 · Quick unlock'));
+    } else if (view.step === OnboardingStep.CreateOrRestoreSeed && hasPendingInvite) {
+      children.push(buildProgressMeter(1, 'Step 1 of 4 · Invitation'));
+    } else if (view.step === OnboardingStep.ConfirmSeedBackup) {
+      children.push(buildProgressMeter(2, 'Step 2 of 4 · Recovery phrase'));
+    } else if (view.step === OnboardingStep.AwaitAdmission || view.step === OnboardingStep.ReadyToJoinEpoch || view.step === OnboardingStep.AwaitEnrollmentSeal) {
+      children.push(buildProgressMeter(4, 'Step 4 of 4 · Activating pass'));
+    } else if (view.step === OnboardingStep.ClaimHandle || view.step === OnboardingStep.NameHandle || view.step === OnboardingStep.RetryPendingClaim || view.step === OnboardingStep.AwaitClaimConfirmation) {
+      children.push(buildProgressMeter(4, 'Step 4 of 4 · Choose @handle'));
     }
+
+    const webviewBanner = buildInAppBanner(draftInvite);
+    if (webviewBanner && !vaultRecord) children.push(webviewBanner);
+
     if (errorMessage) {
       children.push(el('p', { className: 'notice error onboarding-error', role: 'alert', textContent: errorMessage }));
     }
@@ -356,6 +789,7 @@ export function mountOnboardingController({
       config,
       runtime,
       session,
+      hasPendingInvite,
     });
     if (card) {
       if (busyMessage) {
@@ -367,78 +801,355 @@ export function mountOnboardingController({
     rootEl.replaceChildren(...children);
   }
 
-  function buildStepCard({ view, vaultRecord, config, runtime, session }) {
+  function buildStepCard({ view, vaultRecord, config, runtime, session, hasPendingInvite }) {
     const disabled = Boolean(busyMessage);
+
+    // Step 3 of 4: Quick Unlock (Passkey / Passphrase / Skip) right after backup confirmation.
+    if (quickUnlockPending && vaultRecord) {
+      const passphraseInput = el('input', {
+        id: 'onboarding-passphrase',
+        type: 'password',
+        required: 'true',
+        minlength: String(MIN_PASSPHRASE_LENGTH),
+        autocomplete: 'new-password',
+        placeholder: `At least ${MIN_PASSPHRASE_LENGTH} characters`,
+      });
+      const canPasskey = passkeyApiAvailable();
+
+      return el('div', { className: 'card onboarding-card' }, [
+        el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Quick unlock' })]),
+        el('div', { className: 'panel-body stack' }, [
+          el('div', { className: 'onboarding-intro' }, [
+            el('span', { className: 'eyebrow', textContent: 'Step 3 of 4 · Protect access' }),
+            el('h2', { textContent: 'Unlock faster next time' }),
+            el('p', {
+              className: 'hint',
+              textContent: 'Protect your saved key on this device with Face ID or Touch ID so you don’t need to re-enter your 12 words.',
+            }),
+          ]),
+          canPasskey
+            ? el('button', {
+              id: 'onboarding-enable-passkey',
+              type: 'button',
+              className: 'onboarding-cta',
+              disabled,
+              textContent: 'Enable Face ID / Touch ID',
+              onClick: () => void runBusy('Waiting for passkey…', async () => {
+                quickUnlockError = null;
+                try {
+                  const res = await activeVault.enablePasskey();
+                  if (res.status !== VaultStatus.Saved) {
+                    throw new Error(`Could not save passkey (${res.status})`);
+                  }
+                  quickUnlockPending = false;
+                } catch (err) {
+                  const classified = classifyPasskeyFailure({
+                    errorName: err?.name,
+                    errorMessage: err?.message,
+                  });
+                  quickUnlockError = classified.message;
+                }
+              }),
+            })
+            : null,
+          quickUnlockError
+            ? el('p', { className: 'notice error', role: 'alert', textContent: quickUnlockError })
+            : null,
+          el('details', { className: 'onboarding-details', open: !canPasskey ? 'open' : undefined }, [
+            el('summary', { textContent: 'Use a device passphrase instead' }),
+            el('div', { className: 'stack details-body' }, [
+              el('label', {}, ['Device passphrase', passphraseInput]),
+              el('button', {
+                id: 'onboarding-save-passphrase',
+                type: 'button',
+                className: 'secondary onboarding-cta',
+                disabled,
+                textContent: 'Save passphrase & continue',
+                onClick: () => void runBusy('Encrypting with device passphrase…', async () => {
+                  const res = await activeVault.enablePassphrase(passphraseInput.value);
+                  if (res.status !== VaultStatus.Saved) {
+                    throw new Error(`Could not save passphrase (${res.status})`);
+                  }
+                  quickUnlockPending = false;
+                  quickUnlockError = null;
+                }),
+              }),
+            ]),
+          ]),
+          el('div', { className: 'onboarding-footer' }, [
+            el('button', {
+              id: 'onboarding-skip-unlock',
+              type: 'button',
+              className: 'ghost compact',
+              disabled,
+              textContent: 'Skip for now',
+              onClick: () => {
+                quickUnlockPending = false;
+                quickUnlockError = null;
+                render();
+              },
+            }),
+          ]),
+        ]),
+      ]);
+    }
 
     switch (view.step) {
       case OnboardingStep.CreateOrRestoreSeed: {
-        const restoreInput = el('textarea', {
-          id: 'restore-mnemonic-input',
-          rows: '3',
-          placeholder: 'Enter your 12-word recovery phrase separated by spaces…',
-        });
-        return el('div', { className: 'card onboarding-card' }, [
-          el('div', { className: 'panel-body stack' }, [
-            el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: 'Member identity' }),
-              el('h2', { textContent: 'Create or restore your key' }),
-              el('p', {
-                className: 'hint',
-                textContent: 'Your 12-word phrase derives your private community membership and handle keys on this device. Nothing is sent to the server.',
-              }),
-            ]),
-            el('div', { className: 'actions' }, [
+        // Path A: Guided Invite Welcome (when arriving via #invite=... link or pasted invite).
+        if (hasPendingInvite) {
+          return el('div', { className: 'card onboarding-card' }, [
+            el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Private invitation' })]),
+            el('div', { className: 'panel-body stack' }, [
+              el('div', { className: 'onboarding-intro' }, [
+                el('span', { className: 'eyebrow', textContent: 'Step 1 of 4 · Welcome' }),
+                el('h2', { textContent: config?.communityName || 'You’re invited' }),
+                config?.tagline ? el('p', { className: 'hint', textContent: config.tagline }) : null,
+              ]),
+              el('ul', { className: 'onboarding-list' }, [
+                el('li', { textContent: 'Other members know you by a handle you choose, never by your name.' }),
+                el('li', { textContent: 'Your membership is a twelve-word recovery phrase. No email or phone number is asked for, and no one can reset it.' }),
+                el('li', { textContent: 'Setup takes about 30 seconds.' }),
+              ]),
               el('button', {
                 id: 'btn-create-seed',
                 type: 'button',
+                className: 'onboarding-cta',
                 disabled,
-                textContent: 'Generate new 12-word key',
-                onClick: () => void runBusy('Generating local encrypted key…', async () => {
+                textContent: 'Accept invitation',
+                onClick: () => void runBusy('Generating 12-word recovery phrase…', async () => {
                   const vault = await ensureVault(runtime);
                   const { entropy } = generateRecoveryMnemonic();
-                  const saved = await vault.save({
+                  vault.unlockInMemory({
                     version: 1,
                     entropyHex: bytesToHex(entropy),
                     backedUp: false,
                     boardKeys: {},
                     handle: null,
                     handleClaimSeq: null,
+                    mutedPks: [],
                   });
-                  if (saved.status !== VaultStatus.Saved) {
-                    throw new Error(`Could not save local vault (${saved.status})`);
-                  }
+                }),
+              }),
+              el('div', { className: 'onboarding-footer' }, [
+                el('button', {
+                  type: 'button',
+                  className: 'ghost compact',
+                  textContent: 'Already a member? Unlock',
+                  onClick: () => {
+                    inviteModeDismissed = true;
+                    render();
+                  },
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'ghost compact',
+                  textContent: 'How does this work?',
+                  onClick: () => onOpenHowItWorks(),
+                }),
+              ]),
+            ]),
+          ]);
+        }
+
+        // Path B: v1 Front Door / Unlock Screen (#auth-screen).
+        const hasPasskey = activeVault?.hasSavedPasskey?.() ?? false;
+        const hasPassphrase = activeVault?.hasSavedPassphrase?.() ?? false;
+        const passphraseInput = el('input', {
+          id: 'unlock-passphrase',
+          type: 'password',
+          autocomplete: 'current-password',
+          placeholder: 'Enter your device passphrase',
+        });
+        const restoreInput = el('textarea', {
+          id: 'restore-mnemonic-input',
+          rows: '3',
+          spellcheck: 'false',
+          autocomplete: 'off',
+          autocapitalize: 'off',
+          placeholder: 'Type the twelve words in order',
+        });
+        const applyInviteInput = el('input', {
+          id: 'redeem-invite-input',
+          type: 'text',
+          autocomplete: 'off',
+          autocapitalize: 'off',
+          spellcheck: 'false',
+          placeholder: 'Paste an invitation link or JSON bundle',
+        });
+
+        const bodyChildren = [];
+        if (browserCtx.iosNonStandalone) {
+          bodyChildren.push(el('p', {
+            className: 'hint',
+            textContent: 'On iPhone, Safari tabs and Home Screen apps keep separate local storage. Keep your 12-word phrase handy if you also add this app to your Home Screen.',
+          }));
+        }
+        if (hasPasskey) {
+          bodyChildren.push(el('div', { className: 'stack passkey-unlock' }, [
+            el('button', {
+              id: 'unlock-passkey-btn',
+              type: 'button',
+              disabled,
+              textContent: 'Unlock with passkey',
+              onClick: () => void runBusy('Unlocking with passkey…', async () => {
+                const vault = await ensureVault(runtime);
+                await vault.unlockWithPasskey();
+                await ensureResolvedHandles(runtime, { force: true });
+              }),
+            }),
+            el('p', {
+              className: 'hint',
+              textContent: 'Uses Face ID, Touch ID, or your device passkey to decrypt your locally saved recovery phrase.',
+            }),
+          ]));
+        }
+        if (hasPassphrase) {
+          bodyChildren.push(el('div', { className: 'stack passkey-unlock' }, [
+            el('label', {}, ['Device passphrase', passphraseInput]),
+            el('div', { className: 'actions' }, [
+              el('button', {
+                id: 'unlock-passphrase-btn',
+                type: 'button',
+                className: hasPasskey ? 'secondary' : '',
+                disabled,
+                textContent: 'Unlock saved membership',
+                onClick: () => void runBusy('Unlocking saved membership…', async () => {
+                  const vault = await ensureVault(runtime);
+                  await vault.unlockWithPassphrase(passphraseInput.value);
+                  passphraseInput.value = '';
+                  await ensureResolvedHandles(runtime, { force: true });
                 }),
               }),
             ]),
-            el('hr', { className: 'divider' }),
-            el('label', {}, [
-              'Returning member? Paste your 12-word phrase',
-              restoreInput,
-            ]),
+          ]));
+        }
+
+        bodyChildren.push(
+          el('div', { className: 'stack' }, [
+            el('label', {}, ['12-word recovery phrase', restoreInput]),
             el('div', { className: 'actions' }, [
               el('button', {
                 id: 'btn-restore-seed',
                 type: 'button',
-                className: 'secondary',
+                className: (hasPasskey || hasPassphrase) ? 'secondary' : '',
                 disabled,
-                textContent: 'Restore key',
-                onClick: () => void runBusy('Restoring key and checking log standing…', async () => {
+                textContent: 'Restore phrase',
+                onClick: () => void runBusy('Restoring phrase and checking standing…', async () => {
                   const { entropy } = parseRecoveryMnemonic(restoreInput.value);
                   const vault = await ensureVault(runtime);
-                  const saved = await vault.save({
+                  vault.unlockInMemory({
                     version: 1,
                     entropyHex: bytesToHex(entropy),
                     backedUp: true,
                     boardKeys: {},
                     handle: null,
                     handleClaimSeq: null,
+                    mutedPks: [],
                   });
-                  if (saved.status !== VaultStatus.Saved) {
-                    throw new Error(`Could not save restored vault (${saved.status})`);
-                  }
+                  await ensureResolvedHandles(runtime, { force: true });
+                }),
+              }),
+              el('button', {
+                id: 'btn-create-seed',
+                type: 'button',
+                className: 'secondary',
+                disabled,
+                textContent: 'Generate a phrase',
+                onClick: () => void runBusy('Generating 12-word recovery phrase…', async () => {
+                  const vault = await ensureVault(runtime);
+                  const { entropy } = generateRecoveryMnemonic();
+                  vault.unlockInMemory({
+                    version: 1,
+                    entropyHex: bytesToHex(entropy),
+                    backedUp: false,
+                    boardKeys: {},
+                    handle: null,
+                    handleClaimSeq: null,
+                    mutedPks: [],
+                  });
                 }),
               }),
             ]),
+          ]),
+          el('div', { className: 'stack divider' }, [
+            el('label', {}, [
+              'Have an invitation link?',
+              el('div', { className: 'input-action' }, [
+                applyInviteInput,
+                el('button', {
+                  type: 'button',
+                  className: 'secondary',
+                  disabled,
+                  textContent: 'Apply code',
+                  onClick: () => {
+                    try {
+                      parseInviteBundle(applyInviteInput.value);
+                      draftInvite = applyInviteInput.value.trim();
+                      inviteModeDismissed = false;
+                      errorMessage = null;
+                      render();
+                    } catch (err) {
+                      errorMessage = err?.message || 'Invalid invitation link or bundle.';
+                      render();
+                    }
+                  },
+                }),
+              ]),
+            ]),
+          ]),
+          el('details', { className: 'divider' }, [
+            el('summary', { textContent: 'Registering in person with an administrator?' }),
+            el('div', { className: 'stack details-body' }, [
+              el('p', {
+                className: 'hint',
+                textContent: 'Generate your 12-word recovery phrase on this device, then show your Directory ID QR code to an administrator.',
+              }),
+              el('div', { className: 'actions' }, [
+                el('button', {
+                  type: 'button',
+                  className: 'secondary',
+                  disabled,
+                  textContent: 'Generate a phrase for in-person registration',
+                  onClick: () => void runBusy('Generating 12-word recovery phrase…', async () => {
+                    const vault = await ensureVault(runtime);
+                    const { entropy } = generateRecoveryMnemonic();
+                    vault.unlockInMemory({
+                      version: 1,
+                      entropyHex: bytesToHex(entropy),
+                      backedUp: false,
+                      boardKeys: {},
+                      handle: null,
+                      handleClaimSeq: null,
+                      mutedPks: [],
+                    });
+                  }),
+                }),
+              ]),
+            ]),
+          ]),
+        );
+
+        return el('div', { className: 'auth-screen' }, [
+          el('div', { className: 'auth-intro' }, [
+            el('span', { className: 'eyebrow', textContent: 'Private Community Access' }),
+            el('h2', { textContent: 'Unlock your membership' }),
+            el('p', {
+              className: 'hint',
+              textContent: 'Keys stay on your device. Unlock with Face ID, a device passphrase, or your 12-word recovery phrase.',
+            }),
+            el('div', { className: 'auth-intro-actions' }, [
+              el('button', {
+                type: 'button',
+                className: 'ghost compact',
+                textContent: 'How does this work?',
+                onClick: () => onOpenHowItWorks(),
+              }),
+            ]),
+          ]),
+          el('section', { className: 'card' }, [
+            el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Unlock' })]),
+            el('div', { className: 'panel-body stack' }, bodyChildren),
           ]),
         ]);
       }
@@ -450,6 +1161,7 @@ export function mountOnboardingController({
         const continueBtn = el('button', {
           id: 'btn-confirm-backup',
           type: 'button',
+          className: 'onboarding-cta',
           disabled: true,
           textContent: 'Continue',
           onClick: () => void runBusy('Saving backup confirmation…', async () => {
@@ -457,6 +1169,8 @@ export function mountOnboardingController({
             if (saved.status !== VaultStatus.Saved) {
               throw new Error(`Could not update vault (${saved.status})`);
             }
+            quickUnlockPending = true;
+            quickUnlockError = null;
           }),
         });
         checkbox.addEventListener('change', () => {
@@ -464,29 +1178,42 @@ export function mountOnboardingController({
         });
 
         return el('div', { className: 'card onboarding-card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Save your recovery phrase' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: 'Recovery backup' }),
-              el('h2', { textContent: 'Save your 12-word recovery phrase' }),
+              el('span', { className: 'eyebrow', textContent: 'Step 2 of 4 · Recovery phrase' }),
+              el('h2', { textContent: 'Save these 12 words' }),
               el('p', {
                 className: 'hint',
-                textContent: 'This phrase is the only way to recover your membership on another device. Your browser stores an encrypted copy locally.',
+                textContent: 'This is the only way to sign back in on a new phone or if browser storage is cleared. Save it in a locked Note, password manager, or on paper.',
               }),
             ]),
             el('ol', { className: 'words onboarding-words' }, words.map(w => el('li', { textContent: w }))),
-            el('div', { className: 'actions' }, [
+            el('div', { className: 'stack' }, [
               el('button', {
                 type: 'button',
-                className: 'secondary compact',
-                textContent: 'Copy phrase',
+                className: 'secondary onboarding-cta',
+                textContent: 'Copy recovery phrase',
                 onClick: () => void navigator.clipboard?.writeText?.(mnemonic).catch(() => {}),
               }),
+              browserCtx.canShareFile
+                ? el('button', {
+                  type: 'button',
+                  className: 'ghost onboarding-cta',
+                  textContent: 'Save to Notes / Files',
+                  onClick: () => {
+                    const filename = recoveryKeyFilename(config?.communityName);
+                    const text = `${config?.communityName || 'Community'} recovery phrase\n\n${mnemonic}\n`;
+                    void navigator.share({ title: filename, text }).catch(() => {});
+                  },
+                })
+                : null,
             ]),
             el('label', { className: 'onboarding-check' }, [
               checkbox,
-              el('span', { textContent: 'I have saved these 12 words in a safe place.' }),
+              el('span', { textContent: 'I have saved my recovery phrase' }),
             ]),
-            el('div', { className: 'onboarding-footer' }, [continueBtn]),
+            continueBtn,
           ]),
         ]);
       }
@@ -494,16 +1221,17 @@ export function mountOnboardingController({
       case OnboardingStep.AwaitAdmission: {
         if (view.boardKeyHex) {
           return el('div', { className: 'card onboarding-card' }, [
+            el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Activating' })]),
             el('div', { className: 'panel-body stack' }, [
               el('div', { className: 'onboarding-intro' }, [
-                el('span', { className: 'eyebrow', textContent: `Epoch ${view.targetEpoch} admission` }),
-                el('h2', { textContent: 'Invite redeemed — confirming in state log' }),
+                el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch} admission` }),
+                el('h2', { textContent: 'Invitation accepted — activating pass' }),
                 el('p', {
                   className: 'hint',
-                  textContent: 'Your invite certificate and board key are verified and saved locally. Waiting for the Coordinator’s next state-log checkpoint (~15s)…',
+                  textContent: 'Your invitation certificate and community key are verified. Waiting for the next signed checkpoint (~15s)…',
                 }),
               ]),
-              buildStatusRow('Waiting for Admission leaf checkpoint…'),
+              buildStatusRow('Waiting for verified admission checkpoint…'),
               el('div', { className: 'actions' }, [
                 el('button', {
                   id: 'btn-check-admission',
@@ -511,7 +1239,7 @@ export function mountOnboardingController({
                   className: 'secondary compact',
                   disabled,
                   textContent: 'Check now',
-                  onClick: () => void runBusy('Syncing state log…', () => runtime.sync()),
+                  onClick: () => void runBusy('Checking latest state log…', () => runtime.sync()),
                 }),
               ]),
             ]),
@@ -520,46 +1248,32 @@ export function mountOnboardingController({
 
         const inviteInput = el('textarea', {
           id: 'invite-bundle-input',
-          rows: '4',
-          placeholder: 'Paste the invite JSON { "code": "…", "cert": { … } } or #invite=… link from an admin…',
+          rows: '3',
+          placeholder: 'Paste the invitation link (#invite=…) or JSON bundle from an administrator…',
         });
         inviteInput.value = draftInvite;
         inviteInput.addEventListener('input', () => { draftInvite = inviteInput.value; });
 
         return el('div', { className: 'card onboarding-card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Redeem invitation' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: `Epoch ${view.targetEpoch} admission` }),
-              el('h2', { textContent: 'Redeem your community invite' }),
+              el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch} admission` }),
+              el('h2', { textContent: 'Redeem your invitation' }),
               el('p', {
                 className: 'hint',
-                textContent: 'Share your Directory ID with a community steward, then paste the invite bundle they issue for you.',
+                textContent: 'Paste your invitation bundle below, or share your Directory ID with an administrator to be issued one.',
               }),
             ]),
-            el('div', { className: 'field-row' }, [
-              el('span', { className: 'muted', textContent: 'Your Directory ID' }),
-              el('code', { id: 'member-directory-id', className: 'wrap', textContent: view.identity.directoryId }),
-            ]),
-            el('div', { className: 'actions' }, [
-              el('button', {
-                id: 'btn-copy-directory-id',
-                type: 'button',
-                className: 'secondary compact',
-                textContent: 'Copy Directory ID',
-                onClick: () => void navigator.clipboard?.writeText?.(view.identity.directoryId).catch(() => {}),
-              }),
-            ]),
-            el('label', {}, [
-              'Invite bundle or link',
-              inviteInput,
-            ]),
+            el('label', {}, ['Invitation link or bundle', inviteInput]),
             el('div', { className: 'actions' }, [
               el('button', {
                 id: 'btn-redeem-invite',
                 type: 'button',
+                className: 'onboarding-cta',
                 disabled,
-                textContent: 'Redeem invite',
-                onClick: () => void runBusy('Verifying admission certificate and unwrapping board key…', async () => {
+                textContent: 'Redeem invitation',
+                onClick: () => void runBusy('Verifying admission certificate & community key…', async () => {
                   const bundle = parseInviteBundle(inviteInput.value);
                   const entropy = hexToBytes(vaultRecord.entropyHex);
                   const { boardKey, mintEpoch } = await session.claimInviteAndAck({
@@ -576,19 +1290,35 @@ export function mountOnboardingController({
                   };
                   const saved = await activeVault.save({ ...vaultRecord, boardKeys: nextBoardKeys });
                   if (saved.status !== VaultStatus.Saved) {
-                    throw new Error(`Could not persist board key (${saved.status})`);
+                    throw new Error(`Could not persist community key (${saved.status})`);
                   }
                   draftInvite = '';
                   await runtime.sync();
                 }),
               }),
-              el('button', {
-                type: 'button',
-                className: 'ghost compact',
-                disabled,
-                textContent: 'Sync log',
-                onClick: () => void runBusy('Syncing state log…', () => runtime.sync()),
-              }),
+            ]),
+            el('details', { className: 'divider', open: !draftInvite ? 'open' : undefined }, [
+              el('summary', { textContent: 'Show Directory ID & QR for an administrator' }),
+              el('div', { className: 'stack details-body' }, [
+                el('div', { className: 'auth-key-qr' }, [buildQrSvgNode(view.identity.directoryId)]),
+                el('code', { id: 'member-directory-id', className: 'wrap', textContent: view.identity.directoryId }),
+                el('div', { className: 'actions' }, [
+                  el('button', {
+                    id: 'btn-copy-directory-id',
+                    type: 'button',
+                    className: 'secondary compact',
+                    textContent: 'Copy Directory ID',
+                    onClick: () => void navigator.clipboard?.writeText?.(view.identity.directoryId).catch(() => {}),
+                  }),
+                  el('button', {
+                    type: 'button',
+                    className: 'ghost compact',
+                    disabled,
+                    textContent: 'Check status now',
+                    onClick: () => void runBusy('Checking state log…', () => runtime.sync()),
+                  }),
+                ]),
+              ]),
             ]),
           ]),
         ]);
@@ -596,55 +1326,56 @@ export function mountOnboardingController({
 
       case OnboardingStep.ReadyToJoinEpoch: {
         return el('div', { className: 'card onboarding-card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Join term roll' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: `Epoch ${view.targetEpoch} enrollment` }),
-              el('h2', { textContent: 'Admitted — enroll anonymously' }),
+              el('span', { className: 'eyebrow', textContent: `Step 4 of 4 · Term ${view.targetEpoch}` }),
+              el('h2', { textContent: 'Add your anonymous pass to the roll' }),
               el('p', {
                 className: 'hint',
-                textContent: 'Your admission is verified in the state log. Generate a zero-knowledge join proof to enroll for this epoch without linking your handle to your invite.',
+                textContent: 'Your admission is verified. Generate a zero-knowledge proof to join this term’s roll without linking your handle to your invitation.',
               }),
             ]),
-            el('div', { className: 'actions' }, [
-              el('button', {
-                id: 'btn-join-epoch',
-                type: 'button',
-                disabled,
-                textContent: `Enroll in Epoch ${view.targetEpoch}`,
-                onClick: () => void runBusy('Generating zero-knowledge join proof…', async () => {
-                  const entropy = hexToBytes(vaultRecord.entropyHex);
-                  await session.joinEpoch({
-                    epoch: BigInt(view.targetEpoch),
-                    entropy,
-                  });
-                  await runtime.sync();
-                }),
+            el('button', {
+              id: 'btn-join-epoch',
+              type: 'button',
+              className: 'onboarding-cta',
+              disabled,
+              textContent: `Join Term ${view.targetEpoch}`,
+              onClick: () => void runBusy('Generating zero-knowledge enrollment proof…', async () => {
+                const entropy = hexToBytes(vaultRecord.entropyHex);
+                await session.joinEpoch({
+                  epoch: BigInt(view.targetEpoch),
+                  entropy,
+                });
+                await runtime.sync();
               }),
-            ]),
+            }),
           ]),
         ]);
       }
 
       case OnboardingStep.AwaitEnrollmentSeal: {
         return el('div', { className: 'card onboarding-card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Activating' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: `Epoch ${view.targetEpoch} enrollment` }),
-              el('h2', { textContent: 'Waiting for enrollment seal' }),
-              el('p', {
-                className: 'hint',
-                textContent: 'Your zero-knowledge join proof is queued. Checking the verified state log every few seconds until the Coordinator seals the batch…',
-              }),
+              el('span', { className: 'eyebrow', textContent: 'Step 4 of 4 · Finalizing' }),
+              el('h2', { textContent: 'Waiting to be added to the roll' }),
             ]),
-            buildStatusRow('Waiting for EnrollmentSeal…'),
-            el('div', { className: 'actions' }, [
+            buildStatusRow('Checking roll status…'),
+            el('p', {
+              className: 'hint',
+              textContent: 'Your invitation is accepted and your part is complete. Your entry is added to this term’s roll in the next batch.',
+            }),
+            el('div', { className: 'onboarding-footer' }, [
               el('button', {
                 id: 'btn-check-seal',
                 type: 'button',
-                className: 'secondary compact',
+                className: 'ghost compact',
                 disabled,
-                textContent: 'Check now',
-                onClick: () => void runBusy('Checking for enrollment seal…', () => runtime.sync()),
+                textContent: 'Check status now',
+                onClick: () => void runBusy('Checking roll status…', () => runtime.sync()),
               }),
             ]),
           ]),
@@ -654,13 +1385,14 @@ export function mountOnboardingController({
       case OnboardingStep.RetryPendingClaim: {
         const pc = view.pendingClaim;
         return el('div', { className: 'card onboarding-card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Handle claim pending' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: `Epoch ${view.targetEpoch} claim pending` }),
-              el('h2', { textContent: 'Persona claim awaiting confirmation' }),
+              el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch} handle` }),
+              el('h2', { textContent: 'Handle claim awaiting confirmation' }),
               el('p', {
                 className: 'hint',
-                textContent: `A persona claim is marked "${pc.status}". Sync to check whether it landed, or safely retry with the same deterministic key (${pc.retriesRemaining} retries left).`,
+                textContent: `A handle claim is marked "${pc.status}". Check whether it landed, or safely retry with the same deterministic key (${pc.retriesRemaining} retries left).`,
               }),
             ]),
             el('div', { className: 'actions' }, [
@@ -669,8 +1401,8 @@ export function mountOnboardingController({
                 type: 'button',
                 className: 'secondary',
                 disabled,
-                textContent: 'Sync to verify',
-                onClick: () => void runBusy('Syncing state log…', () => runtime.sync()),
+                textContent: 'Check status',
+                onClick: () => void runBusy('Checking state log…', () => runtime.sync()),
               }),
               pc.retriesRemaining > 0
                 ? el('button', {
@@ -678,7 +1410,7 @@ export function mountOnboardingController({
                   type: 'button',
                   disabled,
                   textContent: 'Retry claim',
-                  onClick: () => void runBusy('Retrying deterministic persona claim…', async () => {
+                  onClick: () => void runBusy('Retrying deterministic handle claim…', async () => {
                     const entropy = hexToBytes(vaultRecord.entropyHex);
                     await session.claimPersona({
                       epoch: BigInt(view.targetEpoch),
@@ -697,28 +1429,29 @@ export function mountOnboardingController({
 
       case OnboardingStep.AwaitClaimConfirmation: {
         return el('div', { className: 'card onboarding-card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Confirming handle' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: `Epoch ${view.targetEpoch} handle` }),
+              el('span', { className: 'eyebrow', textContent: 'Step 4 of 4 · Finalizing' }),
               el('h2', {
                 textContent: view.handle
-                  ? `Confirming @${view.handle} in state log`
-                  : 'Persona claim accepted — confirming in state log',
+                  ? `Confirming @${view.handle}`
+                  : 'Confirming your handle on the roll',
               }),
               el('p', {
                 className: 'hint',
-                textContent: 'Your zero-knowledge persona claim was accepted by the Coordinator. Waiting for the next signed state-log checkpoint (~15s) to confirm it…',
+                textContent: 'Your handle claim was accepted. Waiting for the next signed checkpoint (~15s) to enter the community…',
               }),
             ]),
-            buildStatusRow('Waiting for PersonaClaim checkpoint…'),
-            el('div', { className: 'actions' }, [
+            buildStatusRow('Waiting for signed checkpoint…'),
+            el('div', { className: 'onboarding-footer' }, [
               el('button', {
                 id: 'btn-check-claim-checkpoint',
                 type: 'button',
-                className: 'secondary compact',
+                className: 'ghost compact',
                 disabled,
                 textContent: 'Check now',
-                onClick: () => void runBusy('Checking state-log checkpoint…', () => runtime.sync()),
+                onClick: () => void runBusy('Checking latest checkpoint…', () => runtime.sync()),
               }),
             ]),
           ]),
@@ -728,27 +1461,34 @@ export function mountOnboardingController({
       case OnboardingStep.ClaimHandle:
       case OnboardingStep.NameHandle: {
         const isNamingOnly = view.step === OnboardingStep.NameHandle;
+        if (!draftHandle) {
+          draftHandle = generateRandomHandle();
+        }
         const handleInput = el('input', {
           id: 'claim-handle-input',
           type: 'text',
           autocomplete: 'off',
+          autocapitalize: 'off',
           spellcheck: 'false',
-          placeholder: 'e.g. alice-42 (3–24 lowercase letters, digits, single hyphens)',
+          minlength: '3',
+          maxlength: '24',
+          placeholder: 'e.g. amber-otter-42',
         });
         handleInput.value = draftHandle;
         const validationHint = el('p', { className: 'hint', id: 'handle-validation-hint' });
         const submitBtn = el('button', {
           id: 'btn-claim-handle',
           type: 'button',
+          className: 'onboarding-cta',
           disabled: true,
-          textContent: isNamingOnly ? 'Publish @handle' : 'Claim @handle',
+          textContent: isNamingOnly ? 'Publish @handle & enter' : 'Claim @handle & enter',
         });
 
         function updateValidation() {
           draftHandle = handleInput.value;
           const raw = handleInput.value.trim().replace(/^@/u, '');
           if (!raw) {
-            validationHint.textContent = '3–24 lowercase ASCII letters, digits, or single hyphens.';
+            validationHint.textContent = '3–24 lowercase letters, digits, or single hyphens.';
             submitBtn.disabled = true;
             return;
           }
@@ -759,26 +1499,26 @@ export function mountOnboardingController({
             normalizeHandle: wasmNormalizeHandle,
           });
           if (check.status === HandleAvailability.Invalid) {
-            validationHint.textContent = 'Invalid handle: use 3–24 lowercase a–z, 0–9, and single hyphens (no leading/trailing hyphen).';
+            validationHint.textContent = 'Invalid handle: use 3–24 lowercase a–z, 0–9, and single hyphens.';
             submitBtn.disabled = true;
             return;
           }
           if (check.status === HandleAvailability.Unknown) {
-            validationHint.textContent = 'Checking existing handles in the verified state log…';
+            validationHint.textContent = 'Checking existing handles…';
             submitBtn.disabled = true;
             return;
           }
           if (check.status === HandleAvailability.Taken) {
-            validationHint.textContent = `@${check.normalized} is already taken — choose another handle.`;
+            validationHint.textContent = `@${check.normalized} is already taken — choose another or click Reroll.`;
             submitBtn.disabled = true;
             return;
           }
           if (check.status === HandleAvailability.Suspended) {
-            validationHint.textContent = `@${check.normalized} is suspended and cannot be claimed.`;
+            validationHint.textContent = `@${check.normalized} is unavailable.`;
             submitBtn.disabled = true;
             return;
           }
-          validationHint.textContent = `Available handle: @${check.normalized}`;
+          validationHint.textContent = `Available: @${check.normalized}`;
           submitBtn.disabled = disabled;
         }
         handleInput.addEventListener('input', updateValidation);
@@ -800,7 +1540,7 @@ export function mountOnboardingController({
                 throw new Error(`Handle @${check.normalized} is already taken. Choose another handle.`);
               }
               if (check.status === HandleAvailability.Suspended) {
-                throw new Error(`Handle @${check.normalized} is suspended and unavailable.`);
+                throw new Error(`Handle @${check.normalized} is unavailable.`);
               }
               throw new Error('Could not verify handle availability against the state log.');
             }
@@ -823,7 +1563,7 @@ export function mountOnboardingController({
               throw new Error('Could not resolve confirmed claim sequence for handle naming');
             }
             if (!view.boardKeyHex) {
-              throw new Error('Board key for this epoch is missing from local vault');
+              throw new Error('Community key for this term is missing');
             }
             updateBusy(`Publishing @${normalized}…`);
             await session.publishPersonaName({
@@ -847,97 +1587,74 @@ export function mountOnboardingController({
         ));
 
         return el('div', { className: 'card onboarding-card handle-onboarding' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Choose your handle' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: `Epoch ${view.targetEpoch} handle` }),
-              el('h2', { textContent: isNamingOnly ? 'Publish your @handle' : 'Pick your @handle' }),
+              el('span', { className: 'eyebrow', textContent: 'Step 4 of 4 · Your @handle' }),
+              el('h2', { textContent: 'Choose your @handle' }),
               el('p', {
                 className: 'hint',
-                textContent: 'Your handle is encrypted with the community board key so the Coordinator cannot read it.',
+                textContent: 'Other members see this handle on what you post and send. It is encrypted so the server cannot read it.',
               }),
             ]),
             el('label', {}, [
               'Handle',
-              handleInput,
+              el('div', { className: 'input-action' }, [
+                handleInput,
+                el('button', {
+                  id: 'onboarding-reroll-handle',
+                  type: 'button',
+                  className: 'secondary',
+                  disabled,
+                  textContent: 'Reroll',
+                  onClick: () => {
+                    handleInput.value = generateRandomHandle();
+                    updateValidation();
+                  },
+                }),
+              ]),
             ]),
             validationHint,
-            el('div', { className: 'actions' }, [submitBtn]),
+            submitBtn,
           ]),
         ]);
       }
 
       case OnboardingStep.EnrolledReady: {
-        const mnemonic = entropyToMnemonic(hexToBytes(vaultRecord.entropyHex), englishWordlist);
-        const headingText = view.handleCollision
-          ? 'Signed in (handle collision)'
-          : (view.handle
-            ? `Signed in as @${view.handle}`
-            : (view.boardKeyHex ? 'Signed in (resolving handle…)' : 'Signed in (awaiting board key)'));
+        // Only shown in #onboarding-root if boardKeyHex is missing (awaiting wrap recovery).
         return el('div', { className: 'card onboarding-card' }, [
-          el('div', { className: 'panel-head' }, [
-            el('h3', { textContent: headingText }),
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Awaiting community key' })]),
+          el('div', { className: 'panel-body stack' }, [
+            el('div', { className: 'onboarding-intro' }, [
+              el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch}` }),
+              el('h2', { textContent: 'Membership verified — waiting for community key' }),
+              el('p', {
+                className: 'hint',
+                textContent: 'Your 12-word phrase verified your standing on the roll. Waiting for an administrator or peer key wrap to decrypt handles and boards on this device.',
+              }),
+            ]),
             el('div', { className: 'actions' }, [
-              !view.boardKeyHex && view.standing?.confirmedClaimSeq
-                ? el('button', {
-                  id: 'btn-fetch-board-key',
-                  type: 'button',
-                  className: 'compact',
-                  disabled,
-                  textContent: 'Fetch board key',
-                  onClick: () => void runBusy('Checking wrap batches for your board key…', async () => {
-                    const found = await tryRecoverBoardKeyFromWrap(runtime, view, vaultRecord);
-                    if (!found) {
-                      throw new Error('No board-key wrap uploaded for your claim yet. Wait for an admin or peer wrap, then retry.');
-                    }
-                  }),
-                })
-                : null,
+              el('button', {
+                id: 'btn-fetch-board-key',
+                type: 'button',
+                className: 'compact',
+                disabled,
+                textContent: 'Check for community key',
+                onClick: () => void runBusy('Checking wrap batches for your community key…', async () => {
+                  const found = await tryRecoverBoardKeyFromWrap(runtime, view, vaultRecord);
+                  if (!found) {
+                    throw new Error('No key wrap uploaded for your claim yet. Try again shortly.');
+                  }
+                }),
+              }),
               el('button', {
                 id: 'btn-sync-now',
                 type: 'button',
                 className: 'secondary compact',
                 disabled,
-                textContent: 'Sync now',
-                onClick: () => void runBusy('Syncing verified state log…', async () => {
-                  await runtime.sync();
-                  await ensureResolvedHandles(runtime, { force: true });
-                }),
+                textContent: 'Check now',
+                onClick: () => void runBusy('Checking state log…', () => runtime.sync()),
               }),
-            ]),
-          ]),
-          el('div', { className: 'panel-body stack' }, [
-            view.handleCollision
-              ? el('p', {
-                className: 'notice error',
-                role: 'alert',
-                textContent: 'Another member claimed that handle earlier in the state log (first claim wins). Your persona is active for this epoch without that handle.',
-              })
-              : null,
-            !view.boardKeyHex
-              ? el('p', {
-                className: 'hint',
-                textContent: 'Your 12-word phrase verified your membership and claim. Waiting for an admin or peer board-key wrap to decrypt handles and posts on this device.',
-              })
-              : null,
-            el('div', { className: 'field-row' }, [
-              el('span', { className: 'muted', textContent: 'Epoch' }),
-              el('strong', { textContent: String(view.targetEpoch) }),
-            ]),
-            el('div', { className: 'field-row' }, [
-              el('span', { className: 'muted', textContent: 'Claim sequence' }),
-              el('code', { textContent: view.standing.confirmedClaimSeq ?? '—' }),
-            ]),
-            el('div', { className: 'field-row' }, [
-              el('span', { className: 'muted', textContent: 'Board key' }),
-              el('strong', { textContent: view.boardKeyHex ? 'Held (verified)' : 'Missing' }),
-            ]),
-            el('div', { className: 'field-row' }, [
-              el('span', { className: 'muted', textContent: 'Persona key' }),
-              el('code', { className: 'wrap', textContent: view.identity.personaPk0Hex.slice(0, 24) + '…' }),
-            ]),
-            el('details', { className: 'onboarding-details' }, [
-              el('summary', { textContent: 'Recovery phrase (12 words)' }),
-              el('ol', { className: 'words onboarding-words' }, mnemonic.split(' ').map(w => el('li', { textContent: w }))),
             ]),
           ]),
         ]);
@@ -962,6 +1679,7 @@ export function mountOnboardingController({
       render();
     },
     getStep: () => lastView?.step ?? null,
+    isUnlocked: () => Boolean(activeVault?.isUnlocked?.()),
     getContext: () => {
       const runtime = getRuntime();
       return {
@@ -978,16 +1696,19 @@ export function mountOnboardingController({
         standing: lastView?.standing ?? null,
       };
     },
-    setSuppressCard(suppressed) {
-      const next = Boolean(suppressed);
-      if (suppressCard !== next) {
-        suppressCard = next;
+    setActivePanels({ suppressOnboardingCard, membershipVisible }) {
+      const nextSuppress = Boolean(suppressOnboardingCard);
+      const nextMembership = Boolean(membershipVisible);
+      if (suppressCard !== nextSuppress || showMembershipTab !== nextMembership) {
+        suppressCard = nextSuppress;
+        showMembershipTab = nextMembership;
+        membershipMessage = null;
         render();
       }
     },
     async setMuted(targetPkHex, shouldMute) {
       const current = activeVault?.getCached?.();
-      if (!current) throw new Error('Local vault is not loaded');
+      if (!current) throw new Error('Membership is locked');
       const norm = String(targetPkHex).toLowerCase();
       const set = new Set(current.mutedPks ?? []);
       if (shouldMute) set.add(norm);
@@ -1003,8 +1724,25 @@ export function mountOnboardingController({
       const hex = rec?.boardKeys?.[String(epoch)] ?? null;
       return hex ? hexToBytes(hex) : null;
     },
+    lock() {
+      stopSealPoll();
+      activeVault?.lock?.();
+      quickUnlockPending = false;
+      quickUnlockError = null;
+      resolvedHandles = null;
+      resolvedHandlesCacheKey = null;
+      resolveHandlesInFlight = null;
+      wrapRecoverAttemptedKey = null;
+      wrapRecoverInFlight = null;
+      membershipMessage = null;
+      errorMessage = null;
+      showMembershipTab = false;
+      suppressCard = false;
+      render();
+    },
     dispose() {
       stopSealPoll();
+      activeVault?.lock?.();
       activeVault = null;
       activeSessionRef = null;
       resolvedHandles = null;

@@ -30,13 +30,17 @@
         </div>
       </div>
 
-      <nav id="member-tabs" class="member-tabs" role="tablist" aria-label="Member views" hidden>
-        <button id="tab-board" type="button" role="tab" aria-selected="true"><span class="nav-num">01</span> Board</button>
-        <button id="tab-account" type="button" role="tab" aria-selected="false"><span class="nav-num">02</span> Account</button>
+      <nav id="member-tabs" class="member-tabs" role="tablist" aria-label="Member sections" hidden>
+        <button id="tab-board" type="button" role="tab" aria-selected="true"><span class="nav-num">1</span> Boards</button>
+        <button id="tab-messages" type="button" role="tab" aria-selected="false" tabindex="-1"><span class="nav-num">2</span> Messages</button>
+        <button id="tab-polls" type="button" role="tab" aria-selected="false" tabindex="-1"><span class="nav-num">3</span> Polls</button>
+        <button id="tab-membership" type="button" role="tab" aria-selected="false" tabindex="-1"><span class="nav-num">4</span> Membership</button>
       </nav>
 
       <div class="rail-controls">
+        <button id="open-how-it-works" type="button" class="ghost compact">About</button>
         <button id="theme-toggle" type="button" class="ghost compact" aria-label="Toggle color theme">Light</button>
+        <button id="lock-btn" type="button" class="ghost compact" hidden>Lock</button>
       </div>
     </div>
   </header>
@@ -44,9 +48,11 @@
   <div class="telemetry">
     <div class="telemetry-inner">
       <div class="telemetry-group">
-        <span id="badge" class="badge neutral" role="status">v2 Locked</span>
-        <span id="telemetry-handle" class="telemetry-handle" hidden></span>
+        <span id="badge" class="badge neutral" role="status">Locked</span>
         <span id="tagline" class="telemetry-tagline" hidden></span>
+      </div>
+      <div class="telemetry-group">
+        <span id="telemetry-handle" class="telemetry-handle" hidden></span>
       </div>
     </div>
   </div>
@@ -58,6 +64,30 @@
     </p>
     <section id="onboarding-root" class="onboarding-wizard" aria-live="polite" hidden></section>
     <section id="board-root" class="board-stack" aria-live="polite" hidden></section>
+    <section id="messages-root" class="board-stack" aria-live="polite" hidden></section>
+    <section id="polls-root" class="board-stack" aria-live="polite" hidden></section>
+    <section id="membership-root" aria-live="polite" hidden></section>
   </main>
+
+  <dialog id="how-it-works-dialog" class="info-dialog" aria-labelledby="how-it-works-title">
+    <div class="info-dialog-head">
+      <div>
+        <span class="eyebrow">Architecture &amp; privacy</span>
+        <h3 id="how-it-works-title">How this private community works</h3>
+      </div>
+      <button type="button" id="how-it-works-close" class="ghost compact">Close</button>
+    </div>
+    <div class="info-dialog-body community-prose">
+      <p>Your membership is held as a twelve-word recovery phrase generated on your device. No email address, phone number, or central password is kept, and no administrator can reset your phrase.</p>
+      <h4>Operator-blind verification</h4>
+      <ul>
+        <li><strong>Local verification:</strong> Your browser verifies signed checkpoints, Merkle proofs, and zero-knowledge membership proofs directly on your device using a SHA-256-pinned WebAssembly core.</li>
+        <li><strong>End-to-end encrypted activity:</strong> Handles, board posts, replies, polls, and messages are encrypted with the term’s community key. The server stores ciphertext and checks proofs without learning who you are or what you wrote.</li>
+      </ul>
+      <h4>Device quick unlock</h4>
+      <p>You can protect your recovery phrase on this device with Face ID / Touch ID (WebAuthn PRF passkey) or a local device passphrase. Locking immediately clears keys from memory.</p>
+      <p class="info-dialog-proto">This private community runs on the open <a href="https://proxeny.net" target="_blank" rel="noopener noreferrer">proxeny.net</a> protocol.</p>
+    </div>
+  </dialog>
 </body>
 </html>

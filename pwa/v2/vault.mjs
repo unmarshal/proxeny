@@ -10,9 +10,27 @@ import {
   deriveRootSecretS,
 } from '../../sdk/v2/crypto.mjs';
 import { AdmitKind, canonical } from '../../sdk/v2/types.mjs';
+import {
+  createLocalPasskeyWrap,
+  parsePasskeyWrap,
+  parsePassphraseWrap,
+  unlockLocalPasskeyWrap,
+  unwrapPayloadWithPassphrase,
+  wrapPayloadWithPassphrase,
+  wrapVaultPayloadWithAesKey,
+} from './passkey.mjs';
 import { PinPersistenceStatus } from './storage.mjs';
 
 export const VAULT_ENTRY_PREFIX = '__proxeny_vault_v1__:';
+export const VAULT_PASSKEY_PREFIX = '__proxeny_passkey_v2__:';
+export const VAULT_PASSPHRASE_PREFIX = '__proxeny_passphrase_v2__:';
+
+export const VaultUnlockMethod = Object.freeze({
+  Locked: 'locked',
+  MemoryOnly: 'memory_only',
+  Passkey: 'passkey',
+  Passphrase: 'passphrase',
+});
 const HEX_16B_RE = /^[0-9a-f]{32}$/u;
 const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const HEX_64B_RE = /^[0-9a-f]{128}$/u;
@@ -430,6 +448,277 @@ export function createMemberVault({
         return { status: VaultStatus.Fenced, record: null };
       }
       return { status: VaultStatus.Unavailable, record: null };
+    },
+  };
+}
+
+/**
+ * Device-protected member vault matching v1's Passkey (WebAuthn PRF) + PBKDF2-600k
+ * device passphrase + Lock model, persisted through `session`'s `ownerEpoch`-fenced store.
+ *
+ * - Locked on boot until explicitly unlocked via Passkey, Passphrase, or 12-word phrase.
+ * - While unlocked, keeps derived non-extractable AES-GCM key(s) in memory so subsequent
+ *   vault updates (board keys, handle, mute list) persist seamlessly without re-prompting.
+ * - `lock()` discards all in-memory secrets and keys immediately.
+ */
+export function createProtectedMemberVault({
+  config,
+  readPasskeyEnvelope,
+  savePasskeyEnvelope,
+  readPassphraseEnvelope,
+  savePassphraseEnvelope,
+  createPasskeyWrapImpl = createLocalPasskeyWrap,
+  unlockPasskeyWrapImpl = unlockLocalPasskeyWrap,
+  subtle = globalThis.crypto?.subtle,
+}) {
+  let rawPasskeyEnv = null;
+  let parsedPasskeyWrap = null;
+  let rawPassphraseEnv = null;
+  let parsedPassphraseWrap = null;
+
+  let unlockedRecord = null;
+  let unlockMethod = VaultUnlockMethod.Locked;
+  let activePasskeyKey = null;
+  let activePasskeyContext = null;
+  let activePassphraseKey = null;
+  let activePassphraseContext = null;
+
+  function parseEnvelope(raw, parser) {
+    if (raw == null) return null;
+    try {
+      return parser(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  }
+
+  function decodeRecord(payloadBytes) {
+    return normalizeVaultRecord(JSON.parse(new TextDecoder().decode(payloadBytes)));
+  }
+
+  function encodeRecord(record) {
+    return utf8ToBytes(JSON.stringify(normalizeVaultRecord(record)));
+  }
+
+  async function persistActiveWraps(normalized) {
+    const payloadBytes = encodeRecord(normalized);
+    if (activePasskeyKey && activePasskeyContext && parsedPasskeyWrap) {
+      const { ivHex, ctHex } = await wrapVaultPayloadWithAesKey({
+        payloadBytes,
+        aesKey: activePasskeyKey,
+        context: activePasskeyContext,
+        subtle,
+      });
+      const nextWrap = { ...parsedPasskeyWrap, iv: ivHex, ct: ctHex };
+      const nextRaw = JSON.stringify(nextWrap);
+      const status = await savePasskeyEnvelope(rawPasskeyEnv, nextRaw);
+      if (status !== PinPersistenceStatus.Saved) {
+        return status === PinPersistenceStatus.Fenced ? VaultStatus.Fenced : VaultStatus.Unavailable;
+      }
+      rawPasskeyEnv = nextRaw;
+      parsedPasskeyWrap = nextWrap;
+    }
+    if (activePassphraseKey && activePassphraseContext && parsedPassphraseWrap) {
+      const { ivHex, ctHex } = await wrapVaultPayloadWithAesKey({
+        payloadBytes,
+        aesKey: activePassphraseKey,
+        context: activePassphraseContext,
+        subtle,
+      });
+      const nextWrap = { ...parsedPassphraseWrap, iv: ivHex, ct: ctHex };
+      const nextRaw = JSON.stringify(nextWrap);
+      const status = await savePassphraseEnvelope(rawPassphraseEnv, nextRaw);
+      if (status !== PinPersistenceStatus.Saved) {
+        return status === PinPersistenceStatus.Fenced ? VaultStatus.Fenced : VaultStatus.Unavailable;
+      }
+      rawPassphraseEnv = nextRaw;
+      parsedPassphraseWrap = nextWrap;
+    }
+    return VaultStatus.Saved;
+  }
+
+  return {
+    async inspectSavedMethods() {
+      rawPasskeyEnv = await readPasskeyEnvelope();
+      parsedPasskeyWrap = parseEnvelope(rawPasskeyEnv, parsePasskeyWrap);
+      rawPassphraseEnv = await readPassphraseEnvelope();
+      parsedPassphraseWrap = parseEnvelope(rawPassphraseEnv, parsePassphraseWrap);
+      return {
+        hasPasskey: parsedPasskeyWrap !== null,
+        hasPassphrase: parsedPassphraseWrap !== null,
+      };
+    },
+
+    hasSavedPasskey: () => parsedPasskeyWrap !== null,
+    hasSavedPassphrase: () => parsedPassphraseWrap !== null,
+    isUnlocked: () => unlockedRecord !== null,
+    getUnlockMethod: () => unlockMethod,
+    getCached: () => (unlockedRecord ? structuredClone(unlockedRecord) : null),
+
+    unlockInMemory(record) {
+      const normalized = normalizeVaultRecord(record);
+      unlockedRecord = normalized;
+      if (unlockMethod === VaultUnlockMethod.Locked) {
+        unlockMethod = VaultUnlockMethod.MemoryOnly;
+      }
+      return structuredClone(normalized);
+    },
+
+    async unlockWithPasskey({ rpId } = {}) {
+      if (!parsedPasskeyWrap) {
+        await this.inspectSavedMethods();
+      }
+      if (!parsedPasskeyWrap) {
+        throw new Error('No saved passkey found on this device.');
+      }
+      const { payloadBytes, aesKey, context } = await unlockPasskeyWrapImpl({
+        config,
+        record: parsedPasskeyWrap,
+        rpId,
+      });
+      const record = decodeRecord(payloadBytes);
+      unlockedRecord = record;
+      unlockMethod = VaultUnlockMethod.Passkey;
+      activePasskeyKey = aesKey;
+      activePasskeyContext = context;
+      return structuredClone(record);
+    },
+
+    async unlockWithPassphrase(passphrase) {
+      if (!parsedPassphraseWrap) {
+        await this.inspectSavedMethods();
+      }
+      if (!parsedPassphraseWrap) {
+        throw new Error('No saved passphrase found on this device.');
+      }
+      let unwrapped;
+      try {
+        unwrapped = await unwrapPayloadWithPassphrase({
+          record: parsedPassphraseWrap,
+          passphrase,
+          deploymentId: config.deploymentId,
+          origin: config.anchor.origin,
+          subtle,
+        });
+      } catch {
+        throw new Error('Incorrect device passphrase.');
+      }
+      const record = decodeRecord(unwrapped.payloadBytes);
+      unlockedRecord = record;
+      unlockMethod = VaultUnlockMethod.Passphrase;
+      activePassphraseKey = unwrapped.aesKey;
+      activePassphraseContext = unwrapped.context;
+      return structuredClone(record);
+    },
+
+    async enablePasskey({ rpId } = {}) {
+      if (!unlockedRecord) throw new Error('Unlock your membership before enabling a passkey.');
+      const payloadBytes = encodeRecord(unlockedRecord);
+      const { record: wrap, aesKey, context } = await createPasskeyWrapImpl({
+        config,
+        payloadBytes,
+        rpId,
+      });
+      const nextRaw = JSON.stringify(wrap);
+      const status = await savePasskeyEnvelope(rawPasskeyEnv, nextRaw);
+      if (status !== PinPersistenceStatus.Saved) {
+        return { status: status === PinPersistenceStatus.Fenced ? VaultStatus.Fenced : VaultStatus.Unavailable };
+      }
+      rawPasskeyEnv = nextRaw;
+      parsedPasskeyWrap = wrap;
+      activePasskeyKey = aesKey;
+      activePasskeyContext = context;
+      unlockMethod = VaultUnlockMethod.Passkey;
+      return { status: VaultStatus.Saved };
+    },
+
+    async removePasskey() {
+      if (rawPasskeyEnv === null) {
+        parsedPasskeyWrap = null;
+        activePasskeyKey = null;
+        activePasskeyContext = null;
+        return { status: VaultStatus.Saved };
+      }
+      const status = await savePasskeyEnvelope(rawPasskeyEnv, null);
+      if (status !== PinPersistenceStatus.Saved) {
+        return { status: status === PinPersistenceStatus.Fenced ? VaultStatus.Fenced : VaultStatus.Unavailable };
+      }
+      rawPasskeyEnv = null;
+      parsedPasskeyWrap = null;
+      activePasskeyKey = null;
+      activePasskeyContext = null;
+      if (unlockMethod === VaultUnlockMethod.Passkey) {
+        unlockMethod = activePassphraseKey ? VaultUnlockMethod.Passphrase : VaultUnlockMethod.MemoryOnly;
+      }
+      return { status: VaultStatus.Saved };
+    },
+
+    async enablePassphrase(passphrase) {
+      if (!unlockedRecord) throw new Error('Unlock your membership before setting a device passphrase.');
+      const payloadBytes = encodeRecord(unlockedRecord);
+      const { record: wrap, aesKey, context } = await wrapPayloadWithPassphrase({
+        payloadBytes,
+        passphrase,
+        deploymentId: config.deploymentId,
+        origin: config.anchor.origin,
+        subtle,
+      });
+      const nextRaw = JSON.stringify(wrap);
+      const status = await savePassphraseEnvelope(rawPassphraseEnv, nextRaw);
+      if (status !== PinPersistenceStatus.Saved) {
+        return { status: status === PinPersistenceStatus.Fenced ? VaultStatus.Fenced : VaultStatus.Unavailable };
+      }
+      rawPassphraseEnv = nextRaw;
+      parsedPassphraseWrap = wrap;
+      activePassphraseKey = aesKey;
+      activePassphraseContext = context;
+      if (unlockMethod !== VaultUnlockMethod.Passkey) {
+        unlockMethod = VaultUnlockMethod.Passphrase;
+      }
+      return { status: VaultStatus.Saved };
+    },
+
+    async removePassphrase() {
+      if (rawPassphraseEnv === null) {
+        parsedPassphraseWrap = null;
+        activePassphraseKey = null;
+        activePassphraseContext = null;
+        return { status: VaultStatus.Saved };
+      }
+      const status = await savePassphraseEnvelope(rawPassphraseEnv, null);
+      if (status !== PinPersistenceStatus.Saved) {
+        return { status: status === PinPersistenceStatus.Fenced ? VaultStatus.Fenced : VaultStatus.Unavailable };
+      }
+      rawPassphraseEnv = null;
+      parsedPassphraseWrap = null;
+      activePassphraseKey = null;
+      activePassphraseContext = null;
+      if (unlockMethod === VaultUnlockMethod.Passphrase) {
+        unlockMethod = activePasskeyKey ? VaultUnlockMethod.Passkey : VaultUnlockMethod.MemoryOnly;
+      }
+      return { status: VaultStatus.Saved };
+    },
+
+    async save(nextRecord) {
+      const normalized = normalizeVaultRecord(nextRecord);
+      const persistStatus = await persistActiveWraps(normalized);
+      if (persistStatus !== VaultStatus.Saved) {
+        return { status: persistStatus, record: null };
+      }
+      unlockedRecord = normalized;
+      if (unlockMethod === VaultUnlockMethod.Locked) {
+        unlockMethod = VaultUnlockMethod.MemoryOnly;
+      }
+      return { status: VaultStatus.Saved, record: structuredClone(normalized) };
+    },
+
+    lock() {
+      unlockedRecord = null;
+      unlockMethod = VaultUnlockMethod.Locked;
+      activePasskeyKey = null;
+      activePasskeyContext = null;
+      activePassphraseKey = null;
+      activePassphraseContext = null;
     },
   };
 }

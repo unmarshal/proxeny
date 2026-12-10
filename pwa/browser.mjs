@@ -12,12 +12,10 @@ import {
   V2_ORIGIN_BOUND_MARKER_KEY,
   V2_STORAGE_FLAG_KEY,
 } from './v2/runtime.mjs';
-import { hexToBytes } from '@noble/hashes/utils.js';
 import { mountBoardController } from './v2/board_ui.mjs';
 import { OnboardingStep } from './v2/onboarding.mjs';
 import { mountOnboardingController } from './v2/onboarding_ui.mjs';
 import { createIndexedDbV2Store } from './v2/storage.mjs';
-import { createIndexedDbVaultKeyring, openVaultRecord, VAULT_ENTRY_PREFIX } from './v2/vault.mjs';
 
 const StatusTone = Object.freeze({
   Standing: 'standing',
@@ -316,25 +314,108 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   let activeMemberTab = 'board';
   const onboardingRoot = byId('onboarding-root');
   const boardRoot = byId('board-root');
+  const messagesRoot = byId('messages-root');
+  const pollsRoot = byId('polls-root');
+  const membershipRoot = byId('membership-root');
   const memberTabsEl = byId('member-tabs');
-  const tabBoardBtn = byId('tab-board');
-  const tabAccountBtn = byId('tab-account');
+  const lockBtnEl = byId('lock-btn');
+  const howItWorksDialog = byId('how-it-works-dialog');
 
-  let board = null;
-  const syncMemberTabs = ({ view } = {}) => {
-    const canShowBoard = view?.step === OnboardingStep.EnrolledReady && Boolean(view?.boardKeyHex);
-    if (memberTabsEl) memberTabsEl.hidden = !canShowBoard;
-    const showingBoard = canShowBoard && activeMemberTab === 'board';
-    if (tabBoardBtn) tabBoardBtn.setAttribute('aria-selected', showingBoard ? 'true' : 'false');
-    if (tabAccountBtn) tabAccountBtn.setAttribute('aria-selected', (!showingBoard && canShowBoard) ? 'true' : 'false');
-    onboarding.setSuppressCard(showingBoard);
-    board?.setActive(showingBoard);
+  const tabButtons = {
+    board: byId('tab-board'),
+    messages: byId('tab-messages'),
+    polls: byId('tab-polls'),
+    membership: byId('tab-membership'),
   };
 
-  const onboarding = mountOnboardingController({
+  function openHowItWorks() {
+    if (howItWorksDialog && typeof howItWorksDialog.showModal === 'function') {
+      if (!howItWorksDialog.open) howItWorksDialog.showModal();
+    }
+  }
+  byId('open-how-it-works')?.addEventListener('click', openHowItWorks);
+  byId('how-it-works-close')?.addEventListener('click', () => howItWorksDialog?.close?.());
+  howItWorksDialog?.addEventListener('click', ev => {
+    if (ev.target === howItWorksDialog) howItWorksDialog.close();
+  });
+
+  function renderComingSoonSection(root, eyebrow, title, description) {
+    if (!root) return;
+    const head = document.createElement('div');
+    head.className = 'view-head';
+    const left = document.createElement('div');
+    const eb = document.createElement('span');
+    eb.className = 'eyebrow';
+    eb.textContent = eyebrow;
+    const h2 = document.createElement('h2');
+    h2.textContent = title;
+    left.append(eb, h2);
+    head.appendChild(left);
+
+    const card = document.createElement('section');
+    card.className = 'card';
+    const body = document.createElement('div');
+    body.className = 'panel-body';
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = description;
+    body.appendChild(hint);
+    card.appendChild(body);
+    root.replaceChildren(head, card);
+  }
+
+  let board = null;
+  let onboarding = null;
+  const syncMemberTabs = ({ view } = {}) => {
+    const canShowTabs = view?.step === OnboardingStep.EnrolledReady && Boolean(view?.boardKeyHex);
+    if (memberTabsEl) memberTabsEl.hidden = !canShowTabs;
+    for (const [key, btn] of Object.entries(tabButtons)) {
+      if (!btn) continue;
+      const selected = canShowTabs && activeMemberTab === key;
+      btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+      btn.tabIndex = selected ? 0 : -1;
+    }
+    const showingBoard = canShowTabs && activeMemberTab === 'board';
+    const showingMessages = canShowTabs && activeMemberTab === 'messages';
+    const showingPolls = canShowTabs && activeMemberTab === 'polls';
+    const showingMembership = canShowTabs && activeMemberTab === 'membership';
+
+    onboarding?.setActivePanels({
+      suppressOnboardingCard: canShowTabs,
+      membershipVisible: showingMembership,
+    });
+    board?.setActive(showingBoard);
+    if (messagesRoot) {
+      messagesRoot.hidden = !showingMessages;
+      if (showingMessages) {
+        renderComingSoonSection(
+          messagesRoot,
+          '02 / Between two members',
+          'Messages',
+          'End-to-end encrypted direct messaging & contact exchange is coming next in Phase 4.',
+        );
+      }
+    }
+    if (pollsRoot) {
+      pollsRoot.hidden = !showingPolls;
+      if (showingPolls) {
+        renderComingSoonSection(
+          pollsRoot,
+          '03 / One vote per member',
+          'Polls',
+          'Anonymous one-vote-per-member polls with verified PollSeal tallies are coming next in Phase 3.',
+        );
+      }
+    }
+  };
+
+  onboarding = mountOnboardingController({
     rootEl: onboardingRoot,
+    membershipRootEl: membershipRoot,
     handleEl: byId('telemetry-handle'),
+    lockBtnEl,
     getRuntime: () => v2Runtime,
+    onOpenHowItWorks: openHowItWorks,
     onStateChange: syncMemberTabs,
   });
 
@@ -347,13 +428,17 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     },
   });
 
-  tabBoardBtn?.addEventListener('click', () => {
+  for (const [key, btn] of Object.entries(tabButtons)) {
+    btn?.addEventListener('click', () => {
+      activeMemberTab = key;
+      syncMemberTabs({ view: onboarding.getContext().view });
+    });
+  }
+
+  lockBtnEl?.addEventListener('click', () => {
     activeMemberTab = 'board';
-    syncMemberTabs({ view: onboarding.getContext().view });
-  });
-  tabAccountBtn?.addEventListener('click', () => {
-    activeMemberTab = 'account';
-    syncMemberTabs({ view: onboarding.getContext().view });
+    board.setActive(false);
+    onboarding.lock();
   });
 
   function renderBootVerifyCard(progress = { phase: 'wasm', completed: 0, total: 0 }, heading = 'Verifying community state') {
@@ -441,27 +526,9 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     onboardingRoot.replaceChildren(card);
   }
 
-  // Read-only vault lookup so returning members immediately use their epoch read-token
-  // (zero BlobFetch PoW on reload or "Use here" tab handoff).
-  let bootKeyringPromise = null;
-  async function resolveBoardKeyForSync(epoch) {
-    const cached = onboarding.getBoardKeyBytes?.(epoch);
-    if (cached) return cached;
-    const depId = loaded.raw?.deploymentId;
-    if (!depId || !v2Store?.readOriginBinding) return null;
-    try {
-      const rawEnvelope = await v2Store.readOriginBinding(VAULT_ENTRY_PREFIX + depId);
-      if (!rawEnvelope) return null;
-      if (!bootKeyringPromise) bootKeyringPromise = createIndexedDbVaultKeyring();
-      const keyring = await bootKeyringPromise;
-      const key = await keyring.readKey(depId);
-      if (!key) return null;
-      const record = await openVaultRecord({ rawEnvelope, deploymentId: depId, key });
-      const hex = record?.boardKeys?.[String(epoch)] ?? null;
-      return hex ? hexToBytes(hex) : null;
-    } catch {
-      return null;
-    }
+  // While unlocked, supply the member's epoch board key so subsequent syncs use read-token (zero PoW).
+  function resolveBoardKeyForSync(epoch) {
+    return onboarding.getBoardKeyBytes?.(epoch) ?? null;
   }
 
   let verifyHeading = 'Verifying community state';

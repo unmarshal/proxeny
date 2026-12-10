@@ -13,11 +13,27 @@ import {
 } from '../../pwa/v2/onboarding.mjs';
 import { ClaimSlotStatus, emptyRolloverProgress, JoinStatus, MAX_PENDING_CLAIM_RETRIES } from '../../pwa/v2/rollover.mjs';
 import { createMemoryBlobCache, wrapTransportWithBlobCache } from '../../pwa/v2/blob_cache.mjs';
+import {
+  classifyPasskeyFailure,
+  detectInAppBrowser,
+  generateRandomHandle,
+  InAppBrowserKind,
+  inspectPrfExtensionResult,
+  parsePasskeyWrap,
+  parsePassphraseWrap,
+  PasskeyFailureKind,
+  PasskeyPrfState,
+  unwrapPayloadWithPassphrase,
+  unwrapPayloadWithPrf,
+  wrapPayloadWithPassphrase,
+  wrapPayloadWithPrf,
+} from '../../pwa/v2/passkey.mjs';
 import { createDefaultBlobCredential } from '../../pwa/v2/runtime.mjs';
 import { createMemoryV2Store, PinPersistenceStatus } from '../../pwa/v2/storage.mjs';
 import {
   createMemberVault,
   createMemoryVaultKeyring,
+  createProtectedMemberVault,
   deriveMemberIdentity,
   encodeInviteBundleFragment,
   generateRecoveryMnemonic,
@@ -27,7 +43,10 @@ import {
   parseRecoveryMnemonic,
   sealVaultRecord,
   VAULT_ENTRY_PREFIX,
+  VAULT_PASSKEY_PREFIX,
+  VAULT_PASSPHRASE_PREFIX,
   VaultStatus,
+  VaultUnlockMethod,
 } from '../../pwa/v2/vault.mjs';
 import { d, e, inputs } from './fixtures.mjs';
 
@@ -453,4 +472,166 @@ test('verified blob cache rejects tampered cached bytes and createDefaultBlobCre
   assert.equal(tokenCred.kind, 'read-token');
   assert.deepEqual(tokenCred.token, v.deriveReadToken(bk, d, e));
   assert.equal(powParamsCalled, 0);
+});
+
+test('passkey PRF wrap, PBKDF2-600k passphrase wrap, protected vault lock/fencing, and in-app webview helpers fail closed', async () => {
+  const origin = 'proxeny.example/test';
+  const payload = new TextEncoder().encode(JSON.stringify({ entropyHex: inputs.entropy }));
+  const prfOutput = new Uint8Array(32).fill(7);
+  const prfSalt = new Uint8Array(32).fill(3);
+  const credIdHex = 'ab'.repeat(16);
+
+  // 1. WebAuthn PRF wrapping roundtrip + cross-origin/cross-deployment/tamper rejections.
+  const wrappedPrf = await wrapPayloadWithPrf({
+    payloadBytes: payload,
+    prfOutput,
+    deploymentId: d,
+    origin,
+    credentialIdHex: credIdHex,
+    prfSalt,
+  });
+  assert.ok(parsePasskeyWrap(wrappedPrf.record));
+  const unwrappedPrf = await unwrapPayloadWithPrf({
+    record: wrappedPrf.record,
+    prfOutput,
+    deploymentId: d,
+    origin,
+  });
+  assert.deepEqual(unwrappedPrf.payloadBytes, payload);
+
+  await assert.rejects(() => unwrapPayloadWithPrf({
+    record: wrappedPrf.record,
+    prfOutput,
+    deploymentId: 'other-deployment',
+    origin,
+  }));
+  await assert.rejects(() => unwrapPayloadWithPrf({
+    record: wrappedPrf.record,
+    prfOutput,
+    deploymentId: d,
+    origin: 'other.example/origin',
+  }));
+  await assert.rejects(() => unwrapPayloadWithPrf({
+    record: wrappedPrf.record,
+    prfOutput: new Uint8Array(32).fill(8),
+    deploymentId: d,
+    origin,
+  }));
+  assert.equal(parsePasskeyWrap({ ...wrappedPrf.record, v: 2 }), null);
+
+  // 2. PBKDF2-600k passphrase wrap roundtrip + short/wrong-passphrase/low-iteration rejections.
+  await assert.rejects(() => wrapPayloadWithPassphrase({
+    payloadBytes: payload,
+    passphrase: 'short',
+    deploymentId: d,
+    origin,
+  }), /at least 8 characters/);
+
+  const wrappedPass = await wrapPayloadWithPassphrase({
+    payloadBytes: payload,
+    passphrase: 'correct-horse-battery',
+    deploymentId: d,
+    origin,
+  });
+  assert.equal(wrappedPass.record.iterations, 600_000);
+  assert.equal(parsePassphraseWrap({ ...wrappedPass.record, iterations: 1000 }), null);
+
+  const unwrappedPass = await unwrapPayloadWithPassphrase({
+    record: wrappedPass.record,
+    passphrase: 'correct-horse-battery',
+    deploymentId: d,
+    origin,
+  });
+  assert.deepEqual(unwrappedPass.payloadBytes, payload);
+
+  await assert.rejects(() => unwrapPayloadWithPassphrase({
+    record: wrappedPass.record,
+    passphrase: 'wrong-passphrase-123',
+    deploymentId: d,
+    origin,
+  }));
+  await assert.rejects(() => unwrapPayloadWithPassphrase({
+    record: wrappedPass.record,
+    passphrase: 'correct-horse-battery',
+    deploymentId: d,
+    origin: 'evil.example/origin',
+  }));
+
+  // 3. Protected member vault: locked by default, passphrase unlock, live update persistence, lock clears secrets, ownerEpoch fencing.
+  const store = createMemoryV2Store();
+  const ep1 = (await store.advanceOwnerEpoch()).ownerEpoch;
+  const mockConfig = { deploymentId: d, communityName: 'Test', anchor: { origin } };
+  const makeVault = ownerEpoch => createProtectedMemberVault({
+    config: mockConfig,
+    readPasskeyEnvelope: () => store.readOriginBinding(VAULT_PASSKEY_PREFIX + d),
+    savePasskeyEnvelope: (prev, next) => store.saveOriginBinding(VAULT_PASSKEY_PREFIX + d, prev, next, { expectedOwnerEpoch: ownerEpoch }),
+    readPassphraseEnvelope: () => store.readOriginBinding(VAULT_PASSPHRASE_PREFIX + d),
+    savePassphraseEnvelope: (prev, next) => store.saveOriginBinding(VAULT_PASSPHRASE_PREFIX + d, prev, next, { expectedOwnerEpoch: ownerEpoch }),
+    createPasskeyWrapImpl: async ({ payloadBytes }) => wrapPayloadWithPrf({
+      payloadBytes,
+      prfOutput,
+      deploymentId: d,
+      origin,
+      credentialIdHex: credIdHex,
+      prfSalt,
+    }),
+    unlockPasskeyWrapImpl: async ({ record }) => unwrapPayloadWithPrf({
+      record,
+      prfOutput,
+      deploymentId: d,
+      origin,
+    }),
+  });
+
+  const v1 = makeVault(ep1);
+  assert.deepEqual(await v1.inspectSavedMethods(), { hasPasskey: false, hasPassphrase: false });
+  assert.equal(v1.isUnlocked(), false);
+  v1.unlockInMemory({
+    version: 1,
+    entropyHex: inputs.entropy,
+    backedUp: true,
+    boardKeys: { '42': '33'.repeat(32) },
+    handle: 'alice',
+    handleClaimSeq: '9',
+    mutedPks: [],
+  });
+  assert.equal(v1.getUnlockMethod(), VaultUnlockMethod.MemoryOnly);
+  assert.equal((await v1.enablePasskey()).status, VaultStatus.Saved);
+  assert.equal((await v1.enablePassphrase('my-secret-passphrase')).status, VaultStatus.Saved);
+  assert.equal(v1.hasSavedPasskey(), true);
+  assert.equal(v1.hasSavedPassphrase(), true);
+
+  // Updating the record while unlocked re-encrypts persisted wraps without re-prompting.
+  const updated = await v1.save({ ...v1.getCached(), handle: 'alice-2' });
+  assert.equal(updated.status, VaultStatus.Saved);
+
+  // Locking clears all in-memory secrets immediately.
+  v1.lock();
+  assert.equal(v1.isUnlocked(), false);
+  assert.equal(v1.getCached(), null);
+  assert.equal(v1.getUnlockMethod(), VaultUnlockMethod.Locked);
+
+  // Fresh instance starts locked, then unlocks cleanly with passkey OR passphrase and sees updated handle!
+  const v2 = makeVault(ep1);
+  assert.deepEqual(await v2.inspectSavedMethods(), { hasPasskey: true, hasPassphrase: true });
+  assert.equal(v2.isUnlocked(), false);
+  await assert.rejects(() => v2.unlockWithPassphrase('wrong-passphrase-123'), /Incorrect device passphrase/);
+  const unlockedByPass = await v2.unlockWithPassphrase('my-secret-passphrase');
+  assert.equal(unlockedByPass.handle, 'alice-2');
+  v2.lock();
+  const unlockedByKey = await v2.unlockWithPasskey();
+  assert.equal(unlockedByKey.handle, 'alice-2');
+
+  // Stale ownerEpoch is fenced out on passkey/passphrase writes.
+  await store.advanceOwnerEpoch();
+  assert.equal((await v2.save({ ...v2.getCached(), handle: 'stale' })).status, VaultStatus.Fenced);
+
+  // 4. Pure v1 UX helper checks.
+  assert.equal(inspectPrfExtensionResult({ prf: { results: { first: prfOutput.buffer } } }).state, PasskeyPrfState.OutputReady);
+  assert.equal(inspectPrfExtensionResult({ prf: { enabled: true } }).state, PasskeyPrfState.EnabledNeedsAssertion);
+  assert.equal(inspectPrfExtensionResult({}).state, PasskeyPrfState.Unsupported);
+  assert.equal(detectInAppBrowser({ userAgent: 'Mozilla/5.0 Instagram 300' }), InAppBrowserKind.Instagram);
+  assert.equal(detectInAppBrowser({ userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605 Safari/604.1' }), InAppBrowserKind.None);
+  assert.equal(classifyPasskeyFailure({ errorName: 'NotAllowedError' }).kind, PasskeyFailureKind.Cancelled);
+  assert.match(generateRandomHandle(), /^[a-z]+-[a-z]+-\d{2}$/u);
 });
