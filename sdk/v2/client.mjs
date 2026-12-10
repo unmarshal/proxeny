@@ -102,22 +102,73 @@ export async function createInvite({ transport, deploymentId, epoch, admin, dire
   return { code, codeHash, cert };
 }
 
+export async function createBearerInvite({ transport, deploymentId, epoch, admin, boardKey, validEpochs = 2,
+  code = bytesToHex(random(16)), nonce = random(12) }) {
+  const hash = c.deriveInviteCodeHash(deploymentId, code);
+  const bearerSeed = c.deriveBearerClaimSeed(deploymentId, code);
+  const bearerPkHex = bytesToHex(ed25519.getPublicKey(bearerSeed));
+  const wrapped = await aes('encrypt', c.deriveInviteWrapKey(deploymentId, epoch, code), nonce,
+    c.inviteWrapAad(deploymentId, epoch, wireHex(hash)), bytes(boardKey, 32));
+  const payload = concatBytes(nonce, wrapped);
+  const signature = indexed(admin, ['proxeny-invite-v2', deploymentId, String(epoch), hash, String(validEpochs), c.digest(payload)]);
+  await transport.createInvite({
+    code_hash: hash,
+    e_mint: String(epoch),
+    valid_epochs: Number(unsigned(validEpochs, BigInt(Number.MAX_SAFE_INTEGER))),
+    wrapped_board_key: bytesToHex(payload),
+    signature,
+  });
+  const adminSig = sign(admin.ed25519, c.bearerCertPreimage(deploymentId, hash, bearerPkHex, epoch, validEpochs));
+  const cert = {
+    admit_kind: String(AdmitKind.BearerInvite),
+    code_hash_or_zero: hash,
+    e_mint: String(epoch),
+    valid_epochs: String(validEpochs),
+    admin_pk: bytesToHex(ed25519.getPublicKey(admin.ed25519)),
+    admin_sig: adminSig,
+    bearer_pk: bearerPkHex,
+  };
+  return { code, codeHash: hash, cert };
+}
+
 export async function claimInviteAndAck({ transport, state, epoch, code, cert, entropy, expectedDirectoryId }) {
   const d = state.deploymentId;
   const hash = c.deriveInviteCodeHash(d, code);
-  wireFields(cert, 'admit_kind', 'code_hash_or_zero', 'directory_id_hash', 'e_mint', 'valid_epochs', 'admin_pk', 'admin_sig');
-  if (cert.code_hash_or_zero !== hash) throw new Error('Certificate binds a different invite');
   const directoryId = expectedDirectoryId ?? c.deriveDirectoryId(c.deploymentHash(d), c.deriveRootSecretS(entropy, d));
-  if (cert.directory_id_hash !== String(directoryId)) throw new Error('Certificate binds a different directory ID');
-  const response = await transport.claimInvite(epoch, { code_hash: hash, cert });
-  if (response.e_mint !== cert.e_mint) throw new Error('Incorrect invite mint epoch');
+  let wireCert;
+  if (String(cert?.admit_kind) === String(AdmitKind.BearerInvite)) {
+    wireFields(cert, 'admit_kind', 'code_hash_or_zero', 'e_mint', 'valid_epochs', 'admin_pk', 'admin_sig', 'bearer_pk');
+    if (cert.code_hash_or_zero !== hash) throw new Error('Certificate binds a different invite');
+    const bearerSeed = c.deriveBearerClaimSeed(d, code);
+    const derivedBearerPk = bytesToHex(ed25519.getPublicKey(bearerSeed));
+    if (cert.bearer_pk !== derivedBearerPk) throw new Error('Bearer invite key does not match code');
+    const bearerSig = sign(bearerSeed, c.bearerClaimSigPreimage(d, hash, directoryId, wireDecimal(cert.e_mint), wireDecimal(cert.valid_epochs)));
+    wireCert = {
+      admit_kind: String(AdmitKind.BearerInvite),
+      code_hash_or_zero: cert.code_hash_or_zero,
+      directory_id_hash: String(directoryId),
+      e_mint: cert.e_mint,
+      valid_epochs: cert.valid_epochs,
+      admin_pk: cert.admin_pk,
+      admin_sig: cert.admin_sig,
+      bearer_pk: cert.bearer_pk,
+      bearer_sig: bearerSig,
+    };
+  } else {
+    wireFields(cert, 'admit_kind', 'code_hash_or_zero', 'directory_id_hash', 'e_mint', 'valid_epochs', 'admin_pk', 'admin_sig');
+    if (cert.code_hash_or_zero !== hash) throw new Error('Certificate binds a different invite');
+    if (cert.directory_id_hash !== String(directoryId)) throw new Error('Certificate binds a different directory ID');
+    wireCert = cert;
+  }
+  const response = await transport.claimInvite(epoch, { code_hash: hash, cert: wireCert });
+  if (response.e_mint !== wireCert.e_mint) throw new Error('Incorrect invite mint epoch');
   const mint = wireDecimal(response.e_mint);
   const raw = wireHex(response.wrapped_board_key, 60);
   const boardKey = await aes('decrypt', c.deriveInviteWrapKey(d, mint, code), raw.slice(0, 12),
     c.inviteWrapAad(d, mint, wireHex(hash)), raw.slice(12));
   // Acknowledge only after authenticating the exact key committed by OpenEpoch.
   checkBoardKey(state, mint, boardKey);
-  await transport.ackInvite(epoch, { code_hash: hash, directory_id_hash: cert.directory_id_hash, cert_digest: c.hashValue(cert) });
+  await transport.ackInvite(epoch, { code_hash: hash, directory_id_hash: wireCert.directory_id_hash, cert_digest: c.hashValue(wireCert) });
   return { boardKey, mintEpoch: mint };
 }
 

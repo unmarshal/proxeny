@@ -846,7 +846,7 @@ mod tests {
         invalid_sum[9..17].copy_from_slice(&0x0102_0304_0506_0709_u64.to_be_bytes());
         assert!(decode_state_leaf(&invalid_sum).is_err());
 
-        for (class, offset, invalid) in [(0, 8, 14), (1, 8, 6), (2, 0, 2), (4, 8, 2)] {
+        for (class, offset, invalid) in [(0, 8, 14), (1, 8, 6), (2, 0, 3), (4, 8, 2)] {
             let mut wire = samples[class].clone();
             wire[HEADER_BYTES + offset] = invalid;
             assert!(decode_state_leaf(&wire).is_err());

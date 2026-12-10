@@ -1945,14 +1945,24 @@ pub struct AdmissionCertPayload {
     pub valid_epochs: u64,
     pub admin_pk: Ed25519PubKeyBytes,
     pub admin_sig: Ed25519SigBytes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_pk: Option<Ed25519PubKeyBytes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_sig: Option<Ed25519SigBytes>,
 }
 }
 
 impl AdmissionCertPayload {
     const fn validate(&self) -> Result<(), Rejection> {
-        match (self.admit_kind, self.code_hash_or_zero) {
-            (AdmitKind::DirectQr, AdmissionCode::DirectQr)
-            | (AdmitKind::InviteClaim, AdmissionCode::Invite(_)) => Ok(()),
+        match (
+            self.admit_kind,
+            self.code_hash_or_zero,
+            self.bearer_pk.is_some(),
+            self.bearer_sig.is_some(),
+        ) {
+            (AdmitKind::DirectQr, AdmissionCode::DirectQr, false, false)
+            | (AdmitKind::InviteClaim, AdmissionCode::Invite(_), false, false)
+            | (AdmitKind::BearerInvite, AdmissionCode::Invite(_), true, true) => Ok(()),
             _ => Err(Rejection::bad("Admission kind and code disagree")),
         }
     }
@@ -1998,6 +2008,36 @@ impl AdmissionCertPayload {
             .any(|a| a.signing.ed25519 == self.admin_pk)
         {
             return Err(Rejection::bad("Inactive admission signer"));
+        }
+        if self.admit_kind == AdmitKind::BearerInvite {
+            let bearer_pk = self
+                .bearer_pk
+                .ok_or(Rejection::bad("Missing bearer invite key"))?;
+            let bearer_sig = self
+                .bearer_sig
+                .ok_or(Rejection::bad("Missing bearer invite signature"))?;
+            verify_ed(
+                &self.admin_pk,
+                &crypto::bearer_cert_preimage(
+                    d,
+                    self.code_hash_or_zero.digest(),
+                    &bearer_pk,
+                    self.e_mint,
+                    self.valid_epochs,
+                ),
+                &self.admin_sig,
+            )?;
+            return verify_ed(
+                &bearer_pk,
+                &crypto::bearer_claim_sig_preimage(
+                    d,
+                    self.code_hash_or_zero.digest(),
+                    self.directory_id_hash,
+                    self.e_mint,
+                    self.valid_epochs,
+                ),
+                &bearer_sig,
+            );
         }
         verify_ed(
             &self.admin_pk,

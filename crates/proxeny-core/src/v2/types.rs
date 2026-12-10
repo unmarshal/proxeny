@@ -296,7 +296,7 @@ macro_rules! wire_enum {
 }
 
 wire_enum!(PersonaSlot, "Invalid persona slot"; Primary = 0, Secondary = 1);
-wire_enum!(AdmitKind, "Invalid admission kind"; InviteClaim = 0, DirectQr = 1);
+wire_enum!(AdmitKind, "Invalid admission kind"; InviteClaim = 0, DirectQr = 1, BearerInvite = 2);
 wire_enum!(AuthorityGovKind, "Invalid authority governance kind";
     SetAdminSet = 0,
     SetModeratorRoster = 1,
@@ -460,7 +460,7 @@ mod tests {
             );
             assert_eq!(
                 AdmitKind::try_from(byte).ok().map(AdmitKind::as_u8),
-                (byte < 2).then_some(byte)
+                (byte < 3).then_some(byte)
             );
             assert_eq!(
                 AuthorityGovKind::try_from(byte)

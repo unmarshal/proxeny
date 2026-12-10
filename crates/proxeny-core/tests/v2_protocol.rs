@@ -567,7 +567,72 @@ fn admission_cert(id: Bn254Scalar, epoch: Epoch, seed: u8) -> AdmissionCertPaylo
             seed,
             &c::admission_cert_preimage(&d(), kind, zero, id, epoch, 2),
         ),
+        bearer_pk: None,
+        bearer_sig: None,
     }
+}
+
+#[test]
+fn bearer_invite_verifies_both_signatures_and_prevents_replay() {
+    let mut r = Replay::new(0);
+    let e42 = e(42);
+    let code = "0123456789abcdef0123456789abcdef";
+    let code_hash = c::derive_invite_code_hash(&d(), code).unwrap();
+    let bearer_seed = c::derive_bearer_claim_seed(&d(), code).unwrap();
+    let bearer_key = SigningKey::from_bytes(&bearer_seed);
+    let bearer_pk = Ed25519PubKeyBytes::from_bytes(bearer_key.verifying_key().to_bytes()).unwrap();
+    let admin_sig = sig(
+        1,
+        &c::bearer_cert_preimage(&d(), *code_hash.as_digest(), &bearer_pk, e42, 2),
+    );
+
+    let make_cert = |dir_num: u64, sign_key: &SigningKey| -> AdmissionCertPayload {
+        let dir_id = Bn254Scalar::from_decimal(&dir_num.to_string()).unwrap();
+        let preimage = c::bearer_claim_sig_preimage(&d(), *code_hash.as_digest(), dir_id, e42, 2);
+        let bsig = Ed25519SigBytes::from_bytes(
+            ed25519_dalek::Signer::sign(sign_key, &raw(&preimage)).to_bytes(),
+        );
+        AdmissionCertPayload {
+            admit_kind: AdmitKind::BearerInvite,
+            code_hash_or_zero: AdmissionCode::Invite(code_hash),
+            directory_id_hash: dir_id,
+            e_mint: e42,
+            valid_epochs: 2,
+            admin_pk: pk(1),
+            admin_sig,
+            bearer_pk: Some(bearer_pk),
+            bearer_sig: Some(bsig),
+        }
+    };
+
+    // Forged bearer_sig (wrong signing key) MUST be rejected.
+    let wrong_key = SigningKey::from_bytes(&[99u8; 32]);
+    let forged = make_cert(701, &wrong_key);
+    rejected(
+        r.append(
+            r.admission_leaf(&forged),
+            LeafEvidence::Admission(&raw(&forged)),
+        ),
+        "Invalid Ed25519 signature",
+    );
+
+    // Valid bearer claim admits directory_id 701.
+    let valid = make_cert(701, &bearer_key);
+    r.append(
+        r.admission_leaf(&valid),
+        LeafEvidence::Admission(&raw(&valid)),
+    )
+    .expect("Valid bearer invite must admit member");
+
+    // Replaying the exact same bearer card for a second directory_id 702 MUST fail closed!
+    let replay = make_cert(702, &bearer_key);
+    rejected(
+        r.append(
+            r.admission_leaf(&replay),
+            LeafEvidence::Admission(&raw(&replay)),
+        ),
+        "Bearer invite already redeemed",
+    );
 }
 
 const fn corrupt(signature: &mut Ed25519SigBytes) {

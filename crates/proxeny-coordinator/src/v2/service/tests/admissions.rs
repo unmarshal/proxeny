@@ -19,6 +19,8 @@ pub(super) fn cert(code: AdmissionCode, dir: &str) -> AdmissionCertPayload {
         valid_epochs: 2,
         admin_pk: pk(1),
         admin_sig: sig(1, &value),
+        bearer_pk: None,
+        bearer_sig: None,
     }
 }
 

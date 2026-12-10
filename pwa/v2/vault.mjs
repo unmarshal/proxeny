@@ -167,14 +167,14 @@ export function parseInviteBundle(input) {
   if (!cert || typeof cert !== 'object' || Array.isArray(cert)) {
     throw new Error('Invite bundle missing admission certificate');
   }
-  if (String(cert.admit_kind) !== String(AdmitKind.InviteClaim)) {
-    throw new Error('Invite certificate must have admit_kind InviteClaim');
+  const admitKindStr = String(cert.admit_kind);
+  const isBearer = admitKindStr === String(AdmitKind.BearerInvite);
+  const isTargeted = admitKindStr === String(AdmitKind.InviteClaim);
+  if (!isTargeted && !isBearer) {
+    throw new Error('Invite certificate must have admit_kind InviteClaim or BearerInvite');
   }
   if (typeof cert.code_hash_or_zero !== 'string' || !HEX_32B_RE.test(cert.code_hash_or_zero)) {
     throw new Error('Invite certificate has invalid code_hash_or_zero');
-  }
-  if (typeof cert.directory_id_hash !== 'string' || !DECIMAL_RE.test(cert.directory_id_hash)) {
-    throw new Error('Invite certificate has invalid directory_id_hash');
   }
   if (typeof cert.e_mint !== 'string' || !DECIMAL_RE.test(cert.e_mint) || BigInt(cert.e_mint) < 1n) {
     throw new Error('Invite certificate has invalid e_mint');
@@ -188,6 +188,26 @@ export function parseInviteBundle(input) {
   }
   if (typeof cert.admin_sig !== 'string' || !HEX_64B_RE.test(cert.admin_sig)) {
     throw new Error('Invite certificate has invalid admin_sig');
+  }
+  if (isBearer) {
+    if (typeof cert.bearer_pk !== 'string' || !HEX_32B_RE.test(cert.bearer_pk)) {
+      throw new Error('Bearer invite certificate has invalid bearer_pk');
+    }
+    return {
+      code,
+      cert: {
+        admit_kind: String(AdmitKind.BearerInvite),
+        code_hash_or_zero: cert.code_hash_or_zero,
+        e_mint: cert.e_mint,
+        valid_epochs: validEpochsStr,
+        admin_pk: cert.admin_pk,
+        admin_sig: cert.admin_sig,
+        bearer_pk: cert.bearer_pk,
+      },
+    };
+  }
+  if (typeof cert.directory_id_hash !== 'string' || !DECIMAL_RE.test(cert.directory_id_hash)) {
+    throw new Error('Invite certificate has invalid directory_id_hash');
   }
   return {
     code,

@@ -463,6 +463,7 @@ pub struct V2ProtocolState {
     slot0_claims_by_epoch: BTreeMap<Epoch, Vec<LogSeq>>,
     pub(super) names: BTreeMap<LogSeq, StoredPersonaName>,
     named_persona_pks: BTreeSet<Ed25519PubKeyBytes>,
+    used_bearer_pks: Arc<BTreeSet<Ed25519PubKeyBytes>>,
     pending_recovery: Option<StoredPendingRecovery>,
     gateway_configs: BTreeMap<LogSeq, GatewayConfigPayload>,
     sealed_polls: BTreeMap<Sha256Digest, PollSealBlob>,
@@ -532,6 +533,7 @@ impl V2ProtocolState {
             slot0_claims_by_epoch: BTreeMap::new(),
             names: BTreeMap::new(),
             named_persona_pks: BTreeSet::new(),
+            used_bearer_pks: Arc::new(BTreeSet::new()),
             pending_recovery: None,
             gateway_configs: BTreeMap::new(),
             sealed_polls: BTreeMap::new(),
@@ -1811,6 +1813,11 @@ impl V2ProtocolState {
         if id.is_zero() || self.directory.contains(&id) {
             return Err(Rejection::bad("Invalid or repeated directory ID"));
         }
+        if let Some(bearer_pk) = cert.bearer_pk
+            && self.used_bearer_pks.contains(&bearer_pk)
+        {
+            return Err(Rejection::bad("Bearer invite already redeemed"));
+        }
         let mut updates = vec![];
         for (&e, state) in self.epochs.range(current..) {
             if state.lifecycle == EpochLifecycle::Superseded || self.revoked(id, e) {
@@ -1824,6 +1831,9 @@ impl V2ProtocolState {
             let state = self.epochs.get_mut(&e).expect("known epoch");
             state.r_roots.insert(root);
             state.admissions = tree;
+        }
+        if let Some(bearer_pk) = cert.bearer_pk {
+            Arc::make_mut(&mut self.used_bearer_pks).insert(bearer_pk);
         }
         self.directory.push(id);
         Ok(())

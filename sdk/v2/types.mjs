@@ -117,7 +117,7 @@ export function deployment(value) {
 
 export const PersonaSlot = Object.freeze({ Primary: 0, Secondary: 1 });
 
-export const AdmitKind = Object.freeze({ InviteClaim: 0, DirectQr: 1 });
+export const AdmitKind = Object.freeze({ InviteClaim: 0, DirectQr: 1, BearerInvite: 2 });
 
 export const AuthorityGovKind = Object.freeze({
   SetAdminSet: 0,

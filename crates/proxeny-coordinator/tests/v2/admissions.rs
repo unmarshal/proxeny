@@ -17,6 +17,8 @@ pub fn cert(g: &GenesisConfig, code: AdmissionCode, num: &str) -> AdmissionCertP
         valid_epochs: 2,
         admin_pk: pk(1),
         admin_sig: sig(1, &msg),
+        bearer_pk: None,
+        bearer_sig: None,
     }
 }
 

@@ -5,6 +5,7 @@ import {
   bootstrapAndSync,
   claimInviteAndAck,
   claimPersona,
+  createBearerInvite,
   createInvite,
   directAdmit,
   fetchDirectAdmit,
@@ -1640,6 +1641,11 @@ export async function bootV2Session({
     createInvite(options) {
       requireReady();
       return createInvite({ transport, deploymentId: config.deploymentId, ...options });
+    },
+
+    createBearerInvite(options) {
+      requireReady();
+      return createBearerInvite({ transport, deploymentId: config.deploymentId, ...options });
     },
 
     directAdmit(options) {

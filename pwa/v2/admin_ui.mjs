@@ -405,7 +405,11 @@ export function mountAdminController({
           }),
         ]),
       ]),
-      el('label', {}, ['Valid terms', validEpochsInput]),
+      el('label', {}, ['Invitation expiry (terms)', validEpochsInput]),
+      el('p', {
+        className: 'hint',
+        textContent: 'How many terms an unclaimed invitation stays redeemable before expiring. Once joined, membership lasts indefinitely.',
+      }),
       el('div', { className: 'actions' }, [
         el('button', {
           id: 'admin-admit-submit',
@@ -468,78 +472,146 @@ export function mountAdminController({
       ]),
     ]);
 
-    // Card 3 (wide): Minted Invitation Cards & CSV/Print export
+    // Card 3 (wide): Issue blank Bearer Invitations (batch QR cards + CSV/Print export)
+    const batchCountInput = el('input', {
+      id: 'admin-batch-count',
+      type: 'number',
+      min: '1',
+      max: '50',
+      value: '5',
+      required: 'true',
+    });
+    const batchExpiryInput = el('input', {
+      id: 'admin-batch-expiry',
+      type: 'number',
+      min: '1',
+      max: '12',
+      value: '2',
+      required: 'true',
+    });
+
+    const batchForm = el('form', {
+      className: 'admin-form-grid',
+      onSubmit: ev => {
+        ev.preventDefault();
+        if (disabled) return;
+        const count = Math.max(1, Math.min(50, Number(batchCountInput.value) || 5));
+        const validEpochs = Math.max(1, Math.min(12, Number(batchExpiryInput.value) || 2));
+        void runBusy(`Issuing ${count} bearer invitation${count === 1 ? '' : 's'}…`, async () => {
+          const batch = [];
+          for (let i = 0; i < count; i += 1) {
+            const invite = await ctx.session.createBearerInvite({
+              epoch: ep,
+              admin: ctx.admin.actor,
+              boardKey: hexToBytes(ctx.boardKeyHex),
+              validEpochs,
+            });
+            const bundle = { code: invite.code, cert: invite.cert };
+            const frag = encodeInviteBundleFragment(bundle);
+            const url = `${window.location.origin}${window.location.pathname}${window.location.search}#invite=${frag}`;
+            batch.push({
+              directoryId: 'bearer',
+              code: invite.code,
+              cert: invite.cert,
+              bundleJson: JSON.stringify(bundle),
+              url,
+            });
+          }
+          mintedInvites = [...batch, ...mintedInvites];
+          statusMessage = `Issued ${batch.length} bearer invitation card${batch.length === 1 ? '' : 's'} (each admits one member).`;
+        });
+      },
+    }, [
+      el('label', {}, ['Number of invitations', batchCountInput]),
+      el('label', {}, ['Invitation expiry (terms)', batchExpiryInput]),
+      el('button', {
+        id: 'admin-issue-batch',
+        type: 'submit',
+        disabled,
+        textContent: 'Issue invitations',
+      }),
+    ]);
+
     const mintedCard = el('section', { className: 'card wide', id: 'admin-invites-card' }, [
       el('div', { className: 'panel-head' }, [
-        el('h3', { textContent: 'Issued invitation cards' }),
+        el('h3', { textContent: 'Invitations and cards' }),
         el('span', { className: 'badge neutral', textContent: `${mintedInvites.length} ready` }),
       ]),
-      el('div', { className: 'panel-body stack' }, mintedInvites.length > 0
-        ? [
-          el('p', {
-            className: 'hint',
-            textContent: 'Invitation codes are shown once and never stored in plaintext on the Coordinator. Copy, print, or download before leaving this page.',
-          }),
-          el('div', { className: 'actions' }, [
-            el('button', {
-              type: 'button',
-              className: 'compact',
-              textContent: 'Print QR sheet',
-              onClick: () => window.print(),
+      el('div', { className: 'panel-body stack' }, [
+        batchForm,
+        el('p', {
+          className: 'hint',
+          textContent: 'Blank bearer invitations can be printed as QR cards or shared as links before knowing who will use them. Each card admits one member indefinitely once redeemed.',
+        }),
+        ...(mintedInvites.length > 0
+          ? [
+            el('p', {
+              className: 'hint',
+              textContent: 'Codes are shown once and never stored in plaintext on the server. Print or download before clearing or leaving this page.',
             }),
-            el('button', {
-              type: 'button',
-              className: 'secondary compact',
-              textContent: 'Download URLs (.txt)',
-              onClick: () => downloadTextFile(
-                `${ctx.config.deploymentId}-invites.txt`,
-                mintedInvites.map(i => i.url).join('\n') + '\n',
-              ),
-            }),
-            el('button', {
-              type: 'button',
-              className: 'secondary compact',
-              textContent: 'Download CSV',
-              onClick: () => downloadTextFile(
-                `${ctx.config.deploymentId}-invites.csv`,
-                formatV2InviteCsv(mintedInvites),
-                'text/csv;charset=utf-8',
-              ),
-            }),
-            el('button', {
-              type: 'button',
-              className: 'ghost compact',
-              textContent: 'Clear cards',
-              onClick: () => {
-                mintedInvites = [];
-                render();
-              },
-            }),
-          ]),
-          el('div', { className: 'qr-cards' }, mintedInvites.map((inv, idx) => el('div', { className: 'qr-card stack' }, [
-            el('span', { className: 'eyebrow', textContent: `Invitation #${idx + 1}` }),
-            buildQrSvgNode(inv.url, 148),
-            el('code', { className: 'wrap', textContent: `Dir: ${inv.directoryId.slice(0, 16)}…` }),
             el('div', { className: 'actions' }, [
               el('button', {
                 type: 'button',
+                className: 'compact',
+                textContent: 'Print QR sheet',
+                onClick: () => window.print(),
+              }),
+              el('button', {
+                type: 'button',
                 className: 'secondary compact',
-                textContent: 'Copy link',
-                onClick: () => void navigator.clipboard?.writeText?.(inv.url).catch(() => {}),
+                textContent: 'Download URLs (.txt)',
+                onClick: () => downloadTextFile(
+                  `${ctx.config.deploymentId}-invites.txt`,
+                  mintedInvites.map(i => i.url).join('\n') + '\n',
+                ),
+              }),
+              el('button', {
+                type: 'button',
+                className: 'secondary compact',
+                textContent: 'Download CSV',
+                onClick: () => downloadTextFile(
+                  `${ctx.config.deploymentId}-invites.csv`,
+                  formatV2InviteCsv(mintedInvites),
+                  'text/csv;charset=utf-8',
+                ),
               }),
               el('button', {
                 type: 'button',
                 className: 'ghost compact',
-                textContent: 'Copy JSON',
-                onClick: () => void navigator.clipboard?.writeText?.(inv.bundleJson).catch(() => {}),
+                textContent: 'Clear cards',
+                onClick: () => {
+                  mintedInvites = [];
+                  render();
+                },
               }),
             ]),
-          ]))),
-        ]
-        : [el('p', {
-          className: 'hint',
-          textContent: 'No invitation cards issued in this session yet. Paste or scan a member’s Directory ID above to mint a signed QR card.',
-        })]),
+            el('div', { className: 'qr-cards' }, mintedInvites.map((inv, idx) => el('div', { className: 'qr-card stack' }, [
+              el('span', { className: 'eyebrow', textContent: `Card #${idx + 1}` }),
+              buildQrSvgNode(inv.url, 148),
+              el('code', {
+                className: 'wrap',
+                textContent: inv.directoryId === 'bearer'
+                  ? `Bearer · ${inv.code.slice(0, 10)}…`
+                  : `Dir: ${inv.directoryId.slice(0, 16)}…`,
+              }),
+              el('div', { className: 'actions' }, [
+                el('button', {
+                  type: 'button',
+                  className: 'secondary compact',
+                  textContent: 'Copy link',
+                  onClick: () => void navigator.clipboard?.writeText?.(inv.url).catch(() => {}),
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'ghost compact',
+                  textContent: 'Copy JSON',
+                  onClick: () => void navigator.clipboard?.writeText?.(inv.bundleJson).catch(() => {}),
+                }),
+              ]),
+            ]))),
+          ]
+          : []),
+      ]),
     ]);
 
     // Card 4: Moderators & Hide by ID

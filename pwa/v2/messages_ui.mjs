@@ -317,7 +317,7 @@ export function mountMessagesController({
               id: 'btn-toggle-ignored',
               type: 'button',
               className: 'ghost compact',
-              textContent: showIgnored ? 'Hide set aside' : `Show set aside (${ignoredCount})`,
+              textContent: showIgnored ? 'Hide archived' : `Show archived (${ignoredCount})`,
               onClick: () => {
                 showIgnored = !showIgnored;
                 render();
@@ -426,7 +426,7 @@ export function mountMessagesController({
               render();
             },
           }, [
-            el('strong', { textContent: conv.ignored ? `${label} (set aside)` : label }),
+            el('strong', { textContent: conv.ignored ? `${label} (archived)` : label }),
             el('small', { textContent: `${conv.lastPreview.slice(0, 60)}${conv.lastCreatedAt ? ` · ${formatTimestamp(conv.lastCreatedAt)}` : ''}` }),
           ]),
         ]);
@@ -519,8 +519,8 @@ export function mountMessagesController({
             type: 'button',
             className: 'ghost compact',
             disabled,
-            textContent: isIgnored ? 'Restore' : 'Set aside',
-            onClick: () => void runBusy('Updating conversation…', () => onToggleIgnoredPeer(peerPk, !isIgnored)),
+            textContent: isIgnored ? 'Unarchive' : 'Archive',
+            onClick: () => void runBusy(isIgnored ? 'Unarchiving conversation…' : 'Archiving conversation…', () => onToggleIgnoredPeer(peerPk, !isIgnored)),
           }),
         ]),
       ]);

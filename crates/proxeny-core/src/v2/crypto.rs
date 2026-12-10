@@ -476,6 +476,56 @@ pub fn admission_cert_preimage(
     ])
 }
 
+/// Derives the Ed25519 bearer claim key seed from a 32-hex invite code.
+/// Domain-separated from `derive_invite_wrap_key` so revealing the bearer public key
+/// and claim signature leaks nothing about the board-key wrap key.
+///
+/// # Errors
+/// Rejects malformed invite codes.
+pub fn derive_bearer_claim_seed(d: &DeploymentId, code: &str) -> Result<[u8; 32], Rejection> {
+    derive_key(
+        invite_code(code)?.as_bytes(),
+        &json!(["proxeny-bearer-claim-key-v2", d.as_str()]),
+    )
+}
+
+#[must_use]
+pub fn bearer_cert_preimage(
+    d: &DeploymentId,
+    code_hash: Sha256Digest,
+    bearer_pk: &Ed25519PubKeyBytes,
+    e_mint: Epoch,
+    valid_epochs: u64,
+) -> Value {
+    json!([
+        "proxeny-bearer-admit-v2",
+        d.as_str(),
+        AdmitKind::BearerInvite.as_u8().to_string(),
+        code_hash.to_hex(),
+        bearer_pk.to_hex(),
+        e_mint.get().to_string(),
+        valid_epochs.to_string()
+    ])
+}
+
+#[must_use]
+pub fn bearer_claim_sig_preimage(
+    d: &DeploymentId,
+    code_hash: Sha256Digest,
+    directory_id: Bn254Scalar,
+    e_mint: Epoch,
+    valid_epochs: u64,
+) -> Value {
+    json!([
+        "proxeny-bearer-claim-sig-v2",
+        d.as_str(),
+        code_hash.to_hex(),
+        directory_id.to_decimal(),
+        e_mint.get().to_string(),
+        valid_epochs.to_string()
+    ])
+}
+
 #[must_use]
 #[expect(
     clippy::too_many_arguments,

@@ -4,7 +4,7 @@ import { bytesToNumberBE } from '@noble/curves/utils.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256, sha512 } from '@noble/hashes/sha2.js';
-import { bytesToHex, concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js';
 import { poseidon2, poseidon3, poseidon4, poseidon5 } from 'poseidon-lite';
 import { isValidV2Ed25519PubKey } from './ed25519.mjs';
@@ -81,6 +81,33 @@ export function deriveInviteCodeHash(d, code) {
 
 export function deriveInviteWrapKey(d, eMint, code) {
   return deriveHkdf(utf8ToBytes(inviteCode(code)), epochInfo('proxeny-invite-wrap-v2', d, eMint), 32);
+}
+
+export function deriveBearerClaimSeed(d, code) {
+  return deriveHkdf(utf8ToBytes(inviteCode(code)), ['proxeny-bearer-claim-key-v2', d], 32);
+}
+
+export function bearerCertPreimage(d, codeHashHex, bearerPkHex, eMint, validEpochs) {
+  return preimage(
+    'proxeny-bearer-admit-v2',
+    d,
+    String(AdmitKind.BearerInvite),
+    digestHex(typeof codeHashHex === 'string' ? hexToBytes(codeHashHex) : codeHashHex),
+    digestHex(typeof bearerPkHex === 'string' ? hexToBytes(bearerPkHex) : bearerPkHex),
+    String(epoch(eMint)),
+    seqStr(validEpochs),
+  );
+}
+
+export function bearerClaimSigPreimage(d, codeHashHex, directoryId, eMint, validEpochs) {
+  return preimage(
+    'proxeny-bearer-claim-sig-v2',
+    d,
+    digestHex(typeof codeHashHex === 'string' ? hexToBytes(codeHashHex) : codeHashHex),
+    scalarStr(directoryId),
+    String(epoch(eMint)),
+    seqStr(validEpochs),
+  );
 }
 
 export function inviteWrapAad(d, eMint, codeHash) {

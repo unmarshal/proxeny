@@ -162,6 +162,8 @@ export function mountOnboardingController({
   let wrapRecoverInFlight = null;
   let adminKeyAttemptedKey = null;
   let adminKeyInFlight = null;
+  let autoRedeemAttemptedInvite = null;
+  let autoRedeemInFlight = null;
   let suppressCard = false;
   let showMembershipTab = false;
   let membershipMessage = null;
@@ -760,6 +762,45 @@ export function mountOnboardingController({
       }
     } else {
       stopSealPoll();
+    }
+
+    if (
+      view.step === OnboardingStep.AwaitAdmission
+      && !quickUnlockPending
+      && !view.boardKeyHex
+      && draftInvite
+      && !busyMessage
+      && !autoRedeemInFlight
+      && autoRedeemAttemptedInvite !== draftInvite
+    ) {
+      let parsedPending = null;
+      try { parsedPending = parseInviteBundle(draftInvite); } catch { parsedPending = null; }
+      if (parsedPending) {
+        autoRedeemAttemptedInvite = draftInvite;
+        autoRedeemInFlight = runBusy('Redeeming invitation & verifying community key…', async () => {
+          const entropy = hexToBytes(vaultRecord.entropyHex);
+          const { boardKey, mintEpoch } = await session.claimInviteAndAck({
+            epoch: BigInt(view.targetEpoch),
+            code: parsedPending.code,
+            cert: parsedPending.cert,
+            entropy,
+            expectedDirectoryId: BigInt(view.identity.directoryId),
+          });
+          const nextBoardKeys = {
+            ...vaultRecord.boardKeys,
+            [String(mintEpoch)]: bytesToHex(boardKey),
+            [view.targetEpoch]: bytesToHex(boardKey),
+          };
+          const saved = await activeVault.save({ ...vaultRecord, boardKeys: nextBoardKeys });
+          if (saved.status !== VaultStatus.Saved) {
+            throw new Error(`Could not persist community key (${saved.status})`);
+          }
+          draftInvite = '';
+          await runtime.sync();
+        }).finally(() => {
+          autoRedeemInFlight = null;
+        });
+      }
     }
 
     if (

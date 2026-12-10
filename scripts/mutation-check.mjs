@@ -1704,9 +1704,9 @@ const MUTANTS = [
     id: 'VA04',
     file: 'pwa/v2/vault.mjs',
     suite: 'tests/v2/onboarding.mjs',
-    target: "  if (String(cert.admit_kind) !== String(AdmitKind.InviteClaim)) {\n    throw new Error('Invite certificate must have admit_kind InviteClaim');\n  }",
+    target: "  if (!isTargeted && !isBearer) {\n    throw new Error('Invite certificate must have admit_kind InviteClaim or BearerInvite');\n  }",
     replacement: '  if (false) {}',
-    description: 'parseInviteBundle accepts non-InviteClaim admit_kind',
+    description: 'parseInviteBundle accepts non-InviteClaim/BearerInvite admit_kind',
   },
   {
     id: 'VA05',

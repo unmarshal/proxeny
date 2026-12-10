@@ -92,6 +92,27 @@ test('vault mnemonic generation, strict parsing, deterministic member identity, 
   assert.deepEqual(parseInviteBundle(`#invite=${frag}`), validBundle);
   assert.deepEqual(parseInviteBundle(`https://community.example/?v2=1#invite=${frag}&other=1`), validBundle);
 
+  // Blank bearer invite bundle (no directory_id_hash yet, binds bearer_pk).
+  const validBearerBundle = {
+    code: 'fe'.repeat(16),
+    cert: {
+      admit_kind: String(v.AdmitKind.BearerInvite),
+      code_hash_or_zero: 'dc'.repeat(32),
+      e_mint: '42',
+      valid_epochs: '2',
+      admin_pk: '11'.repeat(32),
+      admin_sig: '22'.repeat(64),
+      bearer_pk: '33'.repeat(32),
+    },
+  };
+  assert.deepEqual(parseInviteBundle(validBearerBundle), validBearerBundle);
+  const bearerFrag = encodeInviteBundleFragment(validBearerBundle);
+  assert.deepEqual(parseInviteBundle(`#invite=${bearerFrag}`), validBearerBundle);
+  assert.throws(
+    () => parseInviteBundle({ ...validBearerBundle, cert: { ...validBearerBundle.cert, bearer_pk: 'short' } }),
+    /bearer_pk/,
+  );
+
   for (const [label, bad] of [
     ['empty', '   '],
     ['bad json', '{not-json'],
