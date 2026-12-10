@@ -285,5 +285,23 @@ in
           tlc -workers 1 -metadir "$TMPDIR/tlc" specs/ModerationRoles.tla
           touch "$out"
         '';
+    client-session-spec =
+      pkgs.runCommand "proxeny-client-session-spec"
+        {
+          nativeBuildInputs = [
+            pkgs.tlaplus
+            pkgs.python3
+          ];
+          strictDeps = true;
+          __darwinAllowLocalNetworking = true;
+        }
+        ''
+          mkdir specs
+          cp ${../specs/ClientSession.tla} specs/ClientSession.tla
+          cp ${../specs/ClientSession.cfg} specs/ClientSession.cfg
+          cp ${../specs/check_client_session.py} specs/check_client_session.py
+          TLC_WORKERS=2 TLC_JOBS=2 python3 specs/check_client_session.py
+          touch "$out"
+        '';
   };
 }

@@ -12,12 +12,18 @@ import {
 } from '../../sdk/v2/wasm.mjs';
 import { SessionGate } from './alarm.mjs';
 import {
+  createTabHandoffBus,
+  LockAcquireStatus,
+  ORIGIN_WRITER_LOCK_NAME,
+  tryAcquireOriginWriterLock,
+} from './lock.mjs';
+import {
   bootV2Session,
   ORIGIN_ALARM_KEY,
   ORIGIN_BINDING_KEY,
   ORIGIN_TRANSPORT_POLICY_KEY,
 } from './session.mjs';
-import { createIndexedDbV2Store } from './storage.mjs';
+import { createIndexedDbV2Store, PinPersistenceStatus } from './storage.mjs';
 
 export const V2FeatureGate = Object.freeze({
   Disabled: 'disabled',
@@ -27,6 +33,8 @@ export const V2FeatureGate = Object.freeze({
 export const OriginBootDecision = Object.freeze({
   HaltDowngradeAlarm: 'halt_downgrade_alarm',
   HaltPersistedAlarm: 'halt_persisted_alarm',
+  HaltUnsupportedConfig: 'halt_unsupported_config',
+  HaltStorageUnavailable: 'halt_storage_unavailable',
   V2ConfigOffline: 'v2_config_offline',
   V2Disabled: 'v2_disabled',
   BootV2: 'boot_v2',
@@ -133,11 +141,18 @@ export function evaluateOriginProtocolStickiness({
   if (persistedState?.persistedAlarm) {
     return OriginBootDecision.HaltPersistedAlarm;
   }
+  if (persistedState?.isV2Sticky && persistedState?.storageUnavailable) {
+    return OriginBootDecision.HaltStorageUnavailable;
+  }
   if (configOutcome === ConfigLoadOutcome.TransientError) {
     return OriginBootDecision.V2ConfigOffline;
   }
   if (detectedVersion !== ProtocolVersion.V2) {
-    return OriginBootDecision.HaltDowngradeAlarm;
+    // Only a previously v2-bound origin treats a non-v2 config as a persisted compromise downgrade;
+    // a fresh origin halts fail-closed without permanently bricking storage.
+    return persistedState?.isV2Sticky
+      ? OriginBootDecision.HaltDowngradeAlarm
+      : OriginBootDecision.HaltUnsupportedConfig;
   }
   if (featureGate !== V2FeatureGate.Enabled) {
     return OriginBootDecision.V2Disabled;
@@ -149,12 +164,21 @@ export function evaluateOriginProtocolStickiness({
 export function formatV2PostureStatus(posture) {
   const topBanner = posture?.banners?.[0] ?? null;
   switch (posture?.gate) {
+    case SessionGate.Parked:
+      return {
+        badgeText: 'Active in another tab',
+        tone: 'neutral',
+        bannerText: topBanner?.message ?? 'This community is open in another tab. Click "Use here" to switch.',
+        isError: false,
+        showTakeOver: true,
+      };
     case SessionGate.Ready:
       return {
         badgeText: 'v2 Verified',
         tone: 'standing',
         bannerText: topBanner?.message ?? '',
         isError: false,
+        showTakeOver: false,
       };
     case SessionGate.NotSynced:
       return {
@@ -162,6 +186,7 @@ export function formatV2PostureStatus(posture) {
         tone: 'neutral',
         bannerText: topBanner?.message ?? 'Unable to reach coordinator to sync v2 state log.',
         isError: false,
+        showTakeOver: false,
       };
     case SessionGate.HaltedCompromise:
       return {
@@ -169,6 +194,7 @@ export function formatV2PostureStatus(posture) {
         tone: 'alarm',
         bannerText: topBanner?.message ?? 'Coordinator compromise detected. Session halted.',
         isError: true,
+        showTakeOver: false,
       };
     case SessionGate.HaltedRuntimeFault:
       return {
@@ -176,6 +202,7 @@ export function formatV2PostureStatus(posture) {
         tone: 'neutral',
         bannerText: topBanner?.message ?? 'Local WebAssembly runtime fault. Reload to retry.',
         isError: true,
+        showTakeOver: false,
       };
     case SessionGate.HaltedPinUnavailable:
     case SessionGate.HaltedTransportPolicy:
@@ -185,6 +212,7 @@ export function formatV2PostureStatus(posture) {
         tone: 'alarm',
         bannerText: topBanner?.message ?? `Session halted (${posture.gate}).`,
         isError: true,
+        showTakeOver: false,
       };
     default:
       return {
@@ -192,6 +220,7 @@ export function formatV2PostureStatus(posture) {
         tone: 'neutral',
         bannerText: topBanner?.message ?? '',
         isError: false,
+        showTakeOver: false,
       };
   }
 }
@@ -264,7 +293,17 @@ export async function persistOriginDowngradeAlarm({
   };
   if (store) {
     const prevRaw = await store.readAlarm(ORIGIN_ALARM_KEY);
-    await store.saveAlarm(ORIGIN_ALARM_KEY, prevRaw, JSON.stringify(alarmRecord));
+    if (typeof store.advanceOwnerEpoch === 'function') {
+      const adv = await store.advanceOwnerEpoch();
+      if (adv.status === PinPersistenceStatus.Saved) {
+        await store.saveAlarm(
+          ORIGIN_ALARM_KEY,
+          prevRaw,
+          JSON.stringify(alarmRecord),
+          { expectedOwnerEpoch: adv.ownerEpoch },
+        );
+      }
+    }
   }
   alarmBus?.broadcastAlarm(alarmRecord);
   return alarmRecord;
@@ -274,6 +313,7 @@ export function createTimeoutFetch(
   fetchFn = (...args) => globalThis.fetch(...args),
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   label = 'Coordinator request',
+  tenureSignal = null,
 ) {
   if (typeof fetchFn !== 'function') {
     throw new TypeError('fetch implementation is required');
@@ -288,6 +328,14 @@ export function createTimeoutFetch(
     const controller = new AbortController();
     const externalSignal = init?.signal;
     const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    const onTenureAbort = () => controller.abort(tenureSignal?.reason);
+    if (tenureSignal) {
+      if (tenureSignal.aborted) {
+        controller.abort(tenureSignal.reason);
+      } else {
+        tenureSignal.addEventListener('abort', onTenureAbort, { once: true });
+      }
+    }
     if (externalSignal) {
       if (externalSignal.aborted) {
         controller.abort(externalSignal.reason);
@@ -311,6 +359,7 @@ export function createTimeoutFetch(
     } finally {
       globalThis.clearTimeout(timer);
       externalSignal?.removeEventListener?.('abort', onExternalAbort);
+      tenureSignal?.removeEventListener?.('abort', onTenureAbort);
     }
   };
 }
@@ -337,12 +386,12 @@ export function createCrossTabAlarmBus({
   if (typeof BroadcastChannelCtor === 'function') {
     try {
       channel = new BroadcastChannelCtor(channelName);
-      channel.unref?.();
       channel.addEventListener?.('message', event => {
         if (event?.data?.type === 'proxeny-v2-alarm') {
           deliver(event.data.alarm);
         }
       });
+      channel.unref?.();
     } catch {
       channel = null;
     }
@@ -662,6 +711,8 @@ export async function bootV2BrowserRuntime({
   unloadTarget = globalThis.window ?? null,
   BroadcastChannelCtor = globalThis.BroadcastChannel ?? null,
   storageTarget = globalThis.localStorage ?? null,
+  lockManager = globalThis.navigator?.locks ?? null,
+  lockName = ORIGIN_WRITER_LOCK_NAME,
   setIntervalFn = (fn, ms) => globalThis.setInterval(fn, ms),
   clearIntervalFn = id => globalThis.clearInterval(id),
   onPosture = () => {},
@@ -680,6 +731,7 @@ export async function bootV2BrowserRuntime({
       alarmBus: null,
       getPosture: () => null,
       sync: async () => null,
+      takeOver: async () => null,
       dispose: () => {},
     };
   }
@@ -687,155 +739,564 @@ export async function bootV2BrowserRuntime({
   let session = null;
   let heartbeat = null;
   let periodicSync = null;
+  let wasm = null;
+  let config = null;
+  let activeStore = null;
+  let currentLock = null;
+  let tenureAbortController = null;
+  let activating = false;
+  let bootYieldRequested = false;
+  let lockUnavailable = false;
   let pendingExternalAlarm = null;
+  let parkedPosture = null;
   let disposed = false;
+  let yieldWaiters = [];
+  let onDeferredSignal = null;
 
-  // Subscribe to cross-tab alarms BEFORE loading WASM or booting the session so alarms
-  // broadcast while this tab is still booting are queued and applied instead of dropped.
+  function makeParkedPosture() {
+    return {
+      gate: SessionGate.Parked,
+      banners: [{
+        kind: 'parked_other_tab',
+        severity: 'info',
+        message: 'This community is open in another tab. Close the other tab or click "Use here" to switch.',
+      }],
+      alarmEvidence: null,
+      lastVerifiedAt: null,
+    };
+  }
+
+  function makeLockUnavailablePosture() {
+    return {
+      gate: SessionGate.HaltedPinUnavailable,
+      banners: [{
+        kind: 'lock_unavailable',
+        severity: 'error',
+        message: 'Web Locks API is unavailable in this browser context. Session halted to prevent multi-tab corruption.',
+      }],
+      alarmEvidence: null,
+      lastVerifiedAt: null,
+    };
+  }
+
+  function makeStorageUnavailablePosture() {
+    return {
+      gate: SessionGate.HaltedPinUnavailable,
+      banners: [{
+        kind: 'storage_unavailable',
+        severity: 'error',
+        message: 'Strict durable storage is unavailable in this browser context. Session halted to prevent rollback.',
+      }],
+      alarmEvidence: null,
+      lastVerifiedAt: null,
+    };
+  }
+
+  function makeExternalAlarmPosture(alarmRecord) {
+    return {
+      gate: SessionGate.HaltedCompromise,
+      banners: [{
+        kind: 'compromise_alarm',
+        severity: 'compromise',
+        alarmKind: alarmRecord.kind,
+        message: alarmRecord.message || `Integrity violation detected (${alarmRecord.kind}). Session halted.`,
+      }],
+      alarmEvidence: structuredClone(alarmRecord),
+      lastVerifiedAt: null,
+    };
+  }
+
+  function abortTenure() {
+    const controller = tenureAbortController;
+    tenureAbortController = null;
+    if (controller && !controller.signal.aborted) {
+      const abortErr = new Error('Session tenure ended');
+      abortErr.name = 'AbortError';
+      controller.abort(abortErr);
+    }
+  }
+
+  function stopBackgroundTimers() {
+    heartbeat?.stop();
+    heartbeat = null;
+    periodicSync?.stop();
+    periodicSync = null;
+  }
+
+  function releaseCurrentLock({ announce = false } = {}) {
+    stopBackgroundTimers();
+    abortTenure();
+    const lock = currentLock;
+    currentLock = null;
+    if (lock && !lock.isReleased()) {
+      Promise.resolve(lock.release()).finally(() => {
+        if (announce) {
+          handoffBus.announceYielded();
+        }
+      });
+    }
+  }
+
+  function parkUnlessCompromised() {
+    if (pendingExternalAlarm !== null) {
+      const alarm = pendingExternalAlarm;
+      pendingExternalAlarm = null;
+      parkedPosture = makeExternalAlarmPosture(alarm);
+      return parkedPosture;
+    }
+    if (parkedPosture?.gate === SessionGate.HaltedCompromise) {
+      return parkedPosture;
+    }
+    parkedPosture = makeParkedPosture();
+    return parkedPosture;
+  }
+
+  function handleLockStolen() {
+    stopBackgroundTimers();
+    abortTenure();
+    currentLock = null;
+    if (session) {
+      const next = session.markFencedOut();
+      if (next.gate === SessionGate.Parked) {
+        session.dispose();
+        session = null;
+        const finalPosture = parkUnlessCompromised();
+        if (!disposed) onPosture(structuredClone(finalPosture), null);
+        return;
+      }
+      if (!disposed) onPosture(structuredClone(next), session);
+      return;
+    }
+    if (!disposed) {
+      const finalPosture = parkUnlessCompromised();
+      onPosture(structuredClone(finalPosture), null);
+    }
+  }
+
   const alarmBus = createCrossTabAlarmBus({
     BroadcastChannelCtor,
     storageTarget,
     windowTarget: unloadTarget,
     onAlarm: externalAlarm => {
-      heartbeat?.stop();
-      periodicSync?.stop();
+      stopBackgroundTimers();
+      abortTenure();
       if (session) {
         session.haltFromExternalAlarm(externalAlarm);
       } else {
         pendingExternalAlarm = structuredClone(externalAlarm);
+        parkedPosture = makeExternalAlarmPosture(externalAlarm);
+        if (!disposed) onPosture(structuredClone(parkedPosture), null);
       }
     },
   });
 
-  let wasm;
-  let config;
-  let activeStore;
-  try {
-    const timedFetch = createTimeoutFetch(fetchFn, fetchTimeoutMs, 'Coordinator request');
-    // Load and SHA-256-verify WASM BEFORE parsing raw v2 config (parseV2CommunityConfig validates keys/genesis via WASM).
-    wasm = await loadPinnedBrowserWasm({
-      wasmUrl,
-      bindings,
-      bindingsUrl,
-      expectedSha256: expectedWasmSha256,
-      fetchFn,
-      importBindings,
-      subtle,
-      allowReinit,
-      fetchTimeoutMs,
-    });
-    config = isParsedV2Config(rawConfig) ? rawConfig : parseV2CommunityConfig(rawConfig);
-
-    activeStore = store ?? await createIndexedDbV2Store();
-    const activeTransport = transport ?? createDirectTransport({
-      baseUrl: config.coordinatorUrl,
-      deploymentId: config.deploymentId,
-      fetchImpl: timedFetch,
-    });
-    const effectiveBlobCredential = blobCredential ?? createDefaultBlobCredential({
-      transport: activeTransport,
-      deploymentId: config.deploymentId,
-      fallbackEpoch: BigInt(config.genesis.initial_epoch ?? 1),
-      nowSec,
-    });
-
-    const timedFetchBootstrap = fetchBootstrap ?? (url => timedFetch(url, { cache: 'no-store' }).then(async response => {
-      if (!response.ok) throw new Error(`Static bootstrap fetch failed (${response.status})`);
-      return response.json();
-    }));
-
-    session = await bootV2Session({
-      config,
-      store: activeStore,
-      transport: activeTransport,
-      nowSec: nowSec(),
-      clock: nowSec,
-      sessionId,
-      verifyingKeys,
-      blobCredential: effectiveBlobCredential,
-      bootstrapSth,
-      fetchBootstrap: timedFetchBootstrap,
-      onAlarm: alarmRecord => {
-        heartbeat?.stop();
-        periodicSync?.stop();
-        alarmBus.broadcastAlarm(alarmRecord);
-      },
-      onPostureChange: nextPosture => {
-        if (!disposed && session) {
-          onPosture(nextPosture, session);
+  const handoffBus = createTabHandoffBus({
+    BroadcastChannelCtor,
+    storageTarget,
+    windowTarget: unloadTarget,
+    onYieldRequest: () => {
+      if (disposed) return;
+      if (session) {
+        const yieldedImmediately = session.yieldToOtherTab();
+        if (!yieldedImmediately) {
+          // Active tab is finishing an atomic claim/join POST; tell requester to wait politely before stealing.
+          handoffBus.announceYieldDeferred();
         }
-      },
-    });
-  } catch (bootErr) {
-    alarmBus.close();
-    throw bootErr;
-  }
-
-  if (pendingExternalAlarm !== null) {
-    session.haltFromExternalAlarm(pendingExternalAlarm);
-    pendingExternalAlarm = null;
-  } else if (session.getPosture().gate !== SessionGate.HaltedCompromise) {
-    const lateAlarmRaw = await activeStore.readAlarm(ORIGIN_ALARM_KEY);
-    if (lateAlarmRaw != null) {
-      const parsedLate = JSON.parse(lateAlarmRaw);
-      if (parsedLate && typeof parsedLate === 'object' && typeof parsedLate.kind === 'string') {
-        session.haltFromExternalAlarm(parsedLate);
+      } else if (activating) {
+        // Durable boot-time yield: abort in-flight boot fetch and release lock as soon as activation yields.
+        bootYieldRequested = true;
+        abortTenure();
       }
+    },
+    onYieldDeferred: () => {
+      if (typeof onDeferredSignal === 'function') {
+        onDeferredSignal();
+      }
+    },
+    onYielded: () => {
+      const waiting = yieldWaiters;
+      yieldWaiters = [];
+      for (const resolve of waiting) resolve();
+    },
+  });
+
+  async function activateWithLock(acquiredLock) {
+    activating = true;
+    bootYieldRequested = false;
+    currentLock = acquiredLock;
+    if (parkedPosture?.gate !== SessionGate.HaltedCompromise) {
+      parkedPosture = null;
+    }
+    tenureAbortController = typeof AbortController === 'function' ? new AbortController() : null;
+    const tenureSignal = tenureAbortController?.signal ?? null;
+
+    try {
+      // Open store and advance monotonic ownerEpoch IMMEDIATELY while holding the Web Lock
+      // (before slow WASM network fetches), checking lock ownership right before advancing so a
+      // tab that already lost the lock never bumps ownerEpoch after the stealer.
+      activeStore = store ?? await createIndexedDbV2Store();
+      if (typeof activeStore.advanceOwnerEpoch !== 'function' || typeof activeStore.readOwnerEpoch !== 'function') {
+        parkedPosture = makeStorageUnavailablePosture();
+        releaseCurrentLock({ announce: false });
+        if (!disposed) onPosture(structuredClone(parkedPosture), null);
+        return;
+      }
+      if (disposed || bootYieldRequested || acquiredLock.isReleased() || tenureSignal?.aborted || pendingExternalAlarm !== null) {
+        const finalPosture = parkUnlessCompromised();
+        releaseCurrentLock({ announce: bootYieldRequested && finalPosture.gate === SessionGate.Parked });
+        if (!disposed) onPosture(structuredClone(finalPosture), null);
+        return;
+      }
+      const adv = await activeStore.advanceOwnerEpoch();
+      if (adv.status !== PinPersistenceStatus.Saved) {
+        parkedPosture = makeStorageUnavailablePosture();
+        releaseCurrentLock({ announce: false });
+        if (!disposed) onPosture(structuredClone(parkedPosture), null);
+        return;
+      }
+      const ownerEpoch = adv.ownerEpoch;
+
+      const timedFetch = createTimeoutFetch(fetchFn, fetchTimeoutMs, 'Coordinator request', tenureSignal);
+      // Load and SHA-256-verify WASM BEFORE parsing raw v2 config (parseV2CommunityConfig validates keys/genesis via WASM).
+      try {
+        wasm = await loadPinnedBrowserWasm({
+          wasmUrl,
+          bindings,
+          bindingsUrl,
+          expectedSha256: expectedWasmSha256,
+          fetchFn: (url, init = {}) => timedFetch(url, init),
+          importBindings,
+          subtle,
+          allowReinit,
+          fetchTimeoutMs,
+        });
+      } catch (wasmErr) {
+        // Yield or steal aborting the initial WASM fetch is a clean handoff, NOT an integrity alarm!
+        if (wasmErr?.name === 'AbortError' && (disposed || bootYieldRequested || acquiredLock.isReleased() || tenureSignal?.aborted)) {
+          const finalPosture = parkUnlessCompromised();
+          releaseCurrentLock({ announce: bootYieldRequested && finalPosture.gate === SessionGate.Parked });
+          if (!disposed) onPosture(structuredClone(finalPosture), null);
+          return;
+        }
+        throw wasmErr;
+      }
+
+      if (disposed || bootYieldRequested || acquiredLock.isReleased() || tenureSignal?.aborted || pendingExternalAlarm !== null) {
+        const finalPosture = parkUnlessCompromised();
+        releaseCurrentLock({ announce: bootYieldRequested && finalPosture.gate === SessionGate.Parked });
+        if (!disposed) onPosture(structuredClone(finalPosture), null);
+        return;
+      }
+
+      config = isParsedV2Config(rawConfig) ? rawConfig : parseV2CommunityConfig(rawConfig);
+
+      const activeTransport = transport ?? createDirectTransport({
+        baseUrl: config.coordinatorUrl,
+        deploymentId: config.deploymentId,
+        fetchImpl: timedFetch,
+      });
+      const effectiveBlobCredential = blobCredential ?? createDefaultBlobCredential({
+        transport: activeTransport,
+        deploymentId: config.deploymentId,
+        fallbackEpoch: BigInt(config.genesis.initial_epoch ?? 1),
+        nowSec,
+      });
+
+      const timedFetchBootstrap = fetchBootstrap ?? (url => timedFetch(url, { cache: 'no-store' }).then(async response => {
+        if (!response.ok) throw new Error(`Static bootstrap fetch failed (${response.status})`);
+        return response.json();
+      }));
+
+      session = await bootV2Session({
+        config,
+        store: activeStore,
+        transport: activeTransport,
+        nowSec: nowSec(),
+        clock: nowSec,
+        sessionId,
+        ownerEpoch,
+        signal: tenureSignal,
+        verifyingKeys,
+        blobCredential: effectiveBlobCredential,
+        bootstrapSth,
+        fetchBootstrap: timedFetchBootstrap,
+        onAbortTenure: abortTenure,
+        onAlarm: alarmRecord => {
+          stopBackgroundTimers();
+          alarmBus.broadcastAlarm(alarmRecord);
+        },
+        onPostureChange: nextPosture => {
+          if (!disposed) {
+            onPosture(nextPosture, session);
+          }
+        },
+        onReleaseLock: () => {
+          const wasYielding = session?.getPosture?.()?.gate === SessionGate.Parked;
+          if (wasYielding) {
+            const finalPosture = parkUnlessCompromised();
+            session?.dispose?.();
+            session = null;
+            releaseCurrentLock({ announce: finalPosture.gate === SessionGate.Parked });
+            return;
+          }
+          releaseCurrentLock({ announce: false });
+        },
+      });
+
+      if (pendingExternalAlarm !== null) {
+        const alarm = pendingExternalAlarm;
+        pendingExternalAlarm = null;
+        if (session.getPosture().gate === SessionGate.Parked) {
+          session.dispose();
+          session = null;
+          parkedPosture = makeExternalAlarmPosture(alarm);
+          releaseCurrentLock({ announce: false });
+          if (!disposed) onPosture(structuredClone(parkedPosture), null);
+        } else {
+          session.haltFromExternalAlarm(alarm);
+          releaseCurrentLock({ announce: false });
+          if (!disposed) onPosture(session.getPosture(), session);
+        }
+        return;
+      }
+
+      if (disposed || bootYieldRequested || acquiredLock.isReleased() || tenureSignal?.aborted || session.getPosture().gate === SessionGate.Parked) {
+        const announce = bootYieldRequested;
+        session.dispose();
+        session = null;
+        const finalPosture = parkUnlessCompromised();
+        releaseCurrentLock({ announce: announce && finalPosture.gate === SessionGate.Parked });
+        if (!disposed) onPosture(structuredClone(finalPosture), null);
+        return;
+      }
+
+      if (session.getPosture().gate !== SessionGate.HaltedCompromise) {
+        const lateAlarmRaw = await activeStore.readAlarm(ORIGIN_ALARM_KEY);
+        if (lateAlarmRaw != null) {
+          const parsedLate = JSON.parse(lateAlarmRaw);
+          if (parsedLate && typeof parsedLate === 'object' && typeof parsedLate.kind === 'string') {
+            session.haltFromExternalAlarm(parsedLate);
+          }
+        }
+      }
+
+      if ([SessionGate.Ready, SessionGate.NotSynced].includes(session.getPosture().gate)) {
+        heartbeat = startOpenLeaseHeartbeat({
+          session,
+          intervalMs: heartbeatIntervalMs,
+          nowSec,
+          setIntervalFn,
+          clearIntervalFn,
+          visibilityTarget,
+          focusTarget,
+          onError: onHeartbeatError,
+        });
+
+        periodicSync = startPeriodicSync({
+          session,
+          intervalMs: syncIntervalMs,
+          nowSec,
+          setIntervalFn,
+          clearIntervalFn,
+          visibilityTarget,
+          onPosture: () => {},
+          onError: onSyncError,
+        });
+      } else {
+        releaseCurrentLock({ announce: false });
+      }
+
+      onPosture(session.getPosture(), session);
+    } finally {
+      activating = false;
     }
   }
 
-  heartbeat = startOpenLeaseHeartbeat({
-    session,
-    intervalMs: heartbeatIntervalMs,
-    nowSec,
-    setIntervalFn,
-    clearIntervalFn,
-    visibilityTarget,
-    focusTarget,
-    onError: onHeartbeatError,
-  });
+  function onPageHide(ev) {
+    if (disposed) return;
+    if (ev?.persisted === true) {
+      // Tab is entering bfcache: yield ownership cleanly so another tab can run, without permanently disposing.
+      stopBackgroundTimers();
+      abortTenure();
+      if (session) {
+        session.dispose();
+        session = null;
+      }
+      if (!lockUnavailable && parkedPosture?.gate !== SessionGate.HaltedCompromise) {
+        parkedPosture = makeParkedPosture();
+      }
+      releaseCurrentLock({ announce: true });
+      return;
+    }
+    dispose();
+  }
 
-  periodicSync = startPeriodicSync({
-    session,
-    intervalMs: syncIntervalMs,
-    nowSec,
-    setIntervalFn,
-    clearIntervalFn,
-    visibilityTarget,
-    onPosture: () => {},
-    onError: onSyncError,
-  });
-
-  if (![SessionGate.Ready, SessionGate.NotSynced].includes(session.getPosture().gate)) {
-    heartbeat.stop();
-    periodicSync.stop();
+  function onPageShow(ev) {
+    if (disposed || ev?.persisted !== true || lockUnavailable || session) return;
+    if (parkedPosture?.gate !== SessionGate.Parked) return;
+    void tryAcquireOriginWriterLock({ lockManager, lockName, onStolen: handleLockStolen })
+      .then(attempt => {
+        if (disposed) {
+          attempt.release();
+          return;
+        }
+        if (attempt.acquired) {
+          return activateWithLock(attempt).catch(err => {
+            session?.dispose?.();
+            session = null;
+            releaseCurrentLock({ announce: true });
+            const finalPosture = parkUnlessCompromised();
+            onSyncError(err);
+            if (!disposed) onPosture(structuredClone(finalPosture), null);
+          });
+        }
+      })
+      .catch(err => onSyncError(err));
   }
 
   function dispose() {
     if (disposed) return;
     disposed = true;
-    heartbeat.stop();
-    periodicSync.stop();
+    stopBackgroundTimers();
+    abortTenure();
     alarmBus.close();
-    unloadTarget?.removeEventListener?.('pagehide', dispose);
-    session.dispose();
+    handoffBus.close();
+    unloadTarget?.removeEventListener?.('pagehide', onPageHide);
+    unloadTarget?.removeEventListener?.('pageshow', onPageShow);
+    session?.dispose();
+    session = null;
+    releaseCurrentLock({ announce: true });
   }
-  unloadTarget?.addEventListener?.('pagehide', dispose);
+  unloadTarget?.addEventListener?.('pagehide', onPageHide);
+  unloadTarget?.addEventListener?.('pageshow', onPageShow);
 
-  onPosture(session.getPosture(), session);
+  // Single-active-tab ownership (specs/ClientSession.tla): acquire the exclusive Web Lock BEFORE
+  // loading WASM, syncing, or mutating IndexedDB. Missing Web Locks fails closed (never silent single-tab bypass).
+  const initialLock = await tryAcquireOriginWriterLock({ lockManager, lockName, onStolen: handleLockStolen });
+  if (initialLock.status === LockAcquireStatus.Unavailable) {
+    lockUnavailable = true;
+    parkedPosture = pendingExternalAlarm
+      ? makeExternalAlarmPosture(pendingExternalAlarm)
+      : makeLockUnavailablePosture();
+    onPosture(structuredClone(parkedPosture), null);
+  } else if (!initialLock.acquired) {
+    parkedPosture = pendingExternalAlarm
+      ? makeExternalAlarmPosture(pendingExternalAlarm)
+      : makeParkedPosture();
+    onPosture(structuredClone(parkedPosture), null);
+  } else {
+    try {
+      await activateWithLock(initialLock);
+    } catch (bootErr) {
+      dispose();
+      throw bootErr;
+    }
+  }
+
+  async function activateTakeoverLock(lock) {
+    try {
+      await activateWithLock(lock);
+      return session ? session.getPosture() : structuredClone(parkedPosture);
+    } catch (err) {
+      session?.dispose?.();
+      session = null;
+      releaseCurrentLock({ announce: true });
+      const finalPosture = parkUnlessCompromised();
+      if (!disposed) onPosture(structuredClone(finalPosture), null);
+      if (finalPosture.gate === SessionGate.HaltedCompromise) {
+        return structuredClone(finalPosture);
+      }
+      throw err;
+    }
+  }
+
+  async function takeOver({
+    timeoutMs = 1_500,
+    deferredTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    stealOnTimeout = true,
+    forceStealWhilePosting = false,
+  } = {}) {
+    if (disposed) return null;
+    if (lockUnavailable) {
+      return parkedPosture ? structuredClone(parkedPosture) : null;
+    }
+    if (session && currentLock && !currentLock.isReleased()) {
+      return session.getPosture();
+    }
+    if (pendingExternalAlarm !== null || parkedPosture?.gate === SessionGate.HaltedCompromise) {
+      const finalPosture = parkUnlessCompromised();
+      if (!disposed) onPosture(structuredClone(finalPosture), null);
+      return structuredClone(finalPosture);
+    }
+    let politeDeadline = Date.now() + Math.min(timeoutMs, 400);
+    let peerIsPosting = false;
+    onDeferredSignal = () => {
+      peerIsPosting = true;
+      politeDeadline = Math.max(politeDeadline, Date.now() + deferredTimeoutMs);
+    };
+    try {
+      handoffBus.requestTakeover();
+      while (Date.now() < politeDeadline && !disposed) {
+        if (pendingExternalAlarm !== null || parkedPosture?.gate === SessionGate.HaltedCompromise) {
+          const finalPosture = parkUnlessCompromised();
+          if (!disposed) onPosture(structuredClone(finalPosture), null);
+          return structuredClone(finalPosture);
+        }
+        const attempt = await tryAcquireOriginWriterLock({ lockManager, lockName, onStolen: handleLockStolen });
+        if (attempt.acquired) {
+          return activateTakeoverLock(attempt);
+        }
+        await new Promise(resolve => {
+          const timer = globalThis.setTimeout(() => {
+            yieldWaiters = yieldWaiters.filter(fn => fn !== resolve);
+            resolve();
+          }, 40);
+          timer?.unref?.();
+          yieldWaiters.push(() => {
+            globalThis.clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+    } finally {
+      onDeferredSignal = null;
+    }
+    if (pendingExternalAlarm !== null || parkedPosture?.gate === SessionGate.HaltedCompromise) {
+      const finalPosture = parkUnlessCompromised();
+      if (!disposed) onPosture(structuredClone(finalPosture), null);
+      return structuredClone(finalPosture);
+    }
+    // Never steal while a live peer explicitly announced it is posting an atomic claim/join,
+    // unless the caller passed explicit user confirmation (`forceStealWhilePosting: true`).
+    if (!disposed && stealOnTimeout && (!peerIsPosting || forceStealWhilePosting)) {
+      const stolen = await tryAcquireOriginWriterLock({
+        lockManager,
+        lockName,
+        steal: true,
+        onStolen: handleLockStolen,
+      });
+      if (stolen.acquired) {
+        return activateTakeoverLock(stolen);
+      }
+    }
+    return parkedPosture ? structuredClone(parkedPosture) : null;
+  }
 
   return {
     gate,
-    config,
-    wasm,
-    session,
-    heartbeat,
-    periodicSync,
+    get config() { return config; },
+    get wasm() { return wasm; },
+    get session() { return session; },
+    get heartbeat() { return heartbeat; },
+    get periodicSync() { return periodicSync; },
     alarmBus,
-    getPosture: () => session.getPosture(),
+    handoffBus,
+    getPosture: () => (session ? session.getPosture() : (parkedPosture ? structuredClone(parkedPosture) : null)),
     async sync(nextNowSec = nowSec()) {
+      if (!session) return parkedPosture ? structuredClone(parkedPosture) : null;
       return session.sync(nextNowSec);
     },
+    takeOver,
     dispose,
   };
 }

@@ -123,7 +123,16 @@ async function main() {
 
     // Populate live serve-v2 Coordinator with OpenEpoch, EpochActivate, EnrollmentSeal (5 real join_gate proofs),
     // and PersonaClaim (real claim_gate proof).
-    const adminTransport = sdk.createDirectTransport({ baseUrl: coordUrl, deploymentId: d });
+    // Use `Connection: close` on the test harness transport so sequential Groth16 proof POSTs
+    // never reuse an aging HTTP/1.1 keep-alive socket across serve-v2's 25s connection timeout under heavy CI load.
+    const adminTransport = sdk.createDirectTransport({
+      baseUrl: coordUrl,
+      deploymentId: d,
+      fetchImpl: (url, init = {}) => globalThis.fetch(url, {
+        ...init,
+        headers: { ...(init.headers ?? {}), connection: 'close' },
+      }),
+    });
     const anchor = { origin: liveGenesis.origin, coordPk: liveGenesis.coord_checkpoint_pk, witnesses: [], thresholdK: 0 };
     const adminActor = { index: 0, ed25519: admin.secret.ed25519, mldsa65: admin.secret.mldsa65 };
     let session = await sdk.bootstrapAndSync({
@@ -267,7 +276,7 @@ async function main() {
     cdp = await openCdpBrowser(chromiumBin, profileDir);
     await cdp.navigate(pwaUrl + '/?v2=1');
     const result = await cdp.evaluate(`(async () => {
-      const deadline = Date.now() + 20000;
+      const deadline = Date.now() + 45000;
       while (!window.__proxenyV2Runtime && Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 50));
       }
@@ -297,9 +306,12 @@ async function main() {
     // Reload under active SW controller and verify warm reopen stays Ready at finalTreeSize.
     await cdp.navigate(pwaUrl + '/?v2=1');
     const reloaded = await cdp.evaluate(`(async () => {
-      const deadline = Date.now() + 15000;
+      const deadline = Date.now() + 45000;
       while (!window.__proxenyV2Runtime && Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 50));
+      }
+      if (!window.__proxenyV2Runtime) {
+        throw new Error('Timed out waiting for reloaded __proxenyV2Runtime; badge=' + (document.getElementById('badge')?.textContent ?? '') + '; msg=' + (document.getElementById('message')?.textContent ?? ''));
       }
       return {
         controlled: Boolean(navigator.serviceWorker?.controller),

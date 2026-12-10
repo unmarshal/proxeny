@@ -1237,14 +1237,17 @@ test('headless Chrome live SW + flagged pwa/v2/session + open-lease heartbeat pr
     assert.equal(controlledState.treeSize, '3');
     assert.equal(controlledState.openId, enabledState.openId);
 
-    // Probe 4: Multi-tab lagging-tab catch-up + cross-tab alarm broadcast.
-    // Open Tab 2 at treeSize 3, grow the log to treeSize 4, sync Tab 1 first, then sync lagging Tab 2.
+    // Probe 4: Single-active-tab ownership, "Use here" handoff across log growth, and cross-tab alarm broadcast.
+    // Open Tab 2 while Tab 1 holds the Web Lock -> Tab 2 MUST open Parked with ZERO Coordinator requests.
+    const reqsBeforeTab2 = mockCoord.getRequestCount();
     const tab2 = await cdp.openTab(pwaUrl + '/?v2=1');
-    const tab2Ready = await waitForRuntime(tab2);
-    assert.equal(tab2Ready.posture?.gate, 'ready');
-    assert.equal(tab2Ready.badgeText, 'v2 Verified');
-    assert.equal(tab2Ready.treeSize, '3');
+    const tab2Parked = await waitForRuntime(tab2);
+    assert.equal(tab2Parked.posture?.gate, 'parked', JSON.stringify(tab2Parked));
+    assert.equal(tab2Parked.badgeText, 'Active in another tab');
+    assert.equal(tab2Parked.treeSize, null);
+    assert.equal(mockCoord.getRequestCount(), reqsBeforeTab2, 'Parked Tab 2 must make zero Coordinator requests');
 
+    // Grow log from 3 -> 4, sync Tab 1 to treeSize 4, then click "Use here" (takeOver) in Tab 2.
     const item4 = policy(fixture.state);
     const raw4 = v.encodeStateLeaf(item4.leaf);
     const state4 = fixture.state.applyLeaf(item4.leaf, raw4, item4.companions);
@@ -1278,24 +1281,28 @@ test('headless Chrome live SW + flagged pwa/v2/session + open-lease heartbeat pr
     assert.equal(tab1Grew.gate, 'ready', JSON.stringify(tab1Grew));
     assert.equal((await waitForRuntime()).treeSize, '4');
 
-    // Lagging Tab 2 (in-memory treeSize 3, persisted pin treeSize 4) MUST catch up cleanly without halting.
-    const tab2CaughtUp = await tab2.evaluate(`window.__proxenyV2Runtime.sync()`);
-    assert.equal(tab2CaughtUp.gate, 'ready', JSON.stringify(tab2CaughtUp));
-    const tab2DomAfterCatchup = await waitForRuntime(tab2);
-    assert.equal(tab2DomAfterCatchup.treeSize, '4');
-    assert.equal(tab2DomAfterCatchup.badgeText, 'v2 Verified');
-    assert.equal(tab2DomAfterCatchup.badgeWarn, false);
+    // Tab 2 takes over via "Use here": Tab 1 yields to Parked, Tab 2 boots Ready at treeSize 4 sharing openId.
+    const tab2Takeover = await tab2.evaluate(`window.__proxenyV2Runtime.takeOver()`);
+    assert.equal(tab2Takeover.gate, 'ready', JSON.stringify(tab2Takeover));
+    const tab2DomAfterTakeover = await waitForRuntime(tab2);
+    assert.equal(tab2DomAfterTakeover.treeSize, '4');
+    assert.equal(tab2DomAfterTakeover.badgeText, 'v2 Verified');
+    assert.equal(tab2DomAfterTakeover.badgeWarn, false);
+    assert.equal(tab2DomAfterTakeover.openId, enabledState.openId);
+    const tab1AfterYield = await waitForRuntime();
+    assert.equal(tab1AfterYield.posture?.gate, 'parked');
+    assert.equal(tab1AfterYield.badgeText, 'Active in another tab');
 
-    // Now trigger a rollback in Tab 1 and verify Tab 2 halts immediately via cross-tab alarm broadcast.
+    // Now trigger a rollback in active Tab 2 and verify parked Tab 1 halts immediately via cross-tab alarm broadcast.
     const rolledBackState = apply(v.V2ClientState.fromGenesis(fixture.genesis), policy(v.V2ClientState.fromGenesis(fixture.genesis)));
     mockCoord.setCheckpointOverride(checkpoint(rolledBackState));
-    const tab1AlarmPosture = await cdp.evaluate(`window.__proxenyV2Runtime.sync()`);
-    assert.equal(tab1AlarmPosture.gate, 'halted_compromise');
-    const tab1Dom = await waitForRuntime();
-    assert.equal(tab1Dom.badgeText, 'Security Alarm');
-    assert.equal(tab1Dom.badgeWarn, true);
+    const tab2AlarmPosture = await tab2.evaluate(`window.__proxenyV2Runtime.sync()`);
+    assert.equal(tab2AlarmPosture.gate, 'halted_compromise');
+    const tab2Dom = await waitForRuntime(tab2);
+    assert.equal(tab2Dom.badgeText, 'Security Alarm');
+    assert.equal(tab2Dom.badgeWarn, true);
 
-    const tab2Halted = await tab2.evaluate(`(async () => {
+    const tab1Halted = await cdp.evaluate(`(async () => {
       const deadline = Date.now() + 4000;
       while (window.__proxenyV2Runtime.getPosture()?.gate !== 'halted_compromise' && Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 25));
@@ -1306,9 +1313,9 @@ test('headless Chrome live SW + flagged pwa/v2/session + open-lease heartbeat pr
         badgeWarn: Boolean(document.getElementById('badge')?.classList.contains('warn')),
       };
     })()`);
-    assert.equal(tab2Halted.gate, 'halted_compromise', 'Open Tab 2 must halt immediately on cross-tab alarm broadcast');
-    assert.equal(tab2Halted.badgeText, 'Security Alarm');
-    assert.equal(tab2Halted.badgeWarn, true);
+    assert.equal(tab1Halted.gate, 'halted_compromise', 'Parked Tab 1 must halt immediately on cross-tab alarm broadcast');
+    assert.equal(tab1Halted.badgeText, 'Security Alarm');
+    assert.equal(tab1Halted.badgeWarn, true);
 
     // Probe 5: Persisted alarm is NEVER masked by ?v2=0 or flag-off /.
     for (const url of [pwaUrl + '/?v2=0', pwaUrl + '/']) {

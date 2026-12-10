@@ -45,8 +45,9 @@ e2e:
 models:
     bash specs/check.sh
     for spec in ThreeService Personas BoardEdits BoardComments AdminRoles ModerationRoles; do \
-      tlc -workers 1 -metadir "$(mktemp -d)" "specs/$spec.tla"; \
+      tlc -workers auto -metadir "$(mktemp -d)" "specs/$spec.tla"; \
     done
+    python3 specs/check_client_session.py
 
 interop:
     bash interop/check.sh
@@ -55,7 +56,7 @@ interop:
 lint:
     nixfmt --check flake.nix nix/*.nix
     shellcheck specs/check.sh interop/check.sh interop/v2/check.sh
-    python3 -m py_compile specs/check_event.py specs/check_v2.py interop/check_hkdf.py interop/check_history.py
+    python3 -m py_compile specs/check_event.py specs/check_v2.py specs/check_client_session.py interop/check_hkdf.py interop/check_history.py
 
 mutate *args:
     node scripts/mutation-check.mjs "$@"

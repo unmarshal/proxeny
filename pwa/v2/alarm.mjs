@@ -5,6 +5,7 @@ import { WasmTrapResetError } from '../../sdk/v2/wasm.mjs';
 import { PinPersistenceStatus, StoragePersistenceState } from './storage.mjs';
 
 export const SessionGate = Object.freeze({
+  Parked: 'parked',
   Ready: 'ready',
   NotSynced: 'not_synced',
   HaltedCompromise: 'halted_compromise',

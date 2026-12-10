@@ -99,6 +99,18 @@ export function deriveWrapOwnerSeed(entropy, deploymentId, epochNum) {
   return deriveHkdf(bytes(entropy, 16), epochInfo('proxeny-wrap-owner-v2', deploymentId, epochNum), 32);
 }
 
+export function derivePersonaSeed(entropy, deploymentId, epochNum, slot) {
+  const slotNum = Number(slot);
+  if (slotNum !== 0 && slotNum !== 1) {
+    throw new Error('Persona slot must be 0 or 1');
+  }
+  return deriveHkdf(
+    bytes(entropy, 16),
+    [...epochInfo('proxeny-persona-seed-v2', deploymentId, epochNum), String(slotNum)],
+    32,
+  );
+}
+
 export function deriveAdminKemSeed(entropy, deploymentId) {
   return deriveHkdf(bytes(entropy, 16), ['proxeny-admin-kem-v2', deployment(deploymentId)], 32);
 }

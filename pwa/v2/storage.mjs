@@ -1,6 +1,9 @@
+export const OWNER_EPOCH_KEY = '__proxeny_owner_epoch__';
+
 export const PinPersistenceStatus = Object.freeze({
   Saved: 'saved',
   Retry: 'retry',
+  Fenced: 'fenced',
   Unavailable: 'unavailable',
 });
 
@@ -9,6 +12,19 @@ export const StoragePersistenceState = Object.freeze({
   Denied: 'denied',
   Unsupported: 'unsupported',
 });
+
+function parseStoredOwnerEpoch(raw) {
+  if (raw == null) return 0;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error('Corrupted persisted owner epoch');
+  }
+  return parsed;
+}
+
+function isValidExpectedEpoch(expectedOwnerEpoch) {
+  return Number.isSafeInteger(expectedOwnerEpoch) && expectedOwnerEpoch >= 1;
+}
 
 function casUpdate(map, key, previous, value) {
   const current = map.get(key) ?? null;
@@ -19,28 +35,6 @@ function casUpdate(map, key, previous, value) {
     map.set(key, value);
   }
   return PinPersistenceStatus.Saved;
-}
-
-function createLocalMutex() {
-  const queues = new Map();
-  return async function withExclusiveLock(name, fn) {
-    const prior = queues.get(name) ?? Promise.resolve();
-    let release;
-    const gate = new Promise(resolve => {
-      release = resolve;
-    });
-    const tail = prior.then(() => gate);
-    queues.set(name, tail);
-    await prior;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (queues.get(name) === tail) {
-        queues.delete(name);
-      }
-    }
-  };
 }
 
 export async function requestPersistentStorage() {
@@ -64,56 +58,73 @@ export function createMemoryV2Store({
   const alarms = new Map();
   const originBindings = new Map();
   const appOpenLeases = new Map();
-  const withLock = createLocalMutex();
+
+  // Fail closed: expectedOwnerEpoch is strictly REQUIRED on every durable write (never opt-in).
+  function fencedCasUpdate(map, key, previous, value, options) {
+    if (!durabilityAvailable) return PinPersistenceStatus.Unavailable;
+    const expectedOwnerEpoch = options?.expectedOwnerEpoch;
+    if (!isValidExpectedEpoch(expectedOwnerEpoch)) {
+      return PinPersistenceStatus.Fenced;
+    }
+    const currentEpoch = parseStoredOwnerEpoch(originBindings.get(OWNER_EPOCH_KEY) ?? null);
+    if (currentEpoch !== expectedOwnerEpoch) {
+      return PinPersistenceStatus.Fenced;
+    }
+    return casUpdate(map, key, previous, value);
+  }
 
   return {
     isAvailable: durabilityAvailable,
+    async readOwnerEpoch() {
+      return parseStoredOwnerEpoch(originBindings.get(OWNER_EPOCH_KEY) ?? null);
+    },
+    async advanceOwnerEpoch() {
+      if (!durabilityAvailable) {
+        return { status: PinPersistenceStatus.Unavailable, ownerEpoch: null };
+      }
+      const nextEpoch = parseStoredOwnerEpoch(originBindings.get(OWNER_EPOCH_KEY) ?? null) + 1;
+      originBindings.set(OWNER_EPOCH_KEY, String(nextEpoch));
+      return { status: PinPersistenceStatus.Saved, ownerEpoch: nextEpoch };
+    },
     async readPin(deploymentId) {
       return pins.get(deploymentId) ?? null;
     },
     async listPinKeys() {
       return [...pins.keys()];
     },
-    async savePin(deploymentId, previous, value) {
-      if (!durabilityAvailable) return PinPersistenceStatus.Unavailable;
-      return casUpdate(pins, deploymentId, previous, value);
+    async savePin(deploymentId, previous, value, options) {
+      return fencedCasUpdate(pins, deploymentId, previous, value, options);
     },
     async readProgress(deploymentId) {
       return progress.get(deploymentId) ?? null;
     },
-    async saveProgress(deploymentId, previous, value) {
-      if (!durabilityAvailable) return PinPersistenceStatus.Unavailable;
-      return casUpdate(progress, deploymentId, previous, value);
+    async saveProgress(deploymentId, previous, value, options) {
+      return fencedCasUpdate(progress, deploymentId, previous, value, options);
     },
     async readAlarm(deploymentId) {
       return alarms.get(deploymentId) ?? null;
     },
-    async saveAlarm(deploymentId, previous, value) {
-      if (!durabilityAvailable) return PinPersistenceStatus.Unavailable;
-      return casUpdate(alarms, deploymentId, previous, value);
+    async saveAlarm(deploymentId, previous, value, options) {
+      return fencedCasUpdate(alarms, deploymentId, previous, value, options);
     },
-    async clearAlarm(deploymentId, previous) {
-      if (!durabilityAvailable) return PinPersistenceStatus.Unavailable;
-      return casUpdate(alarms, deploymentId, previous, null);
+    async clearAlarm(deploymentId, previous, options) {
+      return fencedCasUpdate(alarms, deploymentId, previous, null, options);
     },
     async readOriginBinding(originKey) {
       return originBindings.get(originKey) ?? null;
     },
-    async saveOriginBinding(originKey, previous, value) {
-      if (!durabilityAvailable) return PinPersistenceStatus.Unavailable;
-      return casUpdate(originBindings, originKey, previous, value);
+    async saveOriginBinding(originKey, previous, value, options) {
+      return fencedCasUpdate(originBindings, originKey, previous, value, options);
     },
     async readAppOpenLease(leaseKey) {
       return appOpenLeases.get(leaseKey) ?? null;
     },
-    async saveAppOpenLease(leaseKey, previous, value) {
-      if (!durabilityAvailable) return PinPersistenceStatus.Unavailable;
-      return casUpdate(appOpenLeases, leaseKey, previous, value);
+    async saveAppOpenLease(leaseKey, previous, value, options) {
+      return fencedCasUpdate(appOpenLeases, leaseKey, previous, value, options);
     },
     async requestPersistentStorage() {
       return persistentStorage;
     },
-    withExclusiveLock: withLock,
   };
 }
 
@@ -140,12 +151,51 @@ function idbGetAllKeys(db, storeName) {
   });
 }
 
-function idbCasSave(db, storeName, key, previous, value) {
-  if (!db) return Promise.resolve(PinPersistenceStatus.Unavailable);
+function idbAdvanceOwnerEpoch(db) {
+  if (!db) return Promise.resolve({ status: PinPersistenceStatus.Unavailable, ownerEpoch: null });
   return new Promise(resolve => {
     let tx;
     try {
-      tx = db.transaction(storeName, 'readwrite', { durability: 'strict' });
+      tx = db.transaction('originBindings', 'readwrite', { durability: 'strict' });
+    } catch {
+      resolve({ status: PinPersistenceStatus.Unavailable, ownerEpoch: null });
+      return;
+    }
+    if (tx.durability !== 'strict') {
+      tx.abort();
+      resolve({ status: PinPersistenceStatus.Unavailable, ownerEpoch: null });
+      return;
+    }
+    const store = tx.objectStore('originBindings');
+    const request = store.get(OWNER_EPOCH_KEY);
+    let nextEpoch = null;
+    request.onsuccess = () => {
+      try {
+        nextEpoch = parseStoredOwnerEpoch(request.result ?? null) + 1;
+        store.put(String(nextEpoch), OWNER_EPOCH_KEY);
+      } catch {
+        tx.abort();
+      }
+    };
+    tx.oncomplete = () => resolve({ status: PinPersistenceStatus.Saved, ownerEpoch: nextEpoch });
+    tx.onabort = () => resolve({ status: PinPersistenceStatus.Unavailable, ownerEpoch: null });
+  });
+}
+
+// Fail closed: expectedOwnerEpoch is strictly REQUIRED and checked atomically inside the strict IDB transaction.
+function idbCasSave(db, storeName, key, previous, value, options) {
+  if (!db) return Promise.resolve(PinPersistenceStatus.Unavailable);
+  const expectedOwnerEpoch = options?.expectedOwnerEpoch;
+  if (!isValidExpectedEpoch(expectedOwnerEpoch)) {
+    return Promise.resolve(PinPersistenceStatus.Fenced);
+  }
+  return new Promise(resolve => {
+    const stores = storeName === 'originBindings'
+      ? ['originBindings']
+      : [storeName, 'originBindings'];
+    let tx;
+    try {
+      tx = db.transaction(stores, 'readwrite', { durability: 'strict' });
     } catch {
       resolve(PinPersistenceStatus.Unavailable);
       return;
@@ -155,18 +205,35 @@ function idbCasSave(db, storeName, key, previous, value) {
       resolve(PinPersistenceStatus.Unavailable);
       return;
     }
-    const store = tx.objectStore(storeName);
-    const request = store.get(key);
+    const targetStore = tx.objectStore(storeName);
+    const epochStore = tx.objectStore('originBindings');
     let result = PinPersistenceStatus.Saved;
-    request.onsuccess = () => {
-      if ((request.result ?? null) !== previous) {
-        result = PinPersistenceStatus.Retry;
-      } else if (value === null) {
-        if (previous !== null) store.delete(key);
-      } else if (value !== previous) {
-        store.put(value, key);
+
+    const epochReq = epochStore.get(OWNER_EPOCH_KEY);
+    epochReq.onsuccess = () => {
+      let currentEpoch;
+      try {
+        currentEpoch = parseStoredOwnerEpoch(epochReq.result ?? null);
+      } catch {
+        tx.abort();
+        return;
       }
+      if (currentEpoch !== expectedOwnerEpoch) {
+        result = PinPersistenceStatus.Fenced;
+        return;
+      }
+      const request = targetStore.get(key);
+      request.onsuccess = () => {
+        if ((request.result ?? null) !== previous) {
+          result = PinPersistenceStatus.Retry;
+        } else if (value === null) {
+          if (previous !== null) targetStore.delete(key);
+        } else if (value !== previous) {
+          targetStore.put(value, key);
+        }
+      };
     };
+
     tx.oncomplete = () => resolve(result);
     tx.onabort = () => resolve(PinPersistenceStatus.Unavailable);
   });
@@ -187,28 +254,22 @@ export async function createIndexedDbV2Store({ dbName = 'proxeny-v2' } = {}) {
       request.onsuccess = () => resolve(request.result);
     });
   }
-  const fallbackLock = createLocalMutex();
-  function withExclusiveLock(name, fn) {
-    if (typeof globalThis.navigator?.locks?.request === 'function') {
-      return globalThis.navigator.locks.request(name, fn);
-    }
-    return fallbackLock(name, fn);
-  }
   return {
     isAvailable: Boolean(db),
+    readOwnerEpoch: async () => parseStoredOwnerEpoch(await idbRead(db, 'originBindings', OWNER_EPOCH_KEY)),
+    advanceOwnerEpoch: () => idbAdvanceOwnerEpoch(db),
     readPin: key => idbRead(db, 'pins', key),
     listPinKeys: () => idbGetAllKeys(db, 'pins'),
-    savePin: (key, prev, val) => idbCasSave(db, 'pins', key, prev, val),
+    savePin: (key, prev, val, opts) => idbCasSave(db, 'pins', key, prev, val, opts),
     readProgress: key => idbRead(db, 'progress', key),
-    saveProgress: (key, prev, val) => idbCasSave(db, 'progress', key, prev, val),
+    saveProgress: (key, prev, val, opts) => idbCasSave(db, 'progress', key, prev, val, opts),
     readAlarm: key => idbRead(db, 'alarms', key),
-    saveAlarm: (key, prev, val) => idbCasSave(db, 'alarms', key, prev, val),
-    clearAlarm: (key, prev) => idbCasSave(db, 'alarms', key, prev, null),
+    saveAlarm: (key, prev, val, opts) => idbCasSave(db, 'alarms', key, prev, val, opts),
+    clearAlarm: (key, prev, opts) => idbCasSave(db, 'alarms', key, prev, null, opts),
     readOriginBinding: key => idbRead(db, 'originBindings', key),
-    saveOriginBinding: (key, prev, val) => idbCasSave(db, 'originBindings', key, prev, val),
+    saveOriginBinding: (key, prev, val, opts) => idbCasSave(db, 'originBindings', key, prev, val, opts),
     readAppOpenLease: key => idbRead(db, 'appOpenLeases', key),
-    saveAppOpenLease: (key, prev, val) => idbCasSave(db, 'appOpenLeases', key, prev, val),
+    saveAppOpenLease: (key, prev, val, opts) => idbCasSave(db, 'appOpenLeases', key, prev, val, opts),
     requestPersistentStorage,
-    withExclusiveLock,
   };
 }

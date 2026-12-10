@@ -43,18 +43,31 @@ export const RolloverAction = Object.freeze({
   PeerWrap: 'peer_wrap',
 });
 
+export const ClaimSlotStatus = Object.freeze({
+  Posting: 'posting',
+  Confirmed: 'confirmed',
+  Rejected: 'rejected',
+  Unknown: 'unknown',
+});
+
+export const JoinStatus = ClaimSlotStatus;
+
+const VALID_CLAIM_STATUSES = new Set(Object.values(ClaimSlotStatus));
+const PERSONA_PK_HEX_RE = /^[0-9a-f]{64}$/iu;
+
 export const MAX_WRAPS_PER_OPEN = 3;
 export const DAILY_TICK_SECONDS = 86400;
-export const DEFAULT_CLAIM_RESERVATION_TTL_SECS = 120;
 
 export function emptyRolloverProgress() {
   return {
     joinedEpoch: null,
     joinSessionId: null,
+    joinStatus: null,
+    joinCommitment: null,
+    joinPostedAtSec: null,
     sealObservedEpoch: null,
     sealObservedSessionId: null,
     claimedSlots: {},
-    pendingClaims: {},
     wrapProgress: null,
     completedTicks: [],
     peerWrapEpoch: null,
@@ -70,6 +83,51 @@ function validateSafeNonNegInt(value, label) {
   return value;
 }
 
+function normalizeClaimSlotEntry(rawEntry) {
+  if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+    throw new Error('Invalid claimedSlots progress entry');
+  }
+  if (!VALID_CLAIM_STATUSES.has(rawEntry.status)) {
+    throw new Error('Invalid claimedSlots status');
+  }
+  if (typeof rawEntry.sessionId !== 'string' || !rawEntry.sessionId) {
+    throw new Error('Invalid claimedSlots sessionId');
+  }
+  let personaPkHex = null;
+  if (rawEntry.personaPkHex != null) {
+    if (typeof rawEntry.personaPkHex !== 'string' || !PERSONA_PK_HEX_RE.test(rawEntry.personaPkHex)) {
+      throw new Error('Invalid claimedSlots personaPkHex');
+    }
+    personaPkHex = rawEntry.personaPkHex.toLowerCase();
+  }
+  let nullifier = null;
+  if (rawEntry.nullifier != null) {
+    if (typeof rawEntry.nullifier !== 'string' || !rawEntry.nullifier) {
+      throw new Error('Invalid claimedSlots nullifier');
+    }
+    nullifier = rawEntry.nullifier;
+  }
+  let linkTag = null;
+  if (rawEntry.linkTag != null) {
+    if (typeof rawEntry.linkTag !== 'string' || !rawEntry.linkTag) {
+      throw new Error('Invalid claimedSlots linkTag');
+    }
+    linkTag = rawEntry.linkTag;
+  }
+  let postedAtSec = null;
+  if (rawEntry.postedAtSec != null) {
+    postedAtSec = validateSafeNonNegInt(rawEntry.postedAtSec, 'claimedSlots.postedAtSec');
+  }
+  return {
+    status: rawEntry.status,
+    sessionId: rawEntry.sessionId,
+    personaPkHex,
+    nullifier,
+    linkTag,
+    postedAtSec,
+  };
+}
+
 export function normalizeProgress(raw) {
   if (raw == null) return emptyRolloverProgress();
   if (typeof raw !== 'object' || Array.isArray(raw)) {
@@ -78,36 +136,34 @@ export function normalizeProgress(raw) {
   const base = emptyRolloverProgress();
   const joinedEpoch = raw.joinedEpoch == null ? null : String(raw.joinedEpoch);
   const joinSessionId = raw.joinSessionId == null ? null : String(raw.joinSessionId);
+  let joinStatus = null;
+  if (joinedEpoch !== null) {
+    joinStatus = raw.joinStatus == null ? JoinStatus.Confirmed : raw.joinStatus;
+    if (!VALID_CLAIM_STATUSES.has(joinStatus)) {
+      throw new Error('Invalid joinStatus progress entry');
+    }
+  }
+  let joinCommitment = null;
+  if (raw.joinCommitment != null) {
+    const str = String(raw.joinCommitment);
+    if (!/^\d+$/u.test(str)) {
+      throw new Error('Invalid joinCommitment progress entry');
+    }
+    joinCommitment = str;
+  }
+  const joinPostedAtSec = raw.joinPostedAtSec == null
+    ? null
+    : validateSafeNonNegInt(raw.joinPostedAtSec, 'joinPostedAtSec');
   const sealObservedEpoch = raw.sealObservedEpoch == null ? null : String(raw.sealObservedEpoch);
   const sealObservedSessionId = raw.sealObservedSessionId == null ? null : String(raw.sealObservedSessionId);
 
   const claimedSlots = {};
   if (raw.claimedSlots && typeof raw.claimedSlots === 'object' && !Array.isArray(raw.claimedSlots)) {
-    for (const [key, session] of Object.entries(raw.claimedSlots)) {
-      if (!/^\d+:(?:0|1)$/u.test(key) || typeof session !== 'string' || !session) {
+    for (const [key, entry] of Object.entries(raw.claimedSlots)) {
+      if (!/^\d+:(?:0|1)$/u.test(key)) {
         throw new Error('Invalid claimedSlots progress entry');
       }
-      claimedSlots[key] = session;
-    }
-  }
-
-  const pendingClaims = {};
-  if (raw.pendingClaims && typeof raw.pendingClaims === 'object' && !Array.isArray(raw.pendingClaims)) {
-    for (const [key, entry] of Object.entries(raw.pendingClaims)) {
-      if (
-        !/^\d+:(?:0|1)$/u.test(key)
-        || !entry
-        || typeof entry !== 'object'
-        || Array.isArray(entry)
-        || typeof entry.sessionId !== 'string'
-        || !entry.sessionId
-      ) {
-        throw new Error('Invalid pendingClaims progress entry');
-      }
-      pendingClaims[key] = {
-        sessionId: entry.sessionId,
-        expiresAtSec: validateSafeNonNegInt(entry.expiresAtSec, 'pendingClaims.expiresAtSec'),
-      };
+      claimedSlots[key] = normalizeClaimSlotEntry(entry);
     }
   }
 
@@ -150,10 +206,12 @@ export function normalizeProgress(raw) {
     ...base,
     joinedEpoch,
     joinSessionId,
+    joinStatus,
+    joinCommitment,
+    joinPostedAtSec,
     sealObservedEpoch,
     sealObservedSessionId,
     claimedSlots,
-    pendingClaims,
     wrapProgress,
     completedTicks,
     peerWrapEpoch,
@@ -162,68 +220,79 @@ export function normalizeProgress(raw) {
   };
 }
 
-export function mergeProgressMonotonic(current, incoming) {
-  const a = normalizeProgress(current);
-  const b = normalizeProgress(incoming);
+function claimMatchesEntry(claim, epochStr, slotStr, entry) {
+  if (String(claim?.epoch) !== epochStr || String(claim?.slot) !== slotStr) {
+    return false;
+  }
+  if (entry.nullifier !== null && claim?.nullifier != null && String(claim.nullifier) === entry.nullifier) {
+    return true;
+  }
+  if (entry.linkTag !== null && claim?.linkTag != null && String(claim.linkTag) === entry.linkTag) {
+    return true;
+  }
+  if (entry.personaPkHex !== null && typeof claim?.pk === 'string' && claim.pk.toLowerCase() === entry.personaPkHex) {
+    return true;
+  }
+  return false;
+}
 
-  const joinedEpoch = a.joinedEpoch ?? b.joinedEpoch;
-  const joinSessionId = joinedEpoch === a.joinedEpoch ? (a.joinSessionId ?? b.joinSessionId) : b.joinSessionId;
-  const sealObservedEpoch = a.sealObservedEpoch ?? b.sealObservedEpoch;
-  const sealObservedSessionId = sealObservedEpoch === a.sealObservedEpoch
-    ? (a.sealObservedSessionId ?? b.sealObservedSessionId)
-    : b.sealObservedSessionId;
+/**
+ * Sound claim reconciliation against the verified Coordinator state log (`state.claims`).
+ * - `Posting`, `Unknown`, AND `Rejected` all heal to `Confirmed` if a matching claim
+ *   (by `nullifier`, `linkTag`, or `personaPkHex`) appears in the verified log.
+ * - NEVER auto-releases `Posting` or `Unknown` to `Rejected` on mere absence from the log:
+ *   a slow in-flight POST may still commit later; only a definite pre-send or non-409 4xx
+ *   response can mark a slot `Rejected`.
+ */
+export function reconcileClaimSlotsFromState(progress, stateClaims) {
+  const p = normalizeProgress(progress);
+  const claimList = stateClaims instanceof Map
+    ? [...stateClaims.values()]
+    : (Array.isArray(stateClaims) ? stateClaims : []);
 
-  const claimedSlots = { ...a.claimedSlots, ...b.claimedSlots };
-  const pendingClaims = {};
-  for (const [key, entry] of [...Object.entries(a.pendingClaims), ...Object.entries(b.pendingClaims)]) {
-    if (claimedSlots[key]) continue;
-    const prev = pendingClaims[key];
-    if (!prev || entry.expiresAtSec >= prev.expiresAtSec) {
-      pendingClaims[key] = { ...entry };
+  let changed = false;
+  const nextClaimedSlots = { ...p.claimedSlots };
+  for (const [key, entry] of Object.entries(p.claimedSlots)) {
+    if (entry.status === ClaimSlotStatus.Confirmed) {
+      continue;
+    }
+    const [epochStr, slotStr] = key.split(':');
+    const matched = claimList.some(c => claimMatchesEntry(c, epochStr, slotStr, entry));
+    if (matched) {
+      nextClaimedSlots[key] = { ...entry, status: ClaimSlotStatus.Confirmed };
+      changed = true;
     }
   }
-  const completedTicks = [...new Set([...a.completedTicks, ...b.completedTicks])];
 
-  let wrapProgress = a.wrapProgress ?? b.wrapProgress;
-  if (a.wrapProgress && b.wrapProgress) {
-    if (a.wrapProgress.tickId === b.wrapProgress.tickId && a.wrapProgress.totalPages === b.wrapProgress.totalPages) {
-      const fetchedPages = [...new Set([...a.wrapProgress.fetchedPages, ...b.wrapProgress.fetchedPages])].sort((x, y) => x - y);
-      const recordMap = new Map();
-      for (const r of [...a.wrapProgress.records, ...b.wrapProgress.records]) {
-        const key = `${r.claim_seq}:${r.wrapper_role}:${r.kem_pub_field}:${r.aead_nonce}`;
-        recordMap.set(key, r);
-      }
-      wrapProgress = {
-        tickId: a.wrapProgress.tickId,
-        totalPages: a.wrapProgress.totalPages,
-        fetchedPages,
-        records: [...recordMap.values()],
-      };
-    } else {
-      wrapProgress = b.wrapProgress;
-    }
+  if (!changed) {
+    return { progress: p, changed: false };
   }
-
-  let peerWrapEpoch = b.peerWrapEpoch ?? a.peerWrapEpoch;
-  let peerWrapSessionId = b.peerWrapSessionId ?? a.peerWrapSessionId;
-  let peerWrapsInSession = b.peerWrapsInSession;
-  if (a.peerWrapEpoch === peerWrapEpoch && a.peerWrapSessionId === peerWrapSessionId) {
-    peerWrapsInSession = Math.min(MAX_WRAPS_PER_OPEN, Math.max(a.peerWrapsInSession, b.peerWrapsInSession));
-  }
-
   return {
-    joinedEpoch,
-    joinSessionId,
-    sealObservedEpoch,
-    sealObservedSessionId,
-    claimedSlots,
-    pendingClaims,
-    wrapProgress,
-    completedTicks,
-    peerWrapEpoch,
-    peerWrapSessionId,
-    peerWrapsInSession,
+    progress: { ...p, claimedSlots: nextClaimedSlots },
+    changed: true,
   };
+}
+
+/**
+ * Sound enrollment join reconciliation against synced `enrollmentMembers` commitments.
+ * - `Posting`, `Unknown`, AND `Rejected` heal to `Confirmed` when `joinCommitment` lands.
+ * - NEVER auto-releases `Posting` or `Unknown` on absence from the log.
+ */
+export function reconcileJoinFromState(progress, enrollmentMembers) {
+  const p = normalizeProgress(progress);
+  if (p.joinedEpoch === null || p.joinStatus === JoinStatus.Confirmed) {
+    return { progress: p, changed: false };
+  }
+  const members = Array.isArray(enrollmentMembers) ? enrollmentMembers : [];
+  const matched = p.joinCommitment !== null
+    && members.some(m => String(m) === p.joinCommitment);
+  if (matched) {
+    return {
+      progress: { ...p, joinStatus: JoinStatus.Confirmed },
+      changed: true,
+    };
+  }
+  return { progress: p, changed: false };
 }
 
 /**
@@ -274,7 +343,6 @@ export function assertRolloverActionAllowed({
   progress = emptyRolloverProgress(),
   sessionId,
   peerWrapCount = 1,
-  nowSec = null,
 }) {
   if (!Object.values(RolloverMode).includes(mode)) {
     throw new Error('Invalid rollover mode: ' + mode);
@@ -284,11 +352,24 @@ export function assertRolloverActionAllowed({
   }
   const p = normalizeProgress(progress);
   const epochStr = String(epoch);
+  const emergencyOverride = mode === RolloverMode.EmergencyZeroLead && isZeroLeadEpoch;
+  const sameOpenAllowed = mode === RolloverMode.Day1Onboarding || emergencyOverride;
 
   switch (action) {
     case RolloverAction.Join: {
       if (p.joinedEpoch === epochStr) {
-        throw new Error('Rollover join already recorded for target epoch');
+        if (p.joinStatus === JoinStatus.Confirmed) {
+          throw new Error('Rollover join already recorded for target epoch');
+        }
+        if (p.joinStatus === JoinStatus.Posting || p.joinStatus === JoinStatus.Unknown) {
+          throw new Error('Rollover join for target epoch is pending log reconciliation');
+        }
+      }
+      // Symmetric Rollover Separation (verified in specs/ClientSession.tla): join_gate and claim_gate
+      // NEVER share an app-open regardless of order or claim outcome.
+      const claimUsedThisOpen = Object.values(p.claimedSlots).some(entry => entry.sessionId === sessionId);
+      if (!sameOpenAllowed && claimUsedThisOpen) {
+        throw new Error('Rollover Separation: join_gate and claim_gate require separate app-opens');
       }
       return;
     }
@@ -297,32 +378,25 @@ export function assertRolloverActionAllowed({
       if (slotStr !== '0' && slotStr !== '1') {
         throw new Error('Persona claim slot must be 0 or 1');
       }
-      if (p.claimedSlots[`${epochStr}:${slotStr}`]) {
-        throw new Error(`Slot ${slotStr} already claimed in epoch ${epochStr}`);
+      const existing = p.claimedSlots[`${epochStr}:${slotStr}`];
+      if (existing) {
+        if (existing.status === ClaimSlotStatus.Confirmed) {
+          throw new Error(`Slot ${slotStr} already claimed in epoch ${epochStr}`);
+        }
+        if (existing.status === ClaimSlotStatus.Posting || existing.status === ClaimSlotStatus.Unknown) {
+          throw new Error(`Slot ${slotStr} claim in epoch ${epochStr} is pending log reconciliation`);
+        }
       }
-      // Multi-Handle Separation (§2.3 line 110): slot-0 and slot-1 NEVER claim in the same open.
+      // Multi-Handle Separation (§2.3): slot-0 and slot-1 NEVER transmit claims in the same open,
+      // even if the other slot's claim is Posting, Unknown, or Rejected.
       const otherSlot = slotStr === '0' ? '1' : '0';
       const sameOpenOtherSlot = Object.entries(p.claimedSlots).some(
-        ([key, sess]) => key.endsWith(`:${otherSlot}`) && sess === sessionId,
+        ([key, entry]) => key.endsWith(`:${otherSlot}`) && entry.sessionId === sessionId,
       );
       if (sameOpenOtherSlot) {
         throw new Error('Multi-Handle Separation: slot 0 and slot 1 claims require separate app-opens');
       }
-      const activePending = p.pendingClaims[`${epochStr}:${slotStr}`];
-      if (activePending && (nowSec === null || nowSec < activePending.expiresAtSec)) {
-        throw new Error(`Slot ${slotStr} has an active pending claim in epoch ${epochStr}`);
-      }
-      const sameOpenPendingOtherSlot = Object.entries(p.pendingClaims).some(
-        ([key, entry]) => key.endsWith(`:${otherSlot}`)
-          && entry.sessionId === sessionId
-          && (nowSec === null || nowSec < entry.expiresAtSec),
-      );
-      if (sameOpenPendingOtherSlot) {
-        throw new Error('Multi-Handle Separation: slot 0 and slot 1 claims require separate app-opens');
-      }
 
-      const emergencyOverride = mode === RolloverMode.EmergencyZeroLead && isZeroLeadEpoch;
-      const sameOpenAllowed = mode === RolloverMode.Day1Onboarding || emergencyOverride;
       if (!sameOpenAllowed) {
         if (p.joinedEpoch === epochStr && p.joinSessionId === sessionId) {
           throw new Error('Rollover Separation: join_gate and claim_gate require separate app-opens');
@@ -388,7 +462,7 @@ export function planRolloverStep({
   const slotStr = String(slot);
 
   if (enrollmentStatus === EnrollmentStatus.NotEnrolled) {
-    if (p.joinedEpoch === epochStr) {
+    if (p.joinedEpoch === epochStr && p.joinStatus !== JoinStatus.Rejected) {
       return { step: RolloverStep.AwaitEnrollmentSeal, epoch: targetEpoch };
     }
     return { step: RolloverStep.JoinNextEpoch, epoch: targetEpoch };
@@ -398,7 +472,8 @@ export function planRolloverStep({
     return { step: RolloverStep.AwaitEnrollmentSeal, epoch: targetEpoch };
   }
 
-  if (!p.claimedSlots[`${epochStr}:${slotStr}`]) {
+  const slotEntry = p.claimedSlots[`${epochStr}:${slotStr}`];
+  if (!slotEntry || slotEntry.status !== ClaimSlotStatus.Confirmed) {
     try {
       assertRolloverActionAllowed({
         action: RolloverAction.Claim,
@@ -408,7 +483,6 @@ export function planRolloverStep({
         isZeroLeadEpoch,
         progress: p,
         sessionId,
-        nowSec,
       });
       return { step: RolloverStep.ClaimNextEpoch, epoch: targetEpoch, slot };
     } catch {

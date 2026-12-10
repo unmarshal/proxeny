@@ -179,8 +179,9 @@ export async function joinEpoch(options) {
 }
 
 export async function claimPersona(options) {
-  const { transport, state, epoch, entropy, slot, personaSeed = random(32) } = options;
+  const { transport, state, epoch, entropy, slot } = options;
   const d = state.deploymentId;
+  const personaSeed = options.personaSeed ?? c.derivePersonaSeed(entropy, d, epoch, slot);
   const pk = ed25519.getPublicKey(personaSeed);
   const kemField = slot === PersonaSlot.Primary ? c.kemPubField(slot, c.deriveEpochKemKeypair(entropy, d, epoch).publicKey,
     c.deriveWrapOwnerKeypair(entropy, d, epoch).publicKey) : c.kemPubField(slot);

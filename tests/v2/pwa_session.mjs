@@ -26,16 +26,32 @@ import {
   V2_ORIGIN_BOUND_MARKER_KEY,
   V2FeatureGate,
 } from '../../pwa/v2/runtime.mjs';
+import { createMemoryLockManager, createTabHandoffBus, LockAcquireStatus, tryAcquireOriginWriterLock } from '../../pwa/v2/lock.mjs';
+import {
+  ALLOWED_TRANSITIONS,
+  ClaimPhase,
+  createInitialSessionState,
+  LeaseResolutionKind,
+  reduceSession,
+  resolveAppOpenLease,
+  SessionEffectKind,
+  SessionEventKind,
+  TabPhase,
+  YieldState,
+} from '../../pwa/v2/reducer.mjs';
 import {
   AdmissionStatus,
   assertRolloverActionAllowed,
   BoardKeyStatus,
+  ClaimSlotStatus,
   computePublicWrapTick,
   emptyRolloverProgress,
   EnrollmentStatus,
+  JoinStatus,
   MAX_WRAPS_PER_OPEN,
-  mergeProgressMonotonic,
   planRolloverStep,
+  reconcileClaimSlotsFromState,
+  reconcileJoinFromState,
   RolloverAction,
   RolloverMode,
   RolloverStep,
@@ -44,12 +60,9 @@ import {
 import { createIndexedDbV2Store, createMemoryV2Store, PinPersistenceStatus, StoragePersistenceState } from '../../pwa/v2/storage.mjs';
 import {
   bootV2Session,
-  classifyLeaseRefresh,
-  classifyStatePinAlignment,
-  LeaseRefreshAction,
   ORIGIN_ALARM_KEY,
   ORIGIN_LEASE_KEY,
-  StatePinAlignment,
+  SessionFencedError,
   toProverArtifacts,
 } from '../../pwa/v2/session.mjs';
 import { activate, apply, checkpoint, coord, d, e, fill, genesis as fixtureGenesis, governance, inputs, keys, open, padded, policy, vectors } from './fixtures.mjs';
@@ -308,7 +321,12 @@ test('rollover planning & enforcement enforce Rollover Separation, Multi-Handle 
     slot: 0, progress, sessionId: 'open-2', nowSec: 200,
   }).step, RolloverStep.ClaimNextEpoch);
 
-  progress = { ...progress, claimedSlots: { '2:0': 'open-2' } };
+  progress = {
+    ...progress,
+    claimedSlots: {
+      '2:0': { status: ClaimSlotStatus.Confirmed, sessionId: 'open-2', personaPkHex: null, nullifier: null },
+    },
+  };
   assert.throws(
     () => assertRolloverActionAllowed({ action: RolloverAction.Claim, epoch: 2n, slot: 1, progress, sessionId: 'open-2' }),
     /Multi-Handle Separation/,
@@ -362,15 +380,29 @@ test('rollover planning & enforcement enforce Rollover Separation, Multi-Handle 
     progress, sessionId: 'open-4', nowSec: 999,
   }).step, RolloverStep.Idle);
 
-  // Monotonic CAS merge preserves BOTH concurrent join and concurrent wrap pages/peer wraps.
-  const merged = mergeProgressMonotonic(
-    { ...emptyRolloverProgress(), joinedEpoch: '2', joinSessionId: 'open-1', completedTicks: ['e2:mid'], peerWrapEpoch: '2', peerWrapSessionId: 'open-5', peerWrapsInSession: 1 },
-    { ...emptyRolloverProgress(), claimedSlots: { '2:0': 'open-2' }, completedTicks: ['e2:opens'], peerWrapEpoch: '2', peerWrapSessionId: 'open-5', peerWrapsInSession: 2 },
+  // Symmetric Rollover Separation (verified in specs/ClientSession.tla): join_gate is ALSO rejected
+  // in the same app-open after a claim_gate has already occurred.
+  assert.throws(
+    () => assertRolloverActionAllowed({
+      action: RolloverAction.Join,
+      epoch: 3n,
+      progress: {
+        ...emptyRolloverProgress(),
+        claimedSlots: { '2:0': { status: ClaimSlotStatus.Confirmed, sessionId: 'open-9', personaPkHex: null, nullifier: null } },
+      },
+      sessionId: 'open-9',
+    }),
+    /Rollover Separation: join_gate and claim_gate require separate app-opens/,
   );
-  assert.equal(merged.joinedEpoch, '2');
-  assert.equal(merged.claimedSlots['2:0'], 'open-2');
-  assert.deepEqual(merged.completedTicks, ['e2:mid', 'e2:opens']);
-  assert.equal(merged.peerWrapsInSession, 2);
+  assert.doesNotThrow(() => assertRolloverActionAllowed({
+    action: RolloverAction.Join,
+    epoch: 3n,
+    progress: {
+      ...emptyRolloverProgress(),
+      claimedSlots: { '2:0': { status: ClaimSlotStatus.Confirmed, sessionId: 'open-9', personaPkHex: null, nullifier: null } },
+    },
+    sessionId: 'open-10',
+  }));
 
   // With board key held, peer wraps capped at MAX_WRAPS_PER_OPEN (3).
   assert.deepEqual(planRolloverStep({
@@ -548,21 +580,24 @@ test('bootV2Session rejects unparsed duck-typed configs and invalid clocks, enfo
   });
   assert.equal(sessSwitchId.getPosture().gate, SessionGate.HaltedCompromise);
   assert.equal(switchCalls, 0);
+  await sessSwitchId.acknowledgeAndResetAlarm();
+  const syncAfterAck = await sessSwitchId.sync(57);
+  assert.equal(syncAfterAck.gate, SessionGate.HaltedCompromise);
+  assert.equal(switchCalls, 0);
+  // A subsequent boot with allowReonboard: true still sees the persisted alarm until acknowledged.
   const sessSwitchReonboard = await bootV2Session({
     config: altConfig,
     store: switchStore,
     transport: zeroCallSwitchTransport,
     fetchBootstrap: async () => ({ signed_checkpoint: mock.signedCheckpoint }),
-    nowSec: 56,
+    nowSec: 58,
     sessionId: 'switch-id-reonboard',
     allowReonboard: true,
   });
   assert.equal(sessSwitchReonboard.getPosture().gate, SessionGate.HaltedCompromise);
   assert.equal(switchCalls, 0);
-  await sessSwitchId.acknowledgeAndResetAlarm();
-  const syncAfterAck = await sessSwitchId.sync(57);
-  assert.equal(syncAfterAck.gate, SessionGate.HaltedCompromise);
-  assert.equal(switchCalls, 0);
+  // Previous epoch (sessSwitchId) is fenced out from clearing the alarm after sessSwitchReonboard took ownership.
+  await assert.rejects(() => sessSwitchId.acknowledgeAndResetAlarm(), /Could not clear persisted alarm/);
 
   // Open 2 against a rolled-back server (treeSize 1) persists compromise alarm + triggers bootstrap refetch.
   const tRollback = makeMockTransport({ logEntries: [item1], stateGenesis: fixtureGenesis });
@@ -647,7 +682,8 @@ test('bootV2Session rejects unparsed duck-typed configs and invalid clocks, enfo
 
   // Corrupted stored pin fails closed.
   const corruptStore = createMemoryV2Store();
-  await corruptStore.savePin(d, null, '{corrupted');
+  const corruptEp = (await corruptStore.advanceOwnerEpoch()).ownerEpoch;
+  await corruptStore.savePin(d, null, '{corrupted', { expectedOwnerEpoch: corruptEp });
   await assert.rejects(
     () => bootV2Session({ config, store: corruptStore, transport: mock.transport, fetchBootstrap: staticBoot, nowSec: 50, sessionId: 's5' }),
     SyntaxError,
@@ -728,42 +764,31 @@ test('bootV2Session halts cleanly on Ohttp policy, forged heads, persistent CAS 
   assert.equal(recoveredPosture.gate, SessionGate.Ready);
   assert.equal(sessOffline.getState().treeSize, 2n);
 
-  // 4. Benign multi-tab pin race catches up cleanly WITHOUT compromise alarm.
+  // 4. Single-writer pin persistence accepts an identical already-stored pin at the same size
+  //    and fails closed with HaltedPinUnavailable on persistent unexpected Retry.
   const fullMock = makeMockTransport({ logEntries: [item1, item2, item3], stateGenesis: fixtureGenesis });
-  const raceStore = createMemoryV2Store();
-  const newerPin = v.pinFromState(fullMock.state);
-  let injectedConcurrentPin = false;
-  const racingPinStore = {
-    ...raceStore,
-    async savePin(depId, prev, val) {
-      if (!injectedConcurrentPin && prev === null) {
-        injectedConcurrentPin = true;
-        await raceStore.savePin(depId, null, v.serializePin(newerPin));
+  const samePinStore = createMemoryV2Store();
+  let injectedIdenticalPin = false;
+  const idempotentPinStore = {
+    ...samePinStore,
+    async savePin(depId, prev, val, opts) {
+      if (!injectedIdenticalPin && prev === null) {
+        injectedIdenticalPin = true;
+        await samePinStore.savePin(depId, null, val, opts);
       }
-      return raceStore.savePin(depId, prev, val);
+      return samePinStore.savePin(depId, prev, val, opts);
     },
   };
-  const sessPinRace = await bootV2Session({
+  const sessSamePin = await bootV2Session({
     config,
-    store: racingPinStore,
-    transport: {
-      ...fullMock.transport,
-      checkpointHead: (() => {
-        let n = 0;
-        return () => (n++ === 0 ? goodMock.transport.checkpointHead() : fullMock.transport.checkpointHead());
-      })(),
-      bootstrap: async () => ({
-        genesis: { ...fixtureGenesis, verifying_key_digests: goodMock.state.verifyingKeyDigests },
-        signed_checkpoint: goodMock.signedCheckpoint,
-        governance: (await goodMock.transport.bootstrap()).governance,
-      }),
-    },
-    fetchBootstrap: async () => ({ signed_checkpoint: goodMock.signedCheckpoint }),
+    store: idempotentPinStore,
+    transport: fullMock.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: fullMock.signedCheckpoint }),
     nowSec: 50,
-    sessionId: 'pin-race',
+    sessionId: 'same-pin-ok',
   });
-  assert.equal(sessPinRace.getPosture().gate, SessionGate.Ready);
-  assert.equal(sessPinRace.getState().treeSize, 3n);
+  assert.equal(sessSamePin.getPosture().gate, SessionGate.Ready);
+  assert.equal(sessSamePin.getState().treeSize, 3n);
 
   // 5. Persistent Retry on savePin halts as HaltedPinUnavailable (never marks Ready or sets lastVerifiedAt).
   const alwaysRetryStore = {
@@ -788,13 +813,13 @@ test('bootV2Session halts cleanly on Ohttp policy, forged heads, persistent CAS 
   let injectedProgressConflict = false;
   const progRaceStore = {
     ...progRaceBase,
-    async saveProgress(depId, prev, val) {
+    async saveProgress(depId, prev, val, opts) {
       if (!injectedProgressConflict && prev === null) {
         injectedProgressConflict = true;
         const otherTab = { ...emptyRolloverProgress(), joinedEpoch: String(e), joinSessionId: 'tab-A' };
-        await progRaceBase.saveProgress(depId, null, JSON.stringify(otherTab));
+        await progRaceBase.saveProgress(depId, null, JSON.stringify(otherTab), opts);
       }
-      return progRaceBase.saveProgress(depId, prev, val);
+      return progRaceBase.saveProgress(depId, prev, val, opts);
     },
   };
   const sessProg = await bootV2Session({
@@ -881,7 +906,8 @@ test('bootV2Session halts cleanly on Ohttp policy, forged heads, persistent CAS 
   };
   try {
     const relaxedIdb = await createIndexedDbV2Store({ dbName: 'mock-relaxed-idb' });
-    assert.equal(await relaxedIdb.savePin(d, null, 'pin-data'), PinPersistenceStatus.Unavailable);
+    assert.deepEqual(await relaxedIdb.advanceOwnerEpoch(), { status: PinPersistenceStatus.Unavailable, ownerEpoch: null });
+    assert.equal(await relaxedIdb.savePin(d, null, 'pin-data', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Unavailable);
   } finally {
     globalThis.indexedDB = prevIdb;
   }
@@ -939,7 +965,8 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   });
   assert.equal(sessGovOhttp.getPosture().gate, SessionGate.HaltedTransportPolicy);
 
-  // 2. Two concurrent tabs within openLeaseTtlSecs share one effective openId across join, claim, and wrap counts.
+  // 2. Sequential tabs within openLeaseTtlSecs share one effective openId across join, claim, and wrap counts,
+  //    while the superseded older tab is fenced out by ownerEpoch.
   const leaseStore = createMemoryV2Store();
   const sessTabA = await bootV2Session({
     config,
@@ -950,6 +977,7 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
     openLeaseTtlSecs: 300,
     sessionId: 'tab-alpha',
   });
+  await sessTabA.recordJoin(e);
   const sessTabB = await bootV2Session({
     config,
     store: leaseStore,
@@ -961,14 +989,13 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   });
   assert.equal(sessTabA.getEffectiveOpenId(), 'tab-alpha');
   assert.equal(sessTabB.getEffectiveOpenId(), 'tab-alpha');
-  await sessTabA.recordJoin(e);
+  await assert.rejects(() => sessTabA.recordPeerWraps(e, 1), SessionFencedError);
   await assert.rejects(
     () => sessTabB.claimPersona({ epoch: e, slot: 0 }),
     /Rollover Separation: join_gate and claim_gate require separate app-opens/,
   );
 
-  // Concurrent claims across tabs on slot 0 and slot 1 inside the same open MUST serialize cleanly,
-  // and transient proving/network failure rolls back the reservation so retrying slot 0 succeeds in reaching fetch().
+  // Phase 1 (`InClaim`): transient proving/network failure writes ZERO claimedSlots so retrying slot 0 reaches fetch().
   const concurrentLeaseStore = createMemoryV2Store();
   let signalClaimEntered;
   const claimEnteredPromise = new Promise(resolve => { signalClaimEntered = resolve; });
@@ -995,15 +1022,6 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
     openLeaseTtlSecs: 300,
     sessionId: 'race-tab-a',
   });
-  const raceTabB = await bootV2Session({
-    config,
-    store: concurrentLeaseStore,
-    transport: fullMock.transport,
-    fetchBootstrap: async () => ({ signed_checkpoint: fullMock.signedCheckpoint }),
-    nowSec: 51,
-    openLeaseTtlSecs: 300,
-    sessionId: 'race-tab-b',
-  });
   const claimEntropy = v.wireHex(inputs.entropy);
   const { commitment: tabACommitment } = v.semaphoreScalarAdapter(
     v.deploymentHash(d),
@@ -1017,12 +1035,12 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   });
   const pendingClaimA = raceTabA.claimPersona({ epoch: e, slot: 0, entropy: claimEntropy });
   await claimEnteredPromise;
-  await assert.rejects(
-    () => raceTabB.claimPersona({ epoch: e, slot: 1, entropy: claimEntropy }),
-    /Multi-Handle Separation/,
-  );
+  // Phase 1 (`InClaim`): zero DB write while proving so a crash/failure mid-proof burns nothing.
+  assert.equal(raceTabA.getPhase(), TabPhase.InClaim);
+  assert.equal(raceTabA.getProgress().claimedSlots[`${String(e)}:0`], undefined);
   releaseTabAClaim(new TypeError('transient network failure'));
   await assert.rejects(() => pendingClaimA, /transient network failure/);
+  assert.equal(raceTabA.getPhase(), TabPhase.Ready);
   assert.equal(raceTabA.getProgress().claimedSlots[`${String(e)}:0`], undefined);
   claimPhase = 'retry';
   await assert.rejects(
@@ -1030,6 +1048,7 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
     /RETRY_REACHED_FETCH/,
   );
   assert.equal(retryClaimFetched, true);
+  raceTabA.dispose();
 
   // 2b. Cross-tab lease heartbeat extends TTL beyond initial boot, backward clock skew <=60s stays active without rewinding, and large skew/expiry opens fresh.
   const hbStore = createMemoryV2Store();
@@ -1054,8 +1073,8 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   assert.equal(sessHbSkew.getEffectiveOpenId(), 'hb-tab-a');
   assert.equal(JSON.parse(await hbStore.readAppOpenLease('__proxeny_origin_app_open_lease__')).lastActiveAtSec, 50);
 
-  await sessHbA.heartbeatOpenLease(57);
-  await sessHbA.recordJoin(e, { nowSec: 58 });
+  await sessHbSkew.heartbeatOpenLease(57);
+  await sessHbSkew.recordJoin(e, { nowSec: 58 });
   const sessHbB = await bootV2Session({
     config,
     store: hbStore,
@@ -1071,7 +1090,8 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
     /Rollover Separation: join_gate and claim_gate require separate app-opens/,
   );
   await sessHbB.recordPeerWraps(e, 3, { nowSec: 66 });
-  await assert.rejects(() => sessHbA.recordPeerWraps(e, 1, { nowSec: 67 }), /Cannot exceed 3 peer wraps per open/);
+  await assert.rejects(() => sessHbB.recordPeerWraps(e, 1, { nowSec: 67 }), /Cannot exceed 3 peer wraps per open/);
+  await assert.rejects(() => sessHbA.recordPeerWraps(e, 1, { nowSec: 67 }), SessionFencedError);
 
   // Expired lease (>10s idle) AND huge backward skew (>60s) start fresh app-opens.
   const sessHbFresh = await bootV2Session({
@@ -1130,7 +1150,8 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   pendingJoin.catch(() => {});
   await joinEnteredPromise;
   try {
-    assert.equal(sessJoinRollback.getProgress().joinedEpoch, String(e));
+    // Two-phase join Phase 1 (`Proving`): ZERO DB write while proving, yet concurrent same-tab join rejects immediately!
+    assert.equal(sessJoinRollback.getProgress().joinedEpoch, null);
     const secondJoin = sessJoinRollback.joinEpoch({ epoch: e, entropy: v.wireHex(inputs.entropy) });
     secondJoin.catch(() => {});
     let guardTimer;
@@ -1145,7 +1166,7 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
             );
           }),
         ]),
-        /Rollover join already recorded/,
+        /Rollover join already in progress/,
       );
     } finally {
       clearTimeout(guardTimer);
@@ -1165,10 +1186,10 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   assert.equal(retryJoinFetched, true);
 
   // 3. uploadMemberWrapBatch counts claimSeqs.length before submitting; peer wraps accumulate across calls.
-  await sessTabA.recordPeerWraps(e, 1);
-  await sessTabA.recordPeerWraps(e, 1);
-  assert.equal(sessTabA.getProgress().peerWrapsInSession, 2);
-  await assert.rejects(() => sessTabA.recordPeerWraps(e, 2), /Cannot exceed 3 peer wraps per open/);
+  await sessTabB.recordPeerWraps(e, 1);
+  await sessTabB.recordPeerWraps(e, 1);
+  assert.equal(sessTabB.getProgress().peerWrapsInSession, 2);
+  await assert.rejects(() => sessTabB.recordPeerWraps(e, 2), /Cannot exceed 3 peer wraps per open/);
 
   const batchStore = createMemoryV2Store();
   const sessBatch = await bootV2Session({
@@ -1186,34 +1207,20 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   assert.equal(sessBatch.getProgress().peerWrapsInSession, 3);
   await assert.rejects(() => sessBatch.recordPeerWraps(e, 1), /Cannot exceed 3 peer wraps per open/);
 
-  // 4. Pin CAS lock is strictly local and never held across network I/O.
+  // 4. Dead local mutex removed; ownerEpoch fencing protects writes without holding any lock across network I/O.
   const lockCheckStore = createMemoryV2Store();
-  let inPinLock = false;
-  const wrappedLockStore = {
-    ...lockCheckStore,
-    async withExclusiveLock(name, fn) {
-      const isPinLock = String(name).startsWith('pin:');
-      if (isPinLock) inPinLock = true;
-      try {
-        return await lockCheckStore.withExclusiveLock(name, fn);
-      } finally {
-        if (isPinLock) inPinLock = false;
-      }
-    },
-  };
-  await bootV2Session({
+  assert.equal('withExclusiveLock' in lockCheckStore, false);
+  const fencedBootSess = await bootV2Session({
     config,
-    store: wrappedLockStore,
-    transport: {
-      ...fullMock.transport,
-      async bootstrap() { assert.equal(inPinLock, false); return fullMock.transport.bootstrap(); },
-      async checkpointHead() { assert.equal(inPinLock, false); return fullMock.transport.checkpointHead(); },
-      async tile(p) { assert.equal(inPinLock, false); return fullMock.transport.tile(p); },
-    },
-    fetchBootstrap: async () => { assert.equal(inPinLock, false); return { signed_checkpoint: fullMock.signedCheckpoint }; },
+    store: lockCheckStore,
+    transport: fullMock.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: fullMock.signedCheckpoint }),
     nowSec: 50,
     sessionId: 'lock-free-net',
   });
+  assert.equal(fencedBootSess.getOwnerEpoch(), 1);
+  assert.equal(await lockCheckStore.readOwnerEpoch(), 1);
+  fencedBootSess.dispose();
 
   // 5. Wrap progress ticks isolate cleanly in both recordWrapPageProgress and fetchWrapForClaim (O-PW03a/b + O-S-wrapready/claimready/postready/http5xx).
   let fetchedPagesSeen = [];
@@ -1439,12 +1446,12 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   let injectedOlderDiv = false;
   const olderRaceStore = {
     ...olderDivStore,
-    async savePin(depId, prev, val) {
+    async savePin(depId, prev, val, opts) {
       if (!injectedOlderDiv && prev === null) {
         injectedOlderDiv = true;
-        await olderDivStore.savePin(depId, null, v.serializePin(badOlderPin));
+        await olderDivStore.savePin(depId, null, v.serializePin(badOlderPin), opts);
       }
-      return olderDivStore.savePin(depId, prev, val);
+      return olderDivStore.savePin(depId, prev, val, opts);
     },
   };
   const sessOlderDiv = await bootV2Session({
@@ -1463,12 +1470,12 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   let injectedSameSizeDiv = false;
   const sameSizeRaceStore = {
     ...sameSizeDivStore,
-    async savePin(depId, prev, val) {
+    async savePin(depId, prev, val, opts) {
       if (!injectedSameSizeDiv && prev === null) {
         injectedSameSizeDiv = true;
-        await sameSizeDivStore.savePin(depId, null, v.serializePin(sameSizeBadPin));
+        await sameSizeDivStore.savePin(depId, null, v.serializePin(sameSizeBadPin), opts);
       }
-      return sameSizeDivStore.savePin(depId, prev, val);
+      return sameSizeDivStore.savePin(depId, prev, val, opts);
     },
   };
   const sessSameSizeDiv = await bootV2Session({
@@ -1515,9 +1522,10 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   const k1Checkpoint = checkpoint(k1S1, { witnesses: [{ name: 'w1.example', seed: w1Seed }] });
   const k1Mock = makeMockTransport({ logEntries: [item1], checkpointNote: k1Checkpoint, stateGenesis: k1Genesis });
   const k1Store = createMemoryV2Store();
+  const k1Ep = (await k1Store.advanceOwnerEpoch()).ownerEpoch;
   const oldCoordPin = v.pinFromState(k1S0);
   oldCoordPin.coordPk.fill(0x22);
-  await k1Store.savePin(d, null, v.serializePin(oldCoordPin));
+  await k1Store.savePin(d, null, v.serializePin(oldCoordPin), { expectedOwnerEpoch: k1Ep });
   let k1BootFetches = 0;
   const sessK1Rot = await bootV2Session({
     config: k1Config,
@@ -1535,7 +1543,8 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
 
   // Matching k=1 pin does NOT refetch static bootstrap.json.
   const k1MatchStore = createMemoryV2Store();
-  await k1MatchStore.savePin(d, null, v.serializePin(v.pinFromState(k1S1)));
+  const k1MatchEp = (await k1MatchStore.advanceOwnerEpoch()).ownerEpoch;
+  await k1MatchStore.savePin(d, null, v.serializePin(v.pinFromState(k1S1)), { expectedOwnerEpoch: k1MatchEp });
   let k1MatchFetches = 0;
   const sessK1Match = await bootV2Session({
     config: k1Config,
@@ -1551,31 +1560,68 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   assert.equal(k1MatchFetches, 0);
   assert.equal(sessK1Match.getPosture().gate, SessionGate.Ready);
 
-  // 9. IndexedDB CAS mismatch returns Retry (F-ST-idbcas) and tx.onabort returns Unavailable (F-ST-idbabort).
+  // 9. Real createIndexedDbV2Store multi-store atomic ownerEpoch fencing (idbAdvanceOwnerEpoch + idbCasSave),
+  //    CAS mismatch (F-ST-idbcas), and tx.onabort (F-ST-idbabort).
   const prevIdb2 = globalThis.indexedDB;
-  let idbTestMode = 'cas';
+  let idbTestMode = 'normal';
+  const idbBacking = {
+    pins: new Map(),
+    progress: new Map(),
+    alarms: new Map(),
+    originBindings: new Map(),
+    appOpenLeases: new Map(),
+  };
   globalThis.indexedDB = {
     open() {
       const req = {
         result: {
-          objectStoreNames: { contains: () => true },
-          transaction() {
+          objectStoreNames: { contains: name => name in idbBacking },
+          transaction(storeNames, mode = 'readonly', opts = {}) {
+            const allowed = Array.isArray(storeNames) ? storeNames : [storeNames];
+            const staged = new Map();
+            let pendingOps = 0;
+            let aborted = false;
             const tx = {
-              durability: 'strict',
-              abort() {},
-              objectStore() {
+              durability: opts?.durability ?? 'default',
+              abort() { aborted = true; },
+              objectStore(name) {
+                if (!allowed.includes(name)) {
+                  throw new Error(`Store ${name} not in transaction scope [${allowed.join(',')}]`);
+                }
+                const table = idbBacking[name];
                 return {
-                  get() {
-                    const getReq = { result: 'different-prev' };
+                  get(key) {
+                    pendingOps += 1;
+                    const getReq = { result: staged.has(name) && staged.get(name).has(key) ? staged.get(name).get(key) : table.get(key) };
                     queueMicrotask(() => {
-                      getReq.onsuccess?.();
-                      if (idbTestMode === 'abort') tx.onabort?.();
-                      else tx.oncomplete?.();
+                      if (!aborted) getReq.onsuccess?.();
+                      pendingOps -= 1;
+                      if (pendingOps === 0) {
+                        if (aborted || idbTestMode === 'abort') {
+                          tx.onabort?.();
+                        } else {
+                          for (const [sName, entries] of staged.entries()) {
+                            for (const [k, vVal] of entries.entries()) {
+                              if (vVal === undefined) idbBacking[sName].delete(k);
+                              else idbBacking[sName].set(k, vVal);
+                            }
+                          }
+                          tx.oncomplete?.();
+                        }
+                      }
                     });
                     return getReq;
                   },
-                  put() {},
-                  delete() {},
+                  put(val, key) {
+                    if (mode !== 'readwrite') throw new Error('Read-only tx');
+                    if (!staged.has(name)) staged.set(name, new Map());
+                    staged.get(name).set(key, val);
+                  },
+                  delete(key) {
+                    if (mode !== 'readwrite') throw new Error('Read-only tx');
+                    if (!staged.has(name)) staged.set(name, new Map());
+                    staged.get(name).set(key, undefined);
+                  },
                 };
               },
             };
@@ -1588,11 +1634,36 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
     },
   };
   try {
-    const idbStore = await createIndexedDbV2Store({ dbName: 'mock-cas-abort' });
-    idbTestMode = 'cas';
-    assert.equal(await idbStore.savePin(d, null, 'v1'), PinPersistenceStatus.Retry);
+    const idbStore = await createIndexedDbV2Store({ dbName: 'mock-fenced-idb' });
+    assert.equal(await idbStore.readOwnerEpoch(), 0);
+    // Missing or zero expectedOwnerEpoch on fresh store (currentEpoch === 0) MUST fail closed with Fenced!
+    assert.equal(await idbStore.savePin(d, null, 'unfenced'), PinPersistenceStatus.Fenced);
+    assert.equal(await idbStore.savePin(d, null, 'epoch-zero', { expectedOwnerEpoch: 0 }), PinPersistenceStatus.Fenced);
+    assert.equal(await idbStore.readPin(d), null);
+
+    // Advance ownerEpoch to 1 via real idbAdvanceOwnerEpoch and save pin atomically.
+    assert.deepEqual(await idbStore.advanceOwnerEpoch(), { status: PinPersistenceStatus.Saved, ownerEpoch: 1 });
+    assert.equal(await idbStore.readOwnerEpoch(), 1);
+    assert.equal(await idbStore.savePin(d, null, 'v1', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Saved);
+    assert.equal(await idbStore.readPin(d), 'v1');
+
+    // CAS mismatch returns Retry (F-ST-idbcas).
+    assert.equal(await idbStore.savePin(d, null, 'v2', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Retry);
+    assert.equal(await idbStore.readPin(d), 'v1');
+
+    // Advance ownerEpoch to 2 -> stale epoch 1 is atomically FENCED OUT in real idbCasSave!
+    assert.deepEqual(await idbStore.advanceOwnerEpoch(), { status: PinPersistenceStatus.Saved, ownerEpoch: 2 });
+    assert.equal(await idbStore.savePin(d, 'v1', 'stale-overwrite', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Fenced);
+    assert.equal(await idbStore.saveProgress(d, null, 'stale', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Fenced);
+    assert.equal(await idbStore.readPin(d), 'v1');
+    assert.equal(await idbStore.readProgress(d), null);
+
+    // Matching epoch 2 succeeds; tx.onabort returns Unavailable (F-ST-idbabort).
+    assert.equal(await idbStore.savePin(d, 'v1', 'v2', { expectedOwnerEpoch: 2 }), PinPersistenceStatus.Saved);
+    assert.equal(await idbStore.readPin(d), 'v2');
     idbTestMode = 'abort';
-    assert.equal(await idbStore.savePin(d, 'different-prev', 'v2'), PinPersistenceStatus.Unavailable);
+    assert.equal(await idbStore.savePin(d, 'v2', 'v3', { expectedOwnerEpoch: 2 }), PinPersistenceStatus.Unavailable);
+    assert.equal(await idbStore.readPin(d), 'v2');
   } finally {
     globalThis.indexedDB = prevIdb2;
   }
@@ -1697,9 +1768,9 @@ function createFakeEventTarget(initialState = {}) {
     removeEventListener(type, fn) {
       listeners.get(type)?.delete(fn);
     },
-    dispatch(type) {
+    dispatch(type, event) {
       for (const fn of [...(listeners.get(type) ?? [])]) {
-        fn();
+        fn(event);
       }
     },
     listenerCount(type) {
@@ -1942,37 +2013,41 @@ test('bootV2BrowserRuntime stays inert behind disabled flag and wires WASM, sess
     visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
     focusTarget: createFakeEventTarget(),
     unloadTarget,
+    lockManager: createMemoryLockManager(),
     onPosture: posture => postures.push(posture.gate),
   });
+  try {
+    assert.equal(runtime.gate, V2FeatureGate.Enabled);
+    assert.equal(runtime.wasm.sha256, expectedSha256);
+    assert.equal(runtime.getPosture().gate, SessionGate.Ready);
+    assert.equal(runtime.session.getState().treeSize, 3n);
+    assert.deepEqual(postures, [SessionGate.Ready]);
 
-  assert.equal(runtime.gate, V2FeatureGate.Enabled);
-  assert.equal(runtime.wasm.sha256, expectedSha256);
-  assert.equal(runtime.getPosture().gate, SessionGate.Ready);
-  assert.equal(runtime.session.getState().treeSize, 3n);
-  assert.deepEqual(postures, [SessionGate.Ready]);
+    const leaseBefore = JSON.parse(await store.readAppOpenLease('__proxeny_origin_app_open_lease__'));
+    assert.equal(leaseBefore.openId, 'browser-runtime-open');
+    assert.equal(leaseBefore.lastActiveAtSec, 50);
 
-  const leaseBefore = JSON.parse(await store.readAppOpenLease('__proxeny_origin_app_open_lease__'));
-  assert.equal(leaseBefore.openId, 'browser-runtime-open');
-  assert.equal(leaseBefore.lastActiveAtSec, 50);
+    clock = 75;
+    assert.equal(intervalFns.length, 2);
+    intervalFns[0]();
+    await runtime.heartbeat.beat();
+    const leaseAfter = JSON.parse(await store.readAppOpenLease('__proxeny_origin_app_open_lease__'));
+    assert.equal(leaseAfter.openId, 'browser-runtime-open');
+    assert.equal(leaseAfter.lastActiveAtSec, 75);
 
-  clock = 75;
-  assert.equal(intervalFns.length, 2);
-  intervalFns[0]();
-  await runtime.heartbeat.beat();
-  const leaseAfter = JSON.parse(await store.readAppOpenLease('__proxeny_origin_app_open_lease__'));
-  assert.equal(leaseAfter.openId, 'browser-runtime-open');
-  assert.equal(leaseAfter.lastActiveAtSec, 75);
+    const syncedPosture = await runtime.sync(80);
+    assert.equal(syncedPosture.gate, SessionGate.Ready);
+    assert.deepEqual(postures, [SessionGate.Ready, SessionGate.Ready]);
 
-  const syncedPosture = await runtime.sync(80);
-  assert.equal(syncedPosture.gate, SessionGate.Ready);
-  assert.deepEqual(postures, [SessionGate.Ready, SessionGate.Ready]);
-
-  // pagehide disposes runtime, stops heartbeat + periodic sync timers, and frees WASM protocol state handle.
-  const handleBeforeDispose = runtime.session.getState();
-  unloadTarget.dispatch('pagehide');
-  assert.equal(clearedCount, 2);
-  assert.equal(runtime.session.getState(), null);
-  assert.throws(() => handleBeforeDispose.treeSize, /Protocol state handle was freed/);
+    // pagehide disposes runtime, stops heartbeat + periodic sync timers, and frees WASM protocol state handle.
+    const handleBeforeDispose = runtime.session.getState();
+    unloadTarget.dispatch('pagehide');
+    assert.equal(clearedCount, 2);
+    assert.equal(runtime.session, null);
+    assert.throws(() => handleBeforeDispose.treeSize, /Protocol state handle was freed/);
+  } finally {
+    runtime.dispose();
+  }
 });
 
 test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted transport policy, lease-fork prevention, pending-claim expiry, timeouts, and bundled vkeys/PoW', async () => {
@@ -1983,14 +2058,14 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
     ban_chunk_gate: vectors.vkeys.ban_chunk_gate,
   });
 
-  // 2. Origin protocol stickiness: pure core + persisted inspection + downgrade alarm (v2-only).
+  // 2. Origin protocol stickiness: fresh origin halts non-compromise on non-v2 config; sticky origin raises downgrade alarm.
   assert.equal(
     evaluateOriginProtocolStickiness({
       detectedVersion: null,
       persistedState: { isV2Sticky: false, persistedAlarm: null },
       featureGate: V2FeatureGate.Disabled,
     }),
-    OriginBootDecision.HaltDowngradeAlarm,
+    OriginBootDecision.HaltUnsupportedConfig,
   );
   assert.equal(
     evaluateOriginProtocolStickiness({
@@ -1999,6 +2074,14 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
       featureGate: V2FeatureGate.Disabled,
     }),
     OriginBootDecision.HaltDowngradeAlarm,
+  );
+  assert.equal(
+    evaluateOriginProtocolStickiness({
+      detectedVersion: v.ProtocolVersion.V2,
+      persistedState: { isV2Sticky: true, storageUnavailable: true, persistedAlarm: null },
+      featureGate: V2FeatureGate.Enabled,
+    }),
+    OriginBootDecision.HaltStorageUnavailable,
   );
   assert.equal(
     evaluateOriginProtocolStickiness({
@@ -2035,7 +2118,8 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
   const item3 = activate(s2);
   const mock = makeMockTransport({ logEntries: [item1, item2, item3], stateGenesis: fixtureGenesis });
   const config = makeV2Config();
-  await stickyStore.savePin(d, null, v.serializePin(v.pinFromState(mock.state)));
+  const stickyEp = (await stickyStore.advanceOwnerEpoch()).ownerEpoch;
+  await stickyStore.savePin(d, null, v.serializePin(v.pinFromState(mock.state)), { expectedOwnerEpoch: stickyEp });
   const inspected = await inspectPersistedV2Origin(stickyStore);
   assert.equal(inspected.isV2Sticky, true);
   assert.equal(inspected.hasAnyPin, true);
@@ -2109,10 +2193,12 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
     checkpointHead: () => (rollbackHead ? rollbackMock.transport.checkpointHead() : mock.transport.checkpointHead()),
   };
   const { wasmBytes, bindingsUrl, expectedSha256 } = resolveLocalWasmArtifacts();
+  const sharedLockManager = createMemoryLockManager();
   const realBindings = await import(bindingsUrl);
   const frozenBoot = await mock.transport.bootstrap();
   const tab1Postures = [];
   const tab2Postures = [];
+  let coordCalls = 0;
   const runtimeOpts = (sessionId, postures) => ({
     config,
     search: '?v2=1',
@@ -2120,7 +2206,11 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
     bindings: realBindings,
     expectedWasmSha256: expectedSha256,
     store: sharedStore,
-    transport: { ...sharedTransport, bootstrap: async () => frozenBoot },
+    transport: {
+      ...sharedTransport,
+      bootstrap: async () => { coordCalls += 1; return frozenBoot; },
+      checkpointHead: async () => { coordCalls += 1; return sharedTransport.checkpointHead(); },
+    },
     fetchBootstrap: async () => ({ signed_checkpoint: mock.signedCheckpoint }),
     fetchFn: async () => ({
       ok: true,
@@ -2138,17 +2228,28 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
     unloadTarget: createFakeEventTarget(),
     BroadcastChannelCtor: FakeBroadcastChannel,
     storageTarget: null,
+    lockManager: sharedLockManager,
     onPosture: p => postures.push(p.gate),
   });
   const tab1 = await bootV2BrowserRuntime(runtimeOpts('tab-1', tab1Postures));
-  const tab2 = await bootV2BrowserRuntime(runtimeOpts('tab-2', tab2Postures));
   assert.equal(tab1.getPosture().gate, SessionGate.Ready);
-  assert.equal(tab2.getPosture().gate, SessionGate.Ready);
+  const callsAfterTab1 = coordCalls;
+  // Single active tab: Tab 2 opens Parked with ZERO Coordinator requests.
+  const tab2 = await bootV2BrowserRuntime(runtimeOpts('tab-2', tab2Postures));
+  assert.equal(tab2.getPosture().gate, SessionGate.Parked);
+  assert.equal(tab2.session, null);
+  assert.equal(coordCalls, callsAfterTab1);
+  // "Use here" takeover: Tab 1 yields cleanly to Parked and Tab 2 acquires lock -> Ready.
+  const tab2AfterTakeover = await tab2.takeOver();
+  assert.equal(tab2AfterTakeover.gate, SessionGate.Ready);
+  assert.equal(tab1.getPosture().gate, SessionGate.Parked);
+  assert.equal(tab1.session, null);
+  // Rollback alarm in active Tab 2 halts Tab 2 AND broadcasts immediately to parked Tab 1.
   rollbackHead = true;
-  const t1After = await tab1.sync(55);
-  assert.equal(t1After.gate, SessionGate.HaltedCompromise);
-  assert.equal(tab2.getPosture().gate, SessionGate.HaltedCompromise);
-  assert.equal(tab2Postures.at(-1), SessionGate.HaltedCompromise);
+  const t2After = await tab2.sync(55);
+  assert.equal(t2After.gate, SessionGate.HaltedCompromise);
+  assert.equal(tab1.getPosture().gate, SessionGate.HaltedCompromise);
+  assert.equal(tab1Postures.at(-1), SessionGate.HaltedCompromise);
   await assert.rejects(() => tab2.session.recordJoin(e), /Session not ready \(halted_compromise\)/);
   await assert.rejects(() => tab2.sync(56), /Session halted \(halted_compromise\)/);
   tab1.dispose();
@@ -2212,40 +2313,23 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
     sessionId: 'tab-b',
   });
   assert.equal(freshTabB.getEffectiveOpenId(), 'tab-b');
-  // Tab A thaws at t=105 and joins -> must adopt live openId 'tab-b', so Tab B CANNOT claim in the same open!
-  await frozenTabA.recordJoin(e, { nowSec: 105 });
-  assert.equal(frozenTabA.getEffectiveOpenId(), 'tab-b');
+  // Tab A thaws at t=105 after Tab B took ownership -> fenced out immediately (zero writes, parks cleanly)!
+  await assert.rejects(() => frozenTabA.recordJoin(e, { nowSec: 105 }), SessionFencedError);
+  assert.equal(frozenTabA.getPhase(), TabPhase.Parked);
+  // Active owner Tab B joins in 'tab-b' and cannot claim in the same open.
+  await freshTabB.recordJoin(e, { nowSec: 105 });
   await assert.rejects(
     () => freshTabB.recordClaim(e, 0, { nowSec: 106 }),
     /Rollover Separation: join_gate and claim_gate require separate app-opens/,
   );
+  // Once the 10s lease expires (t=125), Tab B refreshes and adopts a fresh openId ('tab-b:125') so claim succeeds!
+  await freshTabB.recordClaim(e, 0, { nowSec: 125 });
+  assert.equal(freshTabB.getEffectiveOpenId(), 'tab-b:125');
 
-  // 7. Pending claim reservations serialize concurrent tabs AND expire after TTL instead of permanently burning the slot.
-  const pendingProgress = {
-    ...emptyRolloverProgress(),
-    pendingClaims: {
-      [`${String(e)}:0`]: { sessionId: 'crashed-tab', expiresAtSec: 200 },
-    },
-  };
-  assert.throws(
-    () => assertRolloverActionAllowed({
-      action: RolloverAction.Claim,
-      epoch: e,
-      slot: 0,
-      progress: pendingProgress,
-      sessionId: 'live-tab',
-      nowSec: 199,
-    }),
-    /active pending claim/,
-  );
-  assert.doesNotThrow(() => assertRolloverActionAllowed({
-    action: RolloverAction.Claim,
-    epoch: e,
-    slot: 0,
-    progress: pendingProgress,
-    sessionId: 'live-tab',
-    nowSec: 200,
-  }));
+  // 7. Two-phase claim under single-active-tab: mid-proof crash burns nothing; pre-POST persistence
+  //    enforces Multi-Handle Separation even across a crash-after-POST!
+  assert.equal(formatV2PostureStatus({ gate: SessionGate.Parked }).showTakeOver, true);
+  assert.equal(formatV2PostureStatus({ gate: SessionGate.Parked }).badgeText, 'Active in another tab');
 
   // 8. createTimeoutFetch aborts hung requests cleanly; startPeriodicSync ticks when visible and stops on alarm.
   const timedFetch = createTimeoutFetch(
@@ -2384,6 +2468,7 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
     unloadTarget: createFakeEventTarget(),
     BroadcastChannelCtor: null,
     storageTarget: null,
+    lockManager: createMemoryLockManager(),
   });
   assert.equal(proofRuntime.getPosture().gate, SessionGate.Ready, JSON.stringify(proofRuntime.getPosture()));
   assert.equal(proofRuntime.session.getState().treeSize, 3n);
@@ -2392,7 +2477,7 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
   proofRuntime.dispose();
 });
 
-test('multi-tab lagging rebuild, claim reservation renewal, non-rollback lease refresh, boot/periodic alarm UI, downgrade config outcomes, and bounded WASM trap backoff', async () => {
+test('pure reducer, single-active-tab lock handoff, two-phase claim, non-rollback lease refresh, boot/periodic alarm UI, config outcomes, and bounded WASM trap backoff', async () => {
   const s0 = v.V2ClientState.fromGenesis(fixtureGenesis);
   const item1 = policy(s0);
   const s1 = apply(s0, item1);
@@ -2403,95 +2488,60 @@ test('multi-tab lagging rebuild, claim reservation renewal, non-rollback lease r
   const mock3 = makeMockTransport({ logEntries: [item1, item2, item3], stateGenesis: fixtureGenesis });
   const config = makeV2Config();
 
-  // 1. Finding 1: Lagging tab rebuilds cleanly when another tab advances the persisted pin,
-  //    AND rejects a forked stored pin with ConsistencyProofFailed instead of trusting it blindly.
-  let activeMock = mock2;
-  const lagStore = createMemoryV2Store();
-  const lagTransport = {
-    bootstrap: () => activeMock.transport.bootstrap(),
-    checkpointHead: () => activeMock.transport.checkpointHead(),
-    checkpoint: () => activeMock.transport.checkpoint(),
-    tile: p => activeMock.transport.tile(p),
-    blob: (k, c) => activeMock.transport.blob(k, c),
-    leafEvidence: seq => activeMock.transport.leafEvidence(seq),
-  };
-  const fetchLagBoot = async () => ({ signed_checkpoint: activeMock.signedCheckpoint });
+  // 1. Pure reducer (`reduceSession`) mirrors specs/ClientSession.tla:
+  //    - YieldRequested during Ready yields immediately with ReleaseLock + StopTimers.
+  //    - YieldRequested during PostingClaim defers until ClaimSettled so an in-flight POST never races.
+  //    - LockUnavailable parks cleanly; SyncFailed(WasmTrapResetError) backs off then halts non-compromise.
+  const initState = createInitialSessionState({ config, openId: 'open-1', maxWasmTrapRetries: 2, wasmTrapBackoffSecs: 5 });
+  assert.equal(initState.phase, TabPhase.Booting);
+  const synced = reduceSession(initState, { type: SessionEventKind.SyncSucceeded, nowSec: 50, openId: 'open-1' });
+  assert.equal(synced.state.phase, TabPhase.Ready);
+  assert.equal(synced.state.posture.gate, SessionGate.Ready);
 
-  const lagTab1 = await bootV2Session({
-    config,
-    store: lagStore,
-    transport: lagTransport,
-    fetchBootstrap: fetchLagBoot,
-    nowSec: 50,
-    sessionId: 'lag-tab-1',
+  const yieldedFromReady = reduceSession(synced.state, { type: SessionEventKind.YieldRequested });
+  assert.equal(yieldedFromReady.state.phase, TabPhase.Parked);
+  assert.equal(yieldedFromReady.state.posture.gate, SessionGate.Parked);
+  assert.ok(yieldedFromReady.effects.some(eff => eff.type === SessionEffectKind.ReleaseLock));
+
+  const inClaim = reduceSession(synced.state, { type: SessionEventKind.ClaimProofStarted, slot: 0, openId: 'open-1' });
+  assert.equal(inClaim.state.phase, TabPhase.InClaim);
+  const posting = reduceSession(inClaim.state, { type: SessionEventKind.ClaimPersistedAndPosting, slot: 0, openId: 'open-1' });
+  assert.equal(posting.state.phase, TabPhase.PostingClaim);
+  const deferredYield = reduceSession(posting.state, { type: SessionEventKind.YieldRequested });
+  assert.equal(deferredYield.state.phase, TabPhase.PostingClaim);
+  assert.equal(deferredYield.state.yieldState, YieldState.DeferredUntilPostSettles);
+  assert.equal(deferredYield.effects.length, 0);
+  // Transition table has no dead events and enforces HaltedIsFinal explicitly.
+  assert.equal(ALLOWED_TRANSITIONS[TabPhase.HaltedStorage].size, 0);
+  assert.equal(ALLOWED_TRANSITIONS[TabPhase.HaltedCompromise].has(SessionEventKind.AlarmAcknowledged), true);
+  const afterPostSettled = reduceSession(deferredYield.state, { type: SessionEventKind.ClaimSettled });
+  assert.equal(afterPostSettled.state.phase, TabPhase.Parked);
+  assert.ok(afterPostSettled.effects.some(eff => eff.type === SessionEffectKind.ReleaseLock));
+
+  // Web Lock manager single-active-tab mutual exclusion & release.
+  const lockMgr = createMemoryLockManager();
+  const lockA = await tryAcquireOriginWriterLock({ lockManager: lockMgr, lockName: 'test-lock' });
+  assert.equal(lockA.acquired, true);
+  const lockB = await tryAcquireOriginWriterLock({ lockManager: lockMgr, lockName: 'test-lock' });
+  assert.equal(lockB.acquired, false);
+  await lockA.release();
+  const lockC = await tryAcquireOriginWriterLock({ lockManager: lockMgr, lockName: 'test-lock' });
+  assert.equal(lockC.acquired, true);
+  lockC.release();
+
+  // 2. Non-rollback lease resolution (`resolveAppOpenLease`) + live `clock`:
+  //    never rolls lastActiveAtSec backwards or forks openId when stored lease is ahead of stale clock.
+  const adoptedNewer = resolveAppOpenLease({
+    existing: { openId: 'other', startedAtSec: 100, lastActiveAtSec: 200 },
+    nowSec: 100,
+    ttlSecs: 300,
+    sessionId: 'stale-tab',
   });
-  const lagTab2 = await bootV2Session({
-    config,
-    store: lagStore,
-    transport: lagTransport,
-    fetchBootstrap: fetchLagBoot,
-    nowSec: 50,
-    sessionId: 'lag-tab-2',
-  });
-  assert.equal(lagTab1.getPosture().gate, SessionGate.Ready);
-  assert.equal(lagTab2.getPosture().gate, SessionGate.Ready);
-  assert.equal(lagTab1.getState().treeSize, 2n);
-  assert.equal(lagTab2.getState().treeSize, 2n);
+  assert.equal(adoptedNewer.kind, LeaseResolutionKind.AdoptNewerClock);
+  assert.equal(adoptedNewer.lease.openId, 'other');
+  assert.equal(adoptedNewer.lease.lastActiveAtSec, 200);
+  assert.equal(adoptedNewer.shouldWrite, false);
 
-  // Log grows to treeSize 3; Tab 1 syncs and advances the persisted pin first.
-  activeMock = mock3;
-  const tab1Advanced = await lagTab1.sync(55);
-  assert.equal(tab1Advanced.gate, SessionGate.Ready);
-  assert.equal(lagTab1.getState().treeSize, 3n);
-  assert.equal(classifyStatePinAlignment(lagTab2.getState(), lagTab1.getPin()), StatePinAlignment.StoredPinAhead);
-
-  // Lagging Tab 2 syncs next: MUST catch up cleanly to Ready at treeSize 3 (NOT HaltedTrustFailure).
-  const tab2CaughtUp = await lagTab2.sync(56);
-  assert.equal(tab2CaughtUp.gate, SessionGate.Ready, JSON.stringify(tab2CaughtUp));
-  assert.equal(lagTab2.getState().treeSize, 3n);
-  lagTab1.dispose();
-  lagTab2.dispose();
-
-  // Negative test for Finding 1: a forked stored pin at higher treeSize that does NOT extend the
-  // lagging tab's in-memory prefix MUST halt with ConsistencyProofFailed (HaltedCompromise).
-  const forkItem1 = governance(s0, { kind: 'SetPolicy', ...s0.policy, pow_bits_default: '20' });
-  const forkS1 = apply(s0, forkItem1);
-  const forkItem2 = open(forkS1);
-  const forkS2 = apply(forkS1, forkItem2);
-  const forkItem3 = activate(forkS2);
-  const forkMock3 = makeMockTransport({ logEntries: [forkItem1, forkItem2, forkItem3], stateGenesis: fixtureGenesis });
-  const forkPinStore = createMemoryV2Store();
-  let forkActive = mock2;
-  const forkLagTab = await bootV2Session({
-    config,
-    store: forkPinStore,
-    transport: {
-      bootstrap: () => forkActive.transport.bootstrap(),
-      checkpointHead: () => forkActive.transport.checkpointHead(),
-      checkpoint: () => forkActive.transport.checkpoint(),
-      tile: p => forkActive.transport.tile(p),
-      blob: (k, c) => forkActive.transport.blob(k, c),
-      leafEvidence: seq => forkActive.transport.leafEvidence(seq),
-    },
-    fetchBootstrap: async () => ({ signed_checkpoint: forkActive.signedCheckpoint }),
-    nowSec: 50,
-    sessionId: 'fork-lag-tab',
-  });
-  assert.equal(forkLagTab.getPosture().gate, SessionGate.Ready);
-  const prevPinRaw = await forkPinStore.readPin(config.deploymentId);
-  await forkPinStore.savePin(config.deploymentId, prevPinRaw, v.serializePin(v.pinFromState(forkMock3.state)));
-  forkActive = forkMock3;
-  const forkResult = await forkLagTab.sync(55);
-  assert.equal(forkResult.gate, SessionGate.HaltedCompromise);
-  assert.equal(forkResult.alarmEvidence?.kind, v.AuditAlarmKind.ConsistencyProofFailed);
-  forkLagTab.dispose();
-
-  // 2. Finding 3: Stale-clock lease refresh adopts newer lease from another tab instead of rolling it back
-  //    or forking openId, AND live `clock` advances action timestamps automatically.
-  assert.equal(
-    classifyLeaseRefresh({ openId: 'other', startedAtSec: 100, lastActiveAtSec: 200 }, 100, 300),
-    LeaseRefreshAction.AdoptNewer,
-  );
   const leaseStore = createMemoryV2Store();
   let liveNow = 100;
   const leaseTabA = await bootV2Session({
@@ -2515,193 +2565,123 @@ test('multi-tab lagging rebuild, claim reservation renewal, non-rollback lease r
   });
   assert.equal(leaseTabA.getEffectiveOpenId(), 'stale-tab-a');
   assert.equal(leaseTabB.getEffectiveOpenId(), 'stale-tab-a');
-
-  // Advance Tab B's live clock by 100s (> 60s skew window) and act without explicit nowSec.
   liveNow = 200;
   await leaseTabB.recordPeerWraps(e, 2);
   const afterTabB = JSON.parse(await leaseStore.readAppOpenLease(ORIGIN_LEASE_KEY));
   assert.equal(afterTabB.openId, 'stale-tab-a');
   assert.equal(afterTabB.lastActiveAtSec, 200);
-
-  // Tab A still has cached sessionNowSec = 100 (100s stale!) and acts without explicit nowSec:
-  // MUST NOT roll lastActiveAtSec back to 100 or fork openId; total wraps across A + B stay capped at 3!
-  await leaseTabA.recordPeerWraps(e, 1);
-  const afterTabA = JSON.parse(await leaseStore.readAppOpenLease(ORIGIN_LEASE_KEY));
-  assert.equal(afterTabA.openId, 'stale-tab-a');
-  assert.equal(afterTabA.lastActiveAtSec, 200);
+  // Backward clock (150 < 200) on the active owner still adopts newer lease without rewinding!
+  await leaseTabB.recordPeerWraps(e, 1, { nowSec: 150 });
+  const afterBackward = JSON.parse(await leaseStore.readAppOpenLease(ORIGIN_LEASE_KEY));
+  assert.equal(afterBackward.openId, 'stale-tab-a');
+  assert.equal(afterBackward.lastActiveAtSec, 200);
   await assert.rejects(() => leaseTabB.recordPeerWraps(e, 1), /Cannot exceed 3 peer wraps per open/);
-  await assert.rejects(() => leaseTabA.recordPeerWraps(e, 1), /Cannot exceed 3 peer wraps per open/);
+  // Superseded Tab A is fenced out by ownerEpoch and cannot mutate storage!
+  await assert.rejects(() => leaseTabA.recordPeerWraps(e, 1), SessionFencedError);
   leaseTabA.dispose();
   leaseTabB.dispose();
 
-  // 3. Finding 2: Slow claim renews its pending reservation while proving so Multi-Handle Separation holds
-  //    past initial TTL, AND a frozen tab whose reservation expired aborts BEFORE network submission & commit.
-  const renewStore = createMemoryV2Store();
-  let renewClock = 50;
-  let releaseProof;
-  let proofStartedResolve;
-  const proofStarted = new Promise(resolve => { proofStartedResolve = resolve; });
-  const proofGate = new Promise(resolve => { releaseProof = resolve; });
-  const slowClaimTab1 = await bootV2Session({
+  // 3. Two-phase claim (specs/ClientSession.tla):
+  //    (a) Crash/abort during Phase 1 (`InClaim`) writes ZERO claimedSlots so slot 0 is NOT burned.
+  //    (b) Phase 2 (`PostingClaim`) persists claimedSlots BEFORE network POST and defers yieldToOtherTab()
+  //        until POST settles, so a crash mid-POST still blocks slot 1 in the same app-open!
+  const twoPhaseStore = createMemoryV2Store();
+  let phaseClock = 50;
+  let releasePost;
+  let postEnteredResolve;
+  const postEntered = new Promise(resolve => { postEnteredResolve = resolve; });
+  const postGate = new Promise(resolve => { releasePost = resolve; });
+  let lockReleased = false;
+  const claimSess = await bootV2Session({
     config,
-    store: renewStore,
-    transport: mock3.transport,
-    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
-    claimPersonaImpl: async () => {
-      proofStartedResolve();
-      await proofGate;
-      throw new Error('Abort after verifying renewal');
-    },
-    nowSec: 50,
-    clock: () => renewClock,
-    openLeaseTtlSecs: 300,
-    claimReservationTtlSecs: 10,
-    claimReservationRenewIntervalMs: 15,
-    sessionId: 'slow-claim-tab-1',
-  });
-  const slowClaimTab2 = await bootV2Session({
-    config,
-    store: renewStore,
-    transport: mock3.transport,
-    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
-    nowSec: 50,
-    clock: () => renewClock,
-    openLeaseTtlSecs: 300,
-    claimReservationTtlSecs: 10,
-    sessionId: 'slow-claim-tab-2',
-  });
-  const slowClaimPromise = slowClaimTab1.claimPersona({
-    epoch: e,
-    slot: 0,
-    entropy: v.wireHex(inputs.entropy),
-  });
-  await proofStarted;
-  // Advance clock past initial TTL (50 + 10 = 60 -> 80) and wait for periodic renewal tick.
-  renewClock = 80;
-  await new Promise(r => setTimeout(r, 60));
-  const renewedProg = JSON.parse(await renewStore.readProgress(config.deploymentId));
-  assert.ok(
-    renewedProg.pendingClaims[`${String(e)}:0`]?.expiresAtSec >= 90,
-    `Expected in-flight renewal to extend expiresAtSec >= 90, got ${JSON.stringify(renewedProg.pendingClaims)}`,
-  );
-  // Sibling tab MUST still be blocked from claiming slot 1 in the same open!
-  await assert.rejects(
-    () => slowClaimTab2.recordClaim(e, 1, { nowSec: 80 }),
-    /Multi-Handle Separation/,
-  );
-  releaseProof();
-  await assert.rejects(() => slowClaimPromise, /Abort after verifying renewal/);
-  // After failure, reservation is cleaned up cleanly (not resurrected by a late renewal).
-  await new Promise(r => setTimeout(r, 30));
-  const afterFailProg = JSON.parse(await renewStore.readProgress(config.deploymentId));
-  assert.equal(afterFailProg.pendingClaims[`${String(e)}:0`], undefined);
-  slowClaimTab1.dispose();
-  slowClaimTab2.dispose();
-
-  // Negative tests for Finding 2:
-  // (a) Frozen tab (renewal interval = 0) whose reservation expires while proving MUST abort BEFORE
-  //     sending transport.claimPersona if another tab claimed the sibling slot in the same open.
-  const frozenClaimStore = createMemoryV2Store();
-  let frozenClock = 50;
-  let frozenPostCount = 0;
-  let releaseFrozenProof;
-  let frozenProofStartedResolve;
-  const frozenProofStarted = new Promise(resolve => { frozenProofStartedResolve = resolve; });
-  const frozenProofGate = new Promise(resolve => { releaseFrozenProof = resolve; });
-  const frozenTab1 = await bootV2Session({
-    config,
-    store: frozenClaimStore,
+    store: twoPhaseStore,
     transport: {
       ...mock3.transport,
       async claimPersona() {
-        frozenPostCount += 1;
+        // At the moment transport.claimPersona runs, claimedSlots[e:0] MUST ALREADY be persisted as Posting!
+        const persistedBeforePost = JSON.parse(await twoPhaseStore.readProgress(config.deploymentId));
+        assert.equal(persistedBeforePost.claimedSlots[`${String(e)}:0`].status, ClaimSlotStatus.Posting);
+        assert.equal(persistedBeforePost.claimedSlots[`${String(e)}:0`].sessionId, 'two-phase-tab');
+        postEnteredResolve();
+        await postGate;
         return { log_seq: '99' };
       },
     },
     claimPersonaImpl: async ({ transport: t }) => {
-      frozenProofStartedResolve();
-      await frozenProofGate;
       await t.claimPersona(e, {}, null, { slot: 0 });
       return { claimSeq: 99n };
     },
     fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
     nowSec: 50,
-    clock: () => frozenClock,
+    clock: () => phaseClock,
     openLeaseTtlSecs: 300,
-    claimReservationTtlSecs: 10,
-    claimReservationRenewIntervalMs: 0,
-    sessionId: 'frozen-claim-1',
+    sessionId: 'two-phase-tab',
+    onReleaseLock: () => { lockReleased = true; },
   });
-  const frozenTab2 = await bootV2Session({
-    config,
-    store: frozenClaimStore,
-    transport: mock3.transport,
-    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
-    nowSec: 50,
-    clock: () => frozenClock,
-    openLeaseTtlSecs: 300,
-    claimReservationTtlSecs: 10,
-    sessionId: 'frozen-claim-2',
-  });
-  const frozenClaimPromise = frozenTab1.claimPersona({ epoch: e, slot: 0 });
-  await frozenProofStarted;
-  // Tab 1 is frozen past TTL (50 + 10 = 60 -> 80); Tab 2 claims slot 1 in the same open.
-  frozenClock = 80;
-  await frozenTab2.recordClaim(e, 1, { nowSec: 80 });
-  releaseFrozenProof();
-  await assert.rejects(() => frozenClaimPromise, /Multi-Handle Separation/);
-  assert.equal(frozenPostCount, 0, 'Pre-submit gate MUST abort before sending network claim POST');
-  const frozenProg = JSON.parse(await frozenClaimStore.readProgress(config.deploymentId));
-  assert.equal(frozenProg.claimedSlots[`${String(e)}:0`], undefined);
-  assert.equal(frozenProg.claimedSlots[`${String(e)}:1`], 'frozen-claim-1');
-  frozenTab1.dispose();
-  frozenTab2.dispose();
+  const inFlightClaim = claimSess.claimPersona({ epoch: e, slot: 0 });
+  await postEntered;
+  assert.equal(claimSess.getPhase(), TabPhase.PostingClaim);
+  // Requesting lock yield while POST is in flight MUST defer until POST settles.
+  assert.equal(claimSess.yieldToOtherTab(), false);
+  assert.equal(lockReleased, false);
+  releasePost();
+  const claimOutcome = await inFlightClaim;
+  assert.equal(claimOutcome.claimSeq, 99n);
+  // Once POST settled, the deferred yield releases the lock cleanly and parks the tab.
+  assert.equal(lockReleased, true);
+  assert.equal(claimSess.getPhase(), TabPhase.Parked);
 
-  // (b) Commit-path re-check: even if a sibling tab claims slot 1 in the window AFTER transport.claimPersona
-  //     returns and BEFORE commit, session.claimPersona refuses to record both slots in claimedSlots.
-  const commitRaceStore = createMemoryV2Store();
-  let commitClock = 50;
-  let tab2CommitRace;
-  const commitTab1 = await bootV2Session({
+  // A reopened tab within LeaseTtl adopts 'two-phase-tab' and is blocked from claiming slot 1 AND from joining!
+  const reopenedAfterClaim = await bootV2Session({
     config,
-    store: commitRaceStore,
-    transport: {
-      ...mock3.transport,
-      async claimPersona() {
-        commitClock = 80;
-        await tab2CommitRace.recordClaim(e, 1, { nowSec: 80 });
-        return { log_seq: '100' };
-      },
-    },
-    claimPersonaImpl: async ({ transport: t }) => {
-      await t.claimPersona(e, {}, null, { slot: 0 });
-      return { claimSeq: 100n };
-    },
-    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
-    nowSec: 50,
-    clock: () => commitClock,
-    openLeaseTtlSecs: 300,
-    claimReservationTtlSecs: 10,
-    claimReservationRenewIntervalMs: 0,
-    sessionId: 'commit-race-1',
-  });
-  tab2CommitRace = await bootV2Session({
-    config,
-    store: commitRaceStore,
+    store: twoPhaseStore,
     transport: mock3.transport,
     fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
-    nowSec: 50,
-    clock: () => commitClock,
+    nowSec: 60,
     openLeaseTtlSecs: 300,
-    claimReservationTtlSecs: 10,
-    sessionId: 'commit-race-2',
+    sessionId: 'reopened-tab',
   });
-  await assert.rejects(() => commitTab1.claimPersona({ epoch: e, slot: 0 }), /Multi-Handle Separation/);
-  const commitRaceProg = JSON.parse(await commitRaceStore.readProgress(config.deploymentId));
-  assert.equal(commitRaceProg.claimedSlots[`${String(e)}:0`], undefined);
-  assert.equal(commitRaceProg.claimedSlots[`${String(e)}:1`], 'commit-race-1');
-  commitTab1.dispose();
-  tab2CommitRace.dispose();
+  assert.equal(reopenedAfterClaim.getEffectiveOpenId(), 'two-phase-tab');
+  await assert.rejects(() => reopenedAfterClaim.recordClaim(e, 1, { nowSec: 60 }), /Multi-Handle Separation/);
+  await assert.rejects(() => reopenedAfterClaim.recordJoin(e + 1n, { nowSec: 60 }), /Rollover Separation/);
+  reopenedAfterClaim.dispose();
+  claimSess.dispose();
+
+  // Single-active-tab handoff across log growth: Tab 1 boots at treeSize 2, yields, log grows to 3,
+  // Tab 2 takes over cleanly at treeSize 3 without any lagging-tab error.
+  const handoffStore = createMemoryV2Store();
+  let handoffMock = mock2;
+  const handoffTransport = {
+    bootstrap: () => handoffMock.transport.bootstrap(),
+    checkpointHead: () => handoffMock.transport.checkpointHead(),
+    checkpoint: () => handoffMock.transport.checkpoint(),
+    tile: p => handoffMock.transport.tile(p),
+    blob: (k, c) => handoffMock.transport.blob(k, c),
+    leafEvidence: seq => handoffMock.transport.leafEvidence(seq),
+  };
+  const handoffTab1 = await bootV2Session({
+    config,
+    store: handoffStore,
+    transport: handoffTransport,
+    fetchBootstrap: async () => ({ signed_checkpoint: handoffMock.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'handoff-1',
+  });
+  assert.equal(handoffTab1.getState().treeSize, 2n);
+  assert.equal(handoffTab1.yieldToOtherTab(), true);
+  handoffMock = mock3;
+  const handoffTab2 = await bootV2Session({
+    config,
+    store: handoffStore,
+    transport: handoffTransport,
+    fetchBootstrap: async () => ({ signed_checkpoint: handoffMock.signedCheckpoint }),
+    nowSec: 55,
+    sessionId: 'handoff-2',
+  });
+  assert.equal(handoffTab2.getPosture().gate, SessionGate.Ready);
+  assert.equal(handoffTab2.getState().treeSize, 3n);
+  handoffTab2.dispose();
+  handoffTab1.dispose();
 
   // 4. Finding 4: Booting tab buffers alarms broadcast mid-boot, AND periodic sync redraws UI
   //    even when session.sync() discovers a persisted external alarm and throws.
@@ -2769,6 +2749,7 @@ test('multi-tab lagging rebuild, claim reservation renewal, non-rollback lease r
     unloadTarget: createFakeEventTarget(),
     BroadcastChannelCtor: BootFakeBroadcastChannel,
     storageTarget: null,
+    lockManager: createMemoryLockManager(),
     onPosture: p => bootingPostures.push(p.gate),
   });
   await bootHeadEntered;
@@ -2951,4 +2932,935 @@ test('multi-tab lagging rebuild, claim reservation renewal, non-rollback lease r
   });
   assert.equal(coldTrapPosture.gate, SessionGate.NotSynced);
   assert.equal(coldTrapPosture.banners.some(b => b.severity === BannerSeverity.Compromise), false);
+});
+
+test('ownerEpoch fencing, lock steal + AbortController, fail-closed missing Web Locks, 503 claim reconciliation, orthogonal (gate, claimPhase), failed takeOver cleanup, and bfcache', async () => {
+  const s0 = v.V2ClientState.fromGenesis(fixtureGenesis);
+  const item1 = policy(s0);
+  const s1 = apply(s0, item1);
+  const item2 = open(s1);
+  const s2 = apply(s1, item2);
+  const item3 = activate(s2);
+  const mock2 = makeMockTransport({ logEntries: [item1, item2], stateGenesis: fixtureGenesis });
+  const mock3 = makeMockTransport({ logEntries: [item1, item2, item3], stateGenesis: fixtureGenesis });
+  const config = v.parseV2CommunityConfig(makeRawV2Config());
+
+  const { wasmBytes, bindingsUrl, expectedSha256 } = resolveLocalWasmArtifacts();
+  const wasmBindings = await import(bindingsUrl);
+  const wasmArrayBuf = () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength);
+
+  // 1. Store-level ownerEpoch fencing rejects stale/invalid expectedOwnerEpoch across ALL 6 write methods.
+  const fenceStore = createMemoryV2Store();
+  assert.equal(await fenceStore.readOwnerEpoch(), 0);
+  const ep1 = await fenceStore.advanceOwnerEpoch();
+  assert.deepEqual(ep1, { status: PinPersistenceStatus.Saved, ownerEpoch: 1 });
+  assert.equal(await fenceStore.savePin('d1', null, 'pin-v1', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Saved);
+  assert.equal(await fenceStore.saveAlarm('a1', null, 'alarm-v1', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Saved);
+  const ep2 = await fenceStore.advanceOwnerEpoch();
+  assert.deepEqual(ep2, { status: PinPersistenceStatus.Saved, ownerEpoch: 2 });
+  assert.equal(await fenceStore.savePin('d1', 'pin-v1', 'stale', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Fenced);
+  assert.equal(await fenceStore.saveProgress('d1', null, 'stale', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Fenced);
+  assert.equal(await fenceStore.saveAlarm('a1', 'alarm-v1', 'stale', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Fenced);
+  assert.equal(await fenceStore.clearAlarm('a1', 'alarm-v1', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Fenced);
+  assert.equal(await fenceStore.saveOriginBinding('b1', null, 'stale', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Fenced);
+  assert.equal(await fenceStore.saveAppOpenLease('l1', null, 'stale', { expectedOwnerEpoch: 1 }), PinPersistenceStatus.Fenced);
+  assert.equal(await fenceStore.savePin('d1', 'pin-v1', 'bad', { expectedOwnerEpoch: 0 }), PinPersistenceStatus.Fenced);
+  assert.equal(await fenceStore.readPin('d1'), 'pin-v1');
+  assert.equal(await fenceStore.readAlarm('a1'), 'alarm-v1');
+
+  // 2. Missing navigator.locks MUST fail closed (never fake acquired: true).
+  const noLockRes = await tryAcquireOriginWriterLock({ lockManager: null });
+  assert.equal(noLockRes.status, LockAcquireStatus.Unavailable);
+  assert.equal(noLockRes.acquired, false);
+  let coordCallsWithoutLock = 0;
+  const noLockStore = createMemoryV2Store();
+  const noLockPostures = [];
+  const noLockRuntime = await bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: expectedSha256,
+    store: noLockStore,
+    transport: {
+      ...mock2.transport,
+      async bootstrap() { coordCallsWithoutLock += 1; return mock2.transport.bootstrap(); },
+      async checkpointHead() { coordCallsWithoutLock += 1; return mock2.transport.checkpointHead(); },
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock2.signedCheckpoint }),
+    fetchFn: async () => ({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() }),
+    nowSec: () => 50,
+    sessionId: 'no-lock-tab',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: null,
+    storageTarget: null,
+    lockManager: null,
+    onPosture: p => noLockPostures.push(p),
+  });
+  assert.equal(noLockRuntime.getPosture().gate, SessionGate.HaltedPinUnavailable);
+  assert.equal(noLockRuntime.getPosture().banners[0].kind, 'lock_unavailable');
+  assert.equal(noLockRuntime.session, null);
+  assert.equal(coordCallsWithoutLock, 0);
+  assert.equal(await noLockStore.readOwnerEpoch(), 0);
+  assert.equal((await noLockRuntime.takeOver()).gate, SessionGate.HaltedPinUnavailable);
+  noLockRuntime.dispose();
+
+  // 3. Two-tab late-await + steal fencing probe:
+  //    Tab 1 starts sync() whose checkpointHead hangs at treeSize 2; Tab 2 steals the Web Lock
+  //    and syncs at treeSize 3 (ownerEpoch = 2). When Tab 1's hanging sync resolves, Tab 1 is
+  //    fenced out with ZERO writes, Tab 2's pin stays at treeSize 3, and ZERO compromise alarm fires!
+  const stealStore = createMemoryV2Store();
+  const stealLocks = createMemoryLockManager();
+  let tab1HeadEnteredResolve;
+  const tab1HeadEntered = new Promise(resolve => { tab1HeadEnteredResolve = resolve; });
+  let releaseTab1Head;
+  const tab1HeadGate = new Promise(resolve => { releaseTab1Head = resolve; });
+  let tab1HoldSync = false;
+  let tab1AbortedCount = 0;
+
+  const tab1Controller = new AbortController();
+  tab1Controller.signal.addEventListener('abort', () => { tab1AbortedCount += 1; });
+
+  const tab1Lock = await tryAcquireOriginWriterLock({
+    lockManager: stealLocks,
+    onStolen: () => tab1Controller.abort(new Error('stolen')),
+  });
+  assert.equal(tab1Lock.status, LockAcquireStatus.Acquired);
+  const tab1EpochAdv = await stealStore.advanceOwnerEpoch();
+  const tab1Sess = await bootV2Session({
+    config,
+    store: stealStore,
+    ownerEpoch: tab1EpochAdv.ownerEpoch,
+    signal: tab1Controller.signal,
+    transport: {
+      ...mock2.transport,
+      async checkpointHead() {
+        if (tab1HoldSync) {
+          tab1HeadEnteredResolve();
+          await tab1HeadGate;
+        }
+        return mock2.transport.checkpointHead();
+      },
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock2.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'steal-tab-1',
+  });
+  assert.equal(tab1Sess.getState().treeSize, 2n);
+
+  // Start Tab 1 sync that hangs mid-network at size 2.
+  tab1HoldSync = true;
+  const pendingTab1Sync = tab1Sess.sync(55);
+  await tab1HeadEntered;
+
+  // Tab 2 steals the lock (`steal: true`), advances ownerEpoch to 2, and syncs to treeSize 3!
+  const tab2Lock = await tryAcquireOriginWriterLock({ lockManager: stealLocks, steal: true });
+  assert.equal(tab2Lock.status, LockAcquireStatus.Acquired);
+  const tab2EpochAdv = await stealStore.advanceOwnerEpoch();
+  assert.equal(tab2EpochAdv.ownerEpoch, 2);
+  const tab2Sess = await bootV2Session({
+    config,
+    store: stealStore,
+    ownerEpoch: tab2EpochAdv.ownerEpoch,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 60,
+    sessionId: 'steal-tab-2',
+  });
+  assert.equal(tab2Sess.getPosture().gate, SessionGate.Ready);
+  assert.equal(tab2Sess.getState().treeSize, 3n);
+  assert.equal(tab1AbortedCount, 1);
+
+  // Release Tab 1's hanging size-2 response -> MUST NOT overwrite Tab 2's size-3 pin or write any alarm!
+  releaseTab1Head();
+  const tab1AfterLateSync = await pendingTab1Sync;
+  assert.equal(tab1AfterLateSync.gate, SessionGate.Parked);
+  assert.equal(v.parsePin(await stealStore.readPin(config.deploymentId)).treeSize, 3n);
+  assert.equal(await stealStore.readAlarm(ORIGIN_ALARM_KEY), null);
+  assert.equal((await tab2Sess.sync(65)).gate, SessionGate.Ready);
+  tab2Sess.dispose();
+  tab1Sess.dispose();
+  await tab2Lock.release();
+
+  // 4. Sound claim reconciliation:
+  //    - Definite non-409 4xx immediately transitions to Rejected (retryable, keeps Multi-Handle Separation).
+  //    - 503 / 409 / timeout stays Unknown and NEVER auto-flips to Rejected on absence from the log!
+  //    - Posting, Unknown, AND Rejected ALL heal to Confirmed when matching nullifier / linkTag / personaPkHex lands.
+  //    - Different personaPkHex on same (epoch, slot) MUST NOT falsely confirm our slot.
+  const claim503Store = createMemoryV2Store();
+  let postBehavior = '400';
+  const fakePkBytes = fill(32, 0xaa);
+  const fakePkHex = hex(fakePkBytes);
+  const otherPkHex = hex(fill(32, 0xbb));
+  let syncedClaims = new Map();
+
+  const claim503Sess = await bootV2Session({
+    config,
+    store: claim503Store,
+    transport: {
+      ...mock3.transport,
+      async claimPersona() {
+        if (postBehavior === '503') throw new v.V2HttpError(503, 'Service Unavailable', null);
+        if (postBehavior === '400') throw new v.V2HttpError(400, 'Bad Proof', null);
+        if (postBehavior === '409') throw new v.V2HttpError(409, 'Conflict', null);
+        return { log_seq: '101' };
+      },
+    },
+    claimPersonaImpl: async ({ transport: t, slot }) => {
+      await t.claimPersona(
+        e,
+        { claim_gate_inputs: { nullifier: '777', link_tag_l: '888' } },
+        null,
+        { slot, key: fakePkBytes },
+      );
+      return { claimSeq: 101n };
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    openLeaseTtlSecs: 300,
+    sessionId: 'claim-503-open',
+  });
+  Object.defineProperty(claim503Sess.getState(), 'claims', {
+    configurable: true,
+    get: () => syncedClaims,
+  });
+
+  // (a) Definite 400 -> immediately Rejected (allows same-slot retry, STILL blocks sibling slot 1!).
+  await assert.rejects(() => claim503Sess.claimPersona({ epoch: e, slot: 0 }), /Bad Proof/);
+  assert.equal(claim503Sess.getProgress().claimedSlots[`${String(e)}:0`].status, ClaimSlotStatus.Rejected);
+  await assert.rejects(() => claim503Sess.claimPersona({ epoch: e, slot: 1 }), /Multi-Handle Separation/);
+
+  // (b) 503 on retry -> Unknown; stays blocked BEFORE sync AND stays Unknown even if absent on sync!
+  postBehavior = '503';
+  await assert.rejects(() => claim503Sess.claimPersona({ epoch: e, slot: 0 }), /Service Unavailable/);
+  assert.equal(claim503Sess.getProgress().claimedSlots[`${String(e)}:0`].status, ClaimSlotStatus.Unknown);
+  assert.equal(claim503Sess.getProgress().claimedSlots[`${String(e)}:0`].personaPkHex, fakePkHex);
+  assert.equal(claim503Sess.getProgress().claimedSlots[`${String(e)}:0`].linkTag, '888');
+  await assert.rejects(() => claim503Sess.claimPersona({ epoch: e, slot: 0 }), /pending log reconciliation/);
+  await assert.rejects(() => claim503Sess.claimPersona({ epoch: e, slot: 1 }), /Multi-Handle Separation/);
+
+  // Sync with a DIFFERENT personaPkHex on same (epoch, slot) MUST NOT confirm OR auto-reject Unknown!
+  syncedClaims = new Map([[99n, { epoch: e, slot: 0, pk: otherPkHex }]]);
+  await claim503Sess.sync(55);
+  assert.equal(claim503Sess.getProgress().claimedSlots[`${String(e)}:0`].status, ClaimSlotStatus.Unknown);
+  await assert.rejects(() => claim503Sess.claimPersona({ epoch: e, slot: 0 }), /pending log reconciliation/);
+
+  // Once our exact claim lands on the Coordinator log -> heals Unknown to Confirmed!
+  syncedClaims = new Map([[101n, { epoch: e, slot: 0, pk: fakePkHex }]]);
+  await claim503Sess.sync(60);
+  assert.equal(claim503Sess.getProgress().claimedSlots[`${String(e)}:0`].status, ClaimSlotStatus.Confirmed);
+  await assert.rejects(() => claim503Sess.claimPersona({ epoch: e, slot: 0 }), /already claimed/);
+
+  // Pure reconciliation unit checks:
+  //   - Posting/Unknown absent from log stay Posting/Unknown (NEVER auto-rejected!).
+  //   - Posting, Unknown, AND Rejected all heal to Confirmed by personaPkHex, nullifier, or linkTag!
+  //   - Different personaPkHex on same (epoch, slot) does NOT match.
+  const recNoAutoReject = reconcileClaimSlotsFromState(
+    {
+      ...emptyRolloverProgress(),
+      claimedSlots: {
+        '2:0': { status: ClaimSlotStatus.Posting, sessionId: 's1', personaPkHex: fakePkHex, nullifier: '777', linkTag: '888' },
+        '2:1': { status: ClaimSlotStatus.Unknown, sessionId: 's2', personaPkHex: otherPkHex, nullifier: null, linkTag: null },
+      },
+    },
+    new Map([[5n, { epoch: 2n, slot: 0, pk: otherPkHex }]]),
+  );
+  assert.equal(recNoAutoReject.changed, false);
+  assert.equal(recNoAutoReject.progress.claimedSlots['2:0'].status, ClaimSlotStatus.Posting);
+  assert.equal(recNoAutoReject.progress.claimedSlots['2:1'].status, ClaimSlotStatus.Unknown);
+
+  // Posting explicitly blocks re-claim in assertRolloverActionAllowed.
+  assert.throws(
+    () => assertRolloverActionAllowed({
+      action: RolloverAction.Claim,
+      epoch: 2n,
+      slot: 0,
+      progress: recNoAutoReject.progress,
+      sessionId: 's3',
+    }),
+    /pending log reconciliation/,
+  );
+
+  // Rejected heals to Confirmed when matching nullifier/linkTag/personaPkHex appears!
+  const recHealRejected = reconcileClaimSlotsFromState(
+    {
+      ...emptyRolloverProgress(),
+      claimedSlots: {
+        '2:0': { status: ClaimSlotStatus.Rejected, sessionId: 's1', personaPkHex: fakePkHex, nullifier: '777', linkTag: null },
+        '2:1': { status: ClaimSlotStatus.Posting, sessionId: 's2', personaPkHex: null, nullifier: null, linkTag: '999' },
+      },
+    },
+    new Map([
+      [5n, { epoch: 2n, slot: 0, pk: otherPkHex, nullifier: '777' }],
+      [6n, { epoch: 2n, slot: 1, pk: otherPkHex, linkTag: '999' }],
+    ]),
+  );
+  assert.equal(recHealRejected.changed, true);
+  assert.equal(recHealRejected.progress.claimedSlots['2:0'].status, ClaimSlotStatus.Confirmed);
+  assert.equal(recHealRejected.progress.claimedSlots['2:1'].status, ClaimSlotStatus.Confirmed);
+  claim503Sess.dispose();
+
+  // 5. Orthogonal (gate, claimPhase) & terminal HaltedIsFinal in pure reduceSession:
+  const r0 = createInitialSessionState({ config, openId: 'o1' });
+  const rReady = reduceSession(r0, { type: SessionEventKind.SyncSucceeded, nowSec: 100, openId: 'o1' }).state;
+  const rPosting = reduceSession(rReady, { type: SessionEventKind.ClaimPersistedAndPosting, slot: 0, openId: 'o1' }).state;
+  assert.equal(rPosting.claimPhase, ClaimPhase.Posting);
+  // Transient network failure while Posting MUST NOT erase ClaimPhase.Posting or allow premature yield!
+  const rOfflineWhilePosting = reduceSession(rPosting, {
+    type: SessionEventKind.SyncFailed,
+    error: new TypeError('offline'),
+    nowSec: 101,
+  }).state;
+  assert.equal(rOfflineWhilePosting.claimPhase, ClaimPhase.Posting);
+  assert.equal(rOfflineWhilePosting.phase, TabPhase.PostingClaim);
+  const rYieldWhileOfflinePosting = reduceSession(rOfflineWhilePosting, { type: SessionEventKind.YieldRequested });
+  assert.equal(rYieldWhileOfflinePosting.state.yieldState, YieldState.DeferredUntilPostSettles);
+  assert.equal(rYieldWhileOfflinePosting.effects.some(ef => ef.type === SessionEffectKind.ReleaseLock), false);
+
+  // HaltedIsFinal: once in HaltedStorage or HaltedCompromise, non-ack events are no-ops.
+  const rHaltedStorage = reduceSession(rReady, { type: SessionEventKind.StorageUnavailable }).state;
+  assert.equal(rHaltedStorage.phase, TabPhase.HaltedStorage);
+  for (const ev of [
+    { type: SessionEventKind.SyncSucceeded, nowSec: 105, openId: 'o1' },
+    { type: SessionEventKind.YieldRequested },
+    { type: SessionEventKind.FencedOut },
+    { type: SessionEventKind.AlarmAcknowledged },
+  ]) {
+    const res = reduceSession(rHaltedStorage, ev);
+    assert.equal(res.state.phase, TabPhase.HaltedStorage);
+    assert.deepEqual(res.effects, []);
+  }
+  const rHaltedCompromise = reduceSession(rReady, {
+    type: SessionEventKind.ExternalAlarmObserved,
+    alarmRecord: { kind: v.AuditAlarmKind.ConsistencyProofFailed, message: 'fork' },
+  }).state;
+  assert.equal(rHaltedCompromise.phase, TabPhase.HaltedCompromise);
+  assert.equal(reduceSession(rHaltedCompromise, { type: SessionEventKind.SyncSucceeded, nowSec: 105 }).state.phase, TabPhase.HaltedCompromise);
+  assert.equal(reduceSession(rHaltedCompromise, { type: SessionEventKind.AlarmAcknowledged }).state.phase, TabPhase.Offline);
+
+  // 6. Failed takeOver() releases Web Lock cleanly (never leaks exclusive lock!) + durable boot-time yield + bfcache.
+  function makeFakeBC() {
+    const channels = new Set();
+    return class FakeBC {
+      constructor(name) {
+        this.name = name;
+        this.listeners = new Set();
+        channels.add(this);
+      }
+      addEventListener(type, fn) { if (type === 'message') this.listeners.add(fn); }
+      postMessage(data) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name) {
+            for (const fn of ch.listeners) fn({ data: structuredClone(data) });
+          }
+        }
+      }
+      close() { channels.delete(this); }
+    };
+  }
+  const sharedLocks2 = createMemoryLockManager();
+  const sharedStore2 = createMemoryV2Store();
+  const unloadA = createFakeEventTarget();
+  const FakeBC2 = makeFakeBC();
+  const tabA = await bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: expectedSha256,
+    store: sharedStore2,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: async () => ({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() }),
+    nowSec: () => 50,
+    sessionId: 'takeover-tab-a',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: unloadA,
+    BroadcastChannelCtor: FakeBC2,
+    storageTarget: null,
+    lockManager: sharedLocks2,
+  });
+  assert.equal(tabA.getPosture().gate, SessionGate.Ready);
+
+  // Tab B opens parked, then calls takeOver() with a failing WASM integrity check -> MUST release lock!
+  const tabB = await bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: '0'.repeat(64),
+    allowReinit: true,
+    store: sharedStore2,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: async () => ({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() }),
+    nowSec: () => 55,
+    sessionId: 'takeover-tab-b-bad',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: FakeBC2,
+    storageTarget: null,
+    lockManager: sharedLocks2,
+  });
+  assert.equal(tabB.getPosture().gate, SessionGate.Parked);
+  await assert.rejects(() => tabB.takeOver(), /SHA-256|integrity|mismatch/i);
+  // Lock MUST be released after failed takeOver() so Tab A can reclaim cleanly!
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sharedLocks2.isHeld('proxeny-v2-session-owner'), false);
+  assert.equal((await tabA.takeOver()).gate, SessionGate.Ready);
+
+  // bfcache: pagehide({ persisted: true }) releases lock without disposing; pageshow({ persisted: true }) re-acquires!
+  unloadA.dispatch('pagehide', { persisted: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sharedLocks2.isHeld('proxeny-v2-session-owner'), false);
+  assert.equal(tabA.getPosture().gate, SessionGate.Parked);
+  unloadA.dispatch('pageshow', { persisted: true });
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(tabA.getPosture().gate, SessionGate.Ready);
+
+  tabB.dispose();
+  tabA.dispose();
+
+  // Durable boot-time yield + steal: Tab 1 hangs mid-boot (before session exists), Tab 2 takes over cleanly!
+  const bootStealLocks = createMemoryLockManager();
+  const bootStealStore = createMemoryV2Store();
+  const FakeBC3 = makeFakeBC();
+  let boot1EnteredResolve;
+  const boot1Entered = new Promise(resolve => { boot1EnteredResolve = resolve; });
+  let releaseBoot1;
+  const boot1Gate = new Promise(resolve => { releaseBoot1 = resolve; });
+  const boot1Promise = bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: expectedSha256,
+    store: bootStealStore,
+    transport: {
+      ...mock3.transport,
+      async checkpointHead() {
+        boot1EnteredResolve();
+        await boot1Gate;
+        return mock3.transport.checkpointHead();
+      },
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: async () => ({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() }),
+    nowSec: () => 50,
+    sessionId: 'boot-hang-1',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: FakeBC3,
+    storageTarget: null,
+    lockManager: bootStealLocks,
+  });
+  await boot1Entered;
+  const boot2 = await bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: expectedSha256,
+    store: bootStealStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: async () => ({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() }),
+    nowSec: () => 55,
+    sessionId: 'boot-steal-2',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: FakeBC3,
+    storageTarget: null,
+    lockManager: bootStealLocks,
+  });
+  assert.equal(boot2.getPosture().gate, SessionGate.Parked);
+  // Tab 2 calls takeOver() while Tab 1 is still mid-boot -> steals lock and becomes Ready!
+  const boot2Posture = await boot2.takeOver({ timeoutMs: 120 });
+  assert.equal(boot2Posture.gate, SessionGate.Ready);
+  releaseBoot1();
+  const boot1 = await boot1Promise;
+  assert.equal(boot1.getPosture().gate, SessionGate.Parked);
+  assert.equal(boot1.session, null);
+  boot2.dispose();
+  boot1.dispose();
+
+  // Frozen/unresponsive holder (no BroadcastChannel delivery): takeOver() escalates to `steal: true`!
+  const frozenLocks = createMemoryLockManager();
+  const frozenStore = createMemoryV2Store();
+  const stuckHolder = await tryAcquireOriginWriterLock({ lockManager: frozenLocks });
+  assert.equal(stuckHolder.acquired, true);
+  const stealerTab = await bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: expectedSha256,
+    store: frozenStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: async () => ({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() }),
+    nowSec: () => 60,
+    sessionId: 'stealer-tab',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: null,
+    storageTarget: null,
+    lockManager: frozenLocks,
+  });
+  assert.equal(stealerTab.getPosture().gate, SessionGate.Parked);
+  const stolenPosture = await stealerTab.takeOver({ timeoutMs: 60 });
+  assert.equal(stolenPosture.gate, SessionGate.Ready);
+  stealerTab.dispose();
+
+  // 7. Deterministic `derivePersonaSeed` prevents key loss on 503/crash/steal while keeping slots/epochs/deployments independent.
+  const seedE1S0a = v.derivePersonaSeed(v.wireHex(inputs.entropy), d, 1n, 0);
+  const seedE1S0b = v.derivePersonaSeed(v.wireHex(inputs.entropy), d, 1n, 0);
+  const seedE1S1 = v.derivePersonaSeed(v.wireHex(inputs.entropy), d, 1n, 1);
+  const seedE2S0 = v.derivePersonaSeed(v.wireHex(inputs.entropy), d, 2n, 0);
+  assert.equal(seedE1S0a.length, 32);
+  assert.equal(hex(seedE1S0a), hex(seedE1S0b));
+  assert.notEqual(hex(seedE1S0a), hex(seedE1S1));
+  assert.notEqual(hex(seedE1S0a), hex(seedE2S0));
+  assert.throws(() => v.derivePersonaSeed(v.wireHex(inputs.entropy), d, 1n, 2), /Persona slot must be 0 or 1/);
+
+  // 8. Non-opt-in fencing: store without advanceOwnerEpoch/readOwnerEpoch fails closed at BOTH
+  //    bootV2Session AND bootV2BrowserRuntime, and direct store writes without expectedOwnerEpoch return Fenced!
+  const unfencedStore = {
+    ...createMemoryV2Store(),
+    advanceOwnerEpoch: undefined,
+    readOwnerEpoch: undefined,
+  };
+  await assert.rejects(
+    () => bootV2Session({
+      config,
+      store: unfencedStore,
+      transport: mock3.transport,
+      fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+      nowSec: 50,
+      sessionId: 'unfenced-sess',
+    }),
+    /monotonic ownerEpoch fencing/,
+  );
+  const unfencedRuntime = await bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: expectedSha256,
+    store: unfencedStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: async () => ({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() }),
+    nowSec: () => 50,
+    sessionId: 'unfenced-rt',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: null,
+    storageTarget: null,
+    lockManager: createMemoryLockManager(),
+  });
+  assert.equal(unfencedRuntime.getPosture().gate, SessionGate.HaltedPinUnavailable);
+  assert.equal(unfencedRuntime.session, null);
+  unfencedRuntime.dispose();
+
+  // 9. Polite `yield-deferred` during `ClaimPhase.Posting`:
+  //    (a) Tab 2 waits politely while peer posts, AND even if deferredTimeoutMs expires, Tab 2 does NOT steal
+  //        while peer is posting unless `forceStealWhilePosting: true`!
+  //    (b) Concurrent double-click `claimPersona` while Posting rejects WITHOUT clearing ClaimPhase.Posting!
+  //    (c) Claim is serialized against an in-flight sync (waits for sync to finish before proving).
+  //    (d) Phase 2 re-check (M3): progress mutated during Phase 1 proving rejects before transport.claimPersona!
+  const deferLocks2 = createMemoryLockManager();
+  const deferStore2 = createMemoryV2Store();
+  const DeferBC2 = makeFakeBC();
+  let tab1YieldDeferredSeen = false;
+  let tab1LockStolen = false;
+  let tab1YieldedAnnounced = false;
+  const tab1DirectLock = await tryAcquireOriginWriterLock({
+    lockManager: deferLocks2,
+    onStolen: () => { tab1LockStolen = true; },
+  });
+  let post2EnteredResolve;
+  const post2Entered = new Promise(resolve => { post2EnteredResolve = resolve; });
+  let releasePost2;
+  const post2Gate = new Promise(resolve => { releasePost2 = resolve; });
+  const tab1Adv = await deferStore2.advanceOwnerEpoch();
+  const tab1Handoff = createTabHandoffBus({
+    BroadcastChannelCtor: DeferBC2,
+    storageTarget: null,
+    windowTarget: null,
+    onYieldRequest: () => {
+      const yielded = tab1DeferSess.yieldToOtherTab();
+      if (!yielded) {
+        tab1YieldDeferredSeen = true;
+        tab1Handoff.announceYieldDeferred();
+      }
+    },
+  });
+  const tab1DeferSess = await bootV2Session({
+    config,
+    store: deferStore2,
+    ownerEpoch: tab1Adv.ownerEpoch,
+    transport: {
+      ...mock3.transport,
+      async claimPersona() {
+        post2EnteredResolve();
+        await post2Gate;
+        return { log_seq: '205' };
+      },
+    },
+    claimPersonaImpl: async ({ transport: t, slot }) => {
+      await t.claimPersona(e, {}, null, { slot, key: fakePkBytes });
+      return { claimSeq: 205n };
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'defer-sess-1',
+    onReleaseLock: () => {
+      void Promise.resolve(tab1DirectLock.release()).finally(() => {
+        tab1YieldedAnnounced = true;
+        tab1Handoff.announceYielded();
+      });
+    },
+  });
+  const deferTab2B = await bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: expectedSha256,
+    store: deferStore2,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: async () => ({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() }),
+    nowSec: () => 55,
+    sessionId: 'defer-sess-2',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: DeferBC2,
+    storageTarget: null,
+    lockManager: deferLocks2,
+  });
+  assert.equal(deferTab2B.getPosture().gate, SessionGate.Parked);
+  const inFlightDeferClaim = tab1DeferSess.claimPersona({ epoch: e, slot: 0 });
+  await post2Entered;
+
+  // Same-slot double-click while Posting MUST reject WITHOUT clearing ClaimPhase.Posting!
+  await assert.rejects(() => tab1DeferSess.claimPersona({ epoch: e, slot: 0 }), /already in progress/);
+  assert.equal(tab1DeferSess.getClaimPhase(), ClaimPhase.Posting);
+  assert.equal(tab1DeferSess.getPhase(), TabPhase.PostingClaim);
+
+  // Even if deferredTimeoutMs expires (90ms), Tab 2 MUST NOT steal while peer is posting!
+  const noStealResult = await deferTab2B.takeOver({ timeoutMs: 50, deferredTimeoutMs: 90 });
+  assert.equal(noStealResult.gate, SessionGate.Parked);
+  assert.equal(tab1YieldDeferredSeen, true);
+  assert.equal(tab1LockStolen, false);
+
+  // Now wait politely with longer deferredTimeoutMs and release Tab 1's POST -> clean handoff!
+  const deferTakeoverPromise = deferTab2B.takeOver({ timeoutMs: 80, deferredTimeoutMs: 2000 });
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(tab1LockStolen, false);
+  releasePost2();
+  const deferClaimRes = await inFlightDeferClaim;
+  assert.equal(deferClaimRes.claimSeq, 205n);
+  const deferTakeoverPosture = await deferTakeoverPromise;
+  assert.equal(deferTakeoverPosture.gate, SessionGate.Ready);
+  assert.equal(tab1LockStolen, false);
+  assert.equal(tab1YieldedAnnounced, true);
+  assert.equal(JSON.parse(await deferStore2.readProgress(config.deploymentId)).claimedSlots[`${String(e)}:0`].status, ClaimSlotStatus.Confirmed);
+  deferTab2B.dispose();
+  tab1DeferSess.dispose();
+  tab1Handoff.close();
+
+  // Claim serialized against in-flight sync + Phase 2 re-check (M3):
+  const serStore = createMemoryV2Store();
+  let syncStartedRes;
+  const syncStarted = new Promise(r => { syncStartedRes = r; });
+  let releaseSync;
+  const syncGate = new Promise(r => { releaseSync = r; });
+  let holdSyncNow = false;
+  const orderLog = [];
+  const serSess = await bootV2Session({
+    config,
+    store: serStore,
+    transport: {
+      ...mock3.transport,
+      async checkpointHead() {
+        if (holdSyncNow) {
+          orderLog.push('sync-begin');
+          syncStartedRes();
+          await syncGate;
+          orderLog.push('sync-end');
+        }
+        return mock3.transport.checkpointHead();
+      },
+      async claimPersona() {
+        orderLog.push('claim-post');
+        return { log_seq: '300' };
+      },
+    },
+    claimPersonaImpl: async ({ transport: t, slot }) => {
+      orderLog.push('claim-prove');
+      await t.claimPersona(e, {}, null, { slot, key: fakePkBytes });
+      return { claimSeq: 300n };
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'ser-open',
+  });
+  holdSyncNow = true;
+  const inflightSync = serSess.sync(55);
+  await syncStarted;
+  const queuedClaim = serSess.claimPersona({ epoch: e, slot: 0 });
+  await new Promise(r => setTimeout(r, 20));
+  // Claim MUST NOT start proving while sync is in flight!
+  assert.deepEqual(orderLog, ['sync-begin']);
+  releaseSync();
+  await inflightSync;
+  await queuedClaim;
+  assert.deepEqual(orderLog, ['sync-begin', 'sync-end', 'claim-prove', 'claim-post']);
+  serSess.dispose();
+
+  // Phase 2 M3 check: progress mutated during Phase 1 proving causes Phase 2 to reject BEFORE transport.claimPersona!
+  const m3Store = createMemoryV2Store();
+  let m3PostCalled = false;
+  const m3Sess = await bootV2Session({
+    config,
+    store: m3Store,
+    transport: {
+      ...mock3.transport,
+      async claimPersona() { m3PostCalled = true; return { log_seq: '301' }; },
+    },
+    claimPersonaImpl: async ({ transport: t, slot }) => {
+      // Simulate sibling slot 1 being recorded in progress before Phase 2 submits slot 0.
+      const prevRaw = await m3Store.readProgress(config.deploymentId);
+      const curEp = await m3Store.readOwnerEpoch();
+      const updated = {
+        ...emptyRolloverProgress(),
+        claimedSlots: { [`${String(e)}:1`]: { status: ClaimSlotStatus.Confirmed, sessionId: 'm3-open', personaPkHex: null, nullifier: null } },
+      };
+      await m3Store.saveProgress(config.deploymentId, prevRaw, JSON.stringify(updated), { expectedOwnerEpoch: curEp });
+      await t.claimPersona(e, {}, null, { slot, key: fakePkBytes });
+      return { claimSeq: 301n };
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'm3-open',
+  });
+  await assert.rejects(() => m3Sess.claimPersona({ epoch: e, slot: 0 }), /Multi-Handle Separation/);
+  assert.equal(m3PostCalled, false);
+  m3Sess.dispose();
+
+  // 10. Two-phase joinEpoch sound reconciliation:
+  //     - 503 -> Unknown (stays Unknown on absence, preserves Rollover Separation taint, heals to Confirmed on enrollmentMembers match!).
+  //     - Definite 400 -> Rejected (preserves Rollover Separation taint, retryable!).
+  const join503Store = createMemoryV2Store();
+  let joinPostBehavior = '400';
+  let syncedEnrollmentMembers = [];
+  const join503Sess = await bootV2Session({
+    config,
+    store: join503Store,
+    transport: {
+      ...mock3.transport,
+      async joinEpoch() {
+        const persisted = JSON.parse(await join503Store.readProgress(config.deploymentId));
+        assert.equal(persisted.joinStatus, JoinStatus.Posting);
+        assert.equal(persisted.joinedEpoch, String(e));
+        assert.equal(persisted.joinCommitment, '123456789');
+        if (joinPostBehavior === '503') throw new v.V2HttpError(503, 'Join Unavailable', null);
+        if (joinPostBehavior === '400') throw new v.V2HttpError(400, 'Invalid Join Proof', null);
+        return { queued: true };
+      },
+    },
+    joinEpochImpl: async ({ transport: t, epoch: ep }) => {
+      await t.joinEpoch(ep, { join_gate_inputs: { c_e: '123456789' } }, null);
+      return { queued: true };
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    openLeaseTtlSecs: 300,
+    sessionId: 'join-503-open',
+  });
+  const origJoinEpochRec = join503Sess.getState().epochRecord.bind(join503Sess.getState());
+  Object.defineProperty(join503Sess.getState(), 'epochRecord', {
+    configurable: true,
+    value: ep => ({ ...origJoinEpochRec(ep), enrollmentMembers: syncedEnrollmentMembers }),
+  });
+
+  // (a) Definite 400 -> Rejected (keeps joinSessionId Rollover Separation taint, retryable!).
+  await assert.rejects(() => join503Sess.joinEpoch({ epoch: e }), /Invalid Join Proof/);
+  assert.equal(join503Sess.getProgress().joinStatus, JoinStatus.Rejected);
+  assert.equal(join503Sess.getProgress().joinSessionId, 'join-503-open');
+  await assert.rejects(() => join503Sess.claimPersona({ epoch: e, slot: 0 }), /Rollover Separation/);
+
+  // (b) 503 on retry -> Unknown; stays Unknown on sync when absent; heals to Confirmed when commitment lands!
+  joinPostBehavior = '503';
+  await assert.rejects(() => join503Sess.joinEpoch({ epoch: e }), /Join Unavailable/);
+  assert.equal(join503Sess.getProgress().joinStatus, JoinStatus.Unknown);
+  await assert.rejects(() => join503Sess.joinEpoch({ epoch: e }), /pending log reconciliation/);
+  await join503Sess.sync(60);
+  assert.equal(join503Sess.getProgress().joinStatus, JoinStatus.Unknown);
+  syncedEnrollmentMembers = ['123456789'];
+  await join503Sess.sync(90);
+  assert.equal(join503Sess.getProgress().joinStatus, JoinStatus.Confirmed);
+  await assert.rejects(() => join503Sess.joinEpoch({ epoch: e }), /Rollover join already recorded/);
+
+  // Pure reconcileJoinFromState unit check: heals Rejected/Unknown on match, never auto-rejects on absence!
+  const recJoinStay = reconcileJoinFromState(
+    { ...emptyRolloverProgress(), joinedEpoch: '2', joinSessionId: 's1', joinStatus: JoinStatus.Unknown, joinCommitment: '999' },
+    [],
+  );
+  assert.equal(recJoinStay.changed, false);
+  const recJoinHeal = reconcileJoinFromState(
+    { ...emptyRolloverProgress(), joinedEpoch: '2', joinSessionId: 's1', joinStatus: JoinStatus.Rejected, joinCommitment: '999' },
+    ['999'],
+  );
+  assert.equal(recJoinHeal.changed, true);
+  assert.equal(recJoinHeal.progress.joinStatus, JoinStatus.Confirmed);
+  join503Sess.dispose();
+
+  // 11. Real AbortController cancels in-flight WASM fetch cleanly on yield/steal -> parks WITHOUT throwing/alarm!
+  const wasmAbortLocks = createMemoryLockManager();
+  const wasmAbortStore = createMemoryV2Store();
+  const WasmAbortBC = makeFakeBC();
+  let wasmFetchEnteredRes;
+  const wasmFetchEntered = new Promise(r => { wasmFetchEnteredRes = r; });
+  let capturedWasmSignal = null;
+  const wasmTab1Promise = bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: expectedSha256,
+    allowReinit: true,
+    store: wasmAbortStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: (_url, init = {}) => new Promise((_resolve, reject) => {
+      capturedWasmSignal = init.signal;
+      wasmFetchEnteredRes();
+      init.signal.addEventListener('abort', () => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      }, { once: true });
+    }),
+    nowSec: () => 50,
+    sessionId: 'wasm-abort-1',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: WasmAbortBC,
+    storageTarget: null,
+    lockManager: wasmAbortLocks,
+  });
+  await wasmFetchEntered;
+  assert.equal(capturedWasmSignal.aborted, false);
+  const wasmTab2 = await bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: expectedSha256,
+    store: wasmAbortStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: async () => ({ ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() }),
+    nowSec: () => 55,
+    sessionId: 'wasm-abort-2',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: WasmAbortBC,
+    storageTarget: null,
+    lockManager: wasmAbortLocks,
+  });
+  const wasmTab2Posture = await wasmTab2.takeOver({ timeoutMs: 200 });
+  assert.equal(wasmTab2Posture.gate, SessionGate.Ready);
+  // Real AbortController MUST have aborted Tab 1's in-flight WASM fetch, and Tab 1 MUST resolve Parked (no false alarm)!
+  assert.equal(capturedWasmSignal.aborted, true);
+  const wasmTab1 = await wasmTab1Promise;
+  assert.equal(wasmTab1.getPosture().gate, SessionGate.Parked);
+  wasmTab2.dispose();
+  wasmTab1.dispose();
+
+  // 12. External compromise alarm arriving during takeover MUST NOT be hidden by Parked / "Use here"!
+  const alarmTakeoverLocks = createMemoryLockManager();
+  const alarmTakeoverStore = createMemoryV2Store();
+  const AlarmTakeoverBC = makeFakeBC();
+  let holdLock = await tryAcquireOriginWriterLock({ lockManager: alarmTakeoverLocks });
+  let badWasmEnteredRes;
+  const badWasmEntered = new Promise(r => { badWasmEnteredRes = r; });
+  let releaseBadWasm;
+  const badWasmGate = new Promise(r => { releaseBadWasm = r; });
+  const alarmTakeoverPostures = [];
+  const alarmTab = await bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: wasmBindings,
+    expectedWasmSha256: '0'.repeat(64),
+    allowReinit: true,
+    store: alarmTakeoverStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: async () => {
+      badWasmEnteredRes();
+      await badWasmGate;
+      return { ok: true, status: 200, redirected: false, type: 'basic', arrayBuffer: async () => wasmArrayBuf() };
+    },
+    nowSec: () => 50,
+    sessionId: 'alarm-during-takeover',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: AlarmTakeoverBC,
+    storageTarget: null,
+    lockManager: alarmTakeoverLocks,
+    onPosture: p => alarmTakeoverPostures.push(p),
+  });
+  assert.equal(alarmTab.getPosture().gate, SessionGate.Parked);
+  await holdLock.release();
+  const takeoverDuringAlarm = alarmTab.takeOver({ timeoutMs: 200 });
+  await badWasmEntered;
+  // Peer broadcasts compromise alarm mid-takeover!
+  const peerAlarmBus = createCrossTabAlarmBus({ BroadcastChannelCtor: AlarmTakeoverBC, storageTarget: null, windowTarget: null });
+  peerAlarmBus.broadcastAlarm({ kind: v.AuditAlarmKind.ConsistencyProofFailed, message: 'Peer fork during takeover' });
+  peerAlarmBus.close();
+  releaseBadWasm();
+  const afterTakeoverAlarm = await takeoverDuringAlarm;
+  assert.equal(afterTakeoverAlarm.gate, SessionGate.HaltedCompromise);
+  assert.equal(alarmTab.getPosture().gate, SessionGate.HaltedCompromise);
+  assert.equal(formatV2PostureStatus(alarmTab.getPosture()).showTakeOver, false);
+  alarmTab.dispose();
 });
