@@ -223,9 +223,12 @@ export function mountBoardController({
           commentItems: verifiedComments,
         });
 
+        const ownPks = new Set(
+          [ctx.identity?.personaPk0Hex, ctx.identity?.persistentPersonaPk0Hex].filter(Boolean),
+        );
         const ownPostIds = new Set(
           verifiedPosts
-            .filter(p => p.op === BoardOp.CreatePost && p.authorPkHex === ctx.identity?.personaPk0Hex)
+            .filter(p => p.op === BoardOp.CreatePost && ownPks.has(p.authorPkHex))
             .map(p => p.objectId),
         );
         if (ownPostIds.size > 0 && rawResponses.length > 0) {

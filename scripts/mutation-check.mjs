@@ -1789,6 +1789,14 @@ const MUTANTS = [
     description: 'deriveOnboardingView skips ClaimRolloverPersona on Term 2+ rollover before K_board wrap',
   },
   {
+    id: 'OB10',
+    file: 'pwa/v2/vault.mjs',
+    suite: 'tests/v2/onboarding.mjs',
+    target: '      if (typeof claim.wrapOwnerPkE === \'string\' && claim.wrapOwnerPkE.toLowerCase() === wrapOwnerPkHex) {',
+    replacement: '      if (true) {',
+    description: 'deriveMemberIdentity adopts legacy epoch claim without verifying wrapOwnerPkE ownership',
+  },
+  {
     id: 'BC01',
     file: 'pwa/v2/blob_cache.mjs',
     suite: 'tests/v2/onboarding.mjs',

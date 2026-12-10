@@ -8,6 +8,7 @@ import {
   deriveEpochCommitment,
   derivePersonaSeed,
   deriveRootSecretS,
+  deriveWrapOwnerKeypair,
 } from '../../sdk/v2/crypto.mjs';
 import { AdmitKind, canonical } from '../../sdk/v2/types.mjs';
 import {
@@ -90,10 +91,13 @@ export function parseRecoveryMnemonic(rawPhrase) {
  * Pure derivation of a member's v2 protocol identity and deterministic persistent slot-0
  * persona key for `(entropy, deploymentId, epoch)`.
  *
- * `personaEpoch` defaults to the community's `initialEpoch` (1n) so a member keeps their
- * stable `persona_pk`, `@handle`, and moderator standing across term rollovers (specs/OPERATOR_BLIND_V2.md §2).
+ * `personaSeed0` anchors to `initialEpoch` (1n) so members keep a stable `persona_pk`,
+ * `@handle`, and moderator standing across term rollovers (specs/OPERATOR_BLIND_V2.md §2).
+ * If `protocolState` already contains a confirmed slot-0 claim in `epoch` submitted under
+ * the legacy per-epoch derivation (bound to this member's exact `wrapOwnerPkHex`), it
+ * adopts that active claim's keypair for `epoch` so existing claims stay recognized and signable.
  */
-export function deriveMemberIdentity({ entropy, deploymentId, epoch, initialEpoch = 1n }) {
+export function deriveMemberIdentity({ entropy, deploymentId, epoch, initialEpoch = 1n, protocolState = null }) {
   if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
     throw new Error('Expected 16-byte member entropy');
   }
@@ -101,16 +105,60 @@ export function deriveMemberIdentity({ entropy, deploymentId, epoch, initialEpoc
   const rootS = deriveRootSecretS(entropy, deploymentId);
   const directoryId = String(deriveDirectoryId(dHash, rootS));
   const targetEpoch = BigInt(epoch);
+  const anchorEpoch = BigInt(initialEpoch);
   const [, commitment] = deriveEpochCommitment(dHash, rootS, targetEpoch);
-  const personaSeed0 = derivePersonaSeed(entropy, deploymentId, BigInt(initialEpoch), 0);
-  const personaPk0 = ed25519.getPublicKey(personaSeed0);
+  const persistentSeed = derivePersonaSeed(entropy, deploymentId, anchorEpoch, 0);
+  const persistentPk = ed25519.getPublicKey(persistentSeed);
+  const persistentPkHex = bytesToHex(persistentPk).toLowerCase();
+  const wrapOwnerPkHex = bytesToHex(deriveWrapOwnerKeypair(entropy, deploymentId, targetEpoch).publicKey).toLowerCase();
+
+  let personaSeed0 = persistentSeed;
+  let personaPk0 = persistentPk;
+  let personaPk0Hex = persistentPkHex;
+
+  if (protocolState?.claims instanceof Map && targetEpoch !== anchorEpoch) {
+    let hasPersistentClaim = false;
+    let legacySeed = null;
+    let legacyPk = null;
+    let legacyPkHex = null;
+    for (const claim of protocolState.claims.values()) {
+      if (BigInt(claim.epoch) !== targetEpoch || Number(claim.slot) !== 0 || typeof claim.pk !== 'string') {
+        continue;
+      }
+      const pkLower = claim.pk.toLowerCase();
+      if (pkLower === persistentPkHex) {
+        hasPersistentClaim = true;
+        break;
+      }
+      if (typeof claim.wrapOwnerPkE === 'string' && claim.wrapOwnerPkE.toLowerCase() === wrapOwnerPkHex) {
+        if (!legacySeed) {
+          legacySeed = derivePersonaSeed(entropy, deploymentId, targetEpoch, 0);
+          legacyPk = ed25519.getPublicKey(legacySeed);
+          legacyPkHex = bytesToHex(legacyPk).toLowerCase();
+        }
+        if (pkLower === legacyPkHex) {
+          personaSeed0 = legacySeed;
+          personaPk0 = legacyPk;
+          personaPk0Hex = legacyPkHex;
+        }
+      }
+    }
+    if (hasPersistentClaim) {
+      personaSeed0 = persistentSeed;
+      personaPk0 = persistentPk;
+      personaPk0Hex = persistentPkHex;
+    }
+  }
+
   return {
     directoryId,
     rootS,
     epochCommitment: String(commitment),
     personaSeed0,
     personaPk0,
-    personaPk0Hex: bytesToHex(personaPk0).toLowerCase(),
+    personaPk0Hex,
+    persistentPersonaPk0Hex: persistentPkHex,
+    wrapOwnerPkHex,
   };
 }
 

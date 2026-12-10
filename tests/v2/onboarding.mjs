@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import * as v from '../../sdk/v2/index.mjs';
 import { SessionGate } from '../../pwa/v2/alarm.mjs';
@@ -528,6 +529,72 @@ test('deriveOnboardingView projects all 10 onboarding and restore steps purely f
   });
   assert.equal(term2Ready.step, OnboardingStep.EnrolledReady, 'Re-enrolled member must keep original handle without re-naming');
   assert.equal(term2Ready.handle, 'alice');
+
+  // 13. Pre-existing legacy per-epoch Term 2 claim (bound by matching wrapOwnerPkE) is adopted
+  // cleanly so members who rolled over before persistent persona keys aren't stuck in AwaitClaimConfirmation;
+  // a spoofed claim with a different wrapOwnerPkE is rejected.
+  const legacySeed = v.derivePersonaSeed(entropy, d, term2Epoch, 0);
+  const legacyPkHex = bytesToHex(ed25519.getPublicKey(legacySeed)).toLowerCase();
+  const legacyOwnerHex = bytesToHex(v.deriveWrapOwnerKeypair(entropy, d, term2Epoch).publicKey).toLowerCase();
+  const legacyClaims = new Map([
+    [16n, { epoch: term2Epoch, slot: 0, pk: legacyPkHex, wrapOwnerPkE: legacyOwnerHex }],
+  ]);
+  const legacyNames = new Map([
+    [17n, { claimSeq: 16n, epoch: term2Epoch, digest: 'cc'.repeat(32) }],
+  ]);
+  const legacyState = {
+    liveEpoch: term2Epoch,
+    latestEpoch: term2Epoch,
+    admissionRoster: () => [term2Id.directoryId],
+    epochRecord: () => ({ enrollmentMembers: [term2Id.epochCommitment] }),
+    claims: legacyClaims,
+    names: legacyNames,
+  };
+  const legacyResolved = {
+    owners: new Map([
+      ['river-harbor-58', { status: 'active', ownerClaimSeq: 16n, personaPk: hexToBytes(legacyPkHex) }],
+    ]),
+  };
+  const adoptedView = deriveOnboardingView({
+    deploymentId: d,
+    initialEpoch: 1n,
+    vault: { ...baseVault, boardKeys: { [String(term2Epoch)]: '55'.repeat(32) }, handle: null },
+    protocolState: legacyState,
+    progress: {
+      ...emptyRolloverProgress(),
+      claimedSlots: {
+        [`${String(term2Epoch)}:0`]: {
+          status: ClaimSlotStatus.Confirmed,
+          sessionId: 'open-1',
+          personaPkHex: legacyPkHex,
+          nullifier: null,
+          linkTag: null,
+          retryCount: 0,
+        },
+      },
+    },
+    sessionPosture: readyPosture,
+    resolvedHandles: legacyResolved,
+  });
+  assert.equal(adoptedView.step, OnboardingStep.EnrolledReady, 'Legacy Term 2 claim must resolve to EnrolledReady');
+  assert.equal(adoptedView.identity.personaPk0Hex, legacyPkHex);
+  assert.equal(adoptedView.handle, 'river-harbor-58');
+
+  // Negative check: mismatched wrapOwnerPkE must NOT adopt the legacy claim.
+  const spoofedClaims = new Map([
+    [16n, { epoch: term2Epoch, slot: 0, pk: legacyPkHex, wrapOwnerPkE: '00'.repeat(32) }],
+  ]);
+  const spoofedView = deriveOnboardingView({
+    deploymentId: d,
+    initialEpoch: 1n,
+    vault: { ...baseVault, boardKeys: { [String(term2Epoch)]: '55'.repeat(32) }, handle: null },
+    protocolState: { ...legacyState, claims: spoofedClaims },
+    progress: emptyRolloverProgress(),
+    sessionPosture: readyPosture,
+    resolvedHandles: legacyResolved,
+  });
+  assert.equal(spoofedView.identity.personaPk0Hex, identity.personaPk0Hex, 'Mismatched wrapOwnerPkE must stay on persistent key');
+  assert.equal(spoofedView.standing.confirmedClaimSeq, null);
 });
 
 test('verified blob cache rejects tampered cached bytes and createDefaultBlobCredential skips PoW for cached blobs or boardKey read-tokens', async () => {

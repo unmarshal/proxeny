@@ -246,16 +246,69 @@ export function mountOnboardingController({
   async function tryRecoverBoardKeyFromWrap(runtime, view, vaultRecord) {
     const session = runtime?.session;
     const config = runtime?.config;
-    if (!session || !config || !vaultRecord || !view?.standing?.confirmedClaimSeq) {
+    const protocolState = session?.getState?.();
+    if (!session || !config || !vaultRecord || !view?.targetEpoch) {
       return false;
     }
     const ep = BigInt(view.targetEpoch);
-    const claimSeq = BigInt(view.standing.confirmedClaimSeq);
     const entropy = hexToBytes(vaultRecord.entropyHex);
+
+    // If this member is an active Admin, unwrap K_board(e) directly from OpenEpoch's AdminWrap.
+    if (protocolState) {
+      const adminInfo = deriveAdminSigningActor({
+        entropy,
+        deploymentId: config.deploymentId,
+        adminSet: protocolState.adminSet,
+      });
+      if (adminInfo.isAdmin) {
+        try {
+          const bk = await session.unwrapAdminEpochKey({ epoch: ep, entropy });
+          const nextBoardKeys = { ...vaultRecord.boardKeys, [view.targetEpoch]: bytesToHex(bk) };
+          if (typeof protocolState.unwrapBackchainKeys === 'function') {
+            try {
+              const chain = protocolState.unwrapBackchainKeys(ep, bk);
+              for (const [kEp, kBytes] of chain.entries()) {
+                nextBoardKeys[String(kEp)] = bytesToHex(kBytes);
+              }
+            } catch { /* Keep current epoch key. */ }
+          }
+          const saved = await activeVault.save({
+            ...vaultRecord,
+            boardKeys: nextBoardKeys,
+            ...(view.standing?.confirmedClaimSeq ? { handleClaimSeq: view.standing.confirmedClaimSeq } : {}),
+          });
+          if (saved.status !== VaultStatus.Saved) {
+            throw new Error(`Could not save administrator term key (${saved.status})`);
+          }
+          await ensureResolvedHandles(runtime, { force: true });
+          return true;
+        } catch {
+          // Fall through to wrap batch recovery if admin wrap is unavailable.
+        }
+      }
+    }
+
+    if (!view?.standing?.confirmedClaimSeq) {
+      return false;
+    }
+    const claimSeq = BigInt(view.standing.confirmedClaimSeq);
+    // Reuse any held board key within the Coordinator's read-token window to avoid PoW during rollover.
+    let priorCredential;
+    const heldEpochs = Object.entries(vaultRecord.boardKeys ?? {})
+      .filter(([, hex]) => typeof hex === 'string' && hex.length === 64)
+      .sort((a, b) => (BigInt(b[0]) > BigInt(a[0]) ? 1 : -1));
+    if (heldEpochs.length > 0) {
+      const [priorEpStr, priorKeyHex] = heldEpochs[0];
+      priorCredential = {
+        kind: 'read-token',
+        token: deriveReadToken(hexToBytes(priorKeyHex), config.deploymentId, BigInt(priorEpStr)),
+      };
+    }
     const result = await session.fetchWrapForClaim({
       epoch: ep,
       claimSeq,
       entropy,
+      ...(priorCredential ? { credential: priorCredential } : {}),
     });
     if (result?.status !== 'found' || !(result.boardKey instanceof Uint8Array)) {
       return false;

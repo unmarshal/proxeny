@@ -219,7 +219,7 @@ export function deriveOnboardingView({
   }
 
   const entropy = hexToBytes(vault.entropyHex);
-  const identity = deriveMemberIdentity({ entropy, deploymentId, epoch: targetEpoch, initialEpoch });
+  const identity = deriveMemberIdentity({ entropy, deploymentId, epoch: targetEpoch, initialEpoch, protocolState });
   const standing = detectMemberStanding({ identity, protocolState, targetEpoch });
   const boardKeyHex = vault.boardKeys?.[epochStr] ?? null;
   const verifiedHandle = findOwnedHandle({ resolvedHandles, personaPkHex: identity.personaPk0Hex });
