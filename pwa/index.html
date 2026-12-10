@@ -39,6 +39,7 @@
       </nav>
 
       <div class="rail-controls">
+        <button id="open-guide-btn" type="button" class="ghost compact" hidden>Guide</button>
         <button id="open-how-it-works" type="button" class="ghost compact">About</button>
         <button id="theme-toggle" type="button" class="ghost compact" aria-label="Toggle color theme">Light</button>
         <button id="lock-btn" type="button" class="ghost compact" hidden>Lock</button>
@@ -111,6 +112,16 @@
       <p>You can protect your recovery phrase on this device with Face ID / Touch ID (WebAuthn PRF passkey) or a local device passphrase. Locking immediately clears keys from memory.</p>
       <p class="info-dialog-proto">This private community runs on the open <a href="https://proxeny.net" target="_blank" rel="noopener noreferrer">proxeny.net</a> protocol.</p>
     </div>
+  </dialog>
+  <dialog id="member-guide-dialog" class="info-dialog" aria-labelledby="member-guide-dialog-title">
+    <div class="info-dialog-head">
+      <div>
+        <span class="eyebrow">Members in good standing</span>
+        <h3 id="member-guide-dialog-title">Community guide</h3>
+      </div>
+      <button type="button" id="member-guide-close" class="ghost compact">Close</button>
+    </div>
+    <div id="member-guide-dialog-body" class="info-dialog-body community-prose"></div>
   </dialog>
 </body>
 </html>

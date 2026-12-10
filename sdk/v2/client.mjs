@@ -286,10 +286,45 @@ export async function submitGovernance({ transport, state, payload, admins, nonc
   return { ...result, authorization };
 }
 
-export async function submitModeration({ transport, state, action, admin, admins, actorIndex, nonce = random(16) }) {
+export async function submitModAccept({ transport, state, personaSeed, moderator }) {
+  const personaPk = ed25519.getPublicKey(bytes(personaSeed, 32));
+  const personaPkHex = bytesToHex(personaPk);
+  const personaPkHash = wireHex(c.digest(personaPk));
+  const modEdPkHex = bytesToHex(ed25519.getPublicKey(bytes(moderator?.ed25519, 32)));
+  const modMldsaPkHex = typeof moderator?.mldsa65PkHex === 'string'
+    ? moderator.mldsa65PkHex.toLowerCase()
+    : bytesToHex(bytes(moderator?.mldsa65PublicKey));
+  const keys = { ed25519: modEdPkHex, mldsa65: modMldsaPkHex };
+  const keysDigest = wireHex(c.hashValue(keys));
+  const msg = c.modAcceptSigPreimage(state.deploymentId, personaPkHash, keysDigest);
+  const personaSig = sign(personaSeed, msg);
+  const signatures = signHybridValue(moderator, msg, random(32));
+  const result = await transport.submitModAccept({
+    persona_pk: personaPkHex,
+    keys,
+    signatures,
+    persona_sig: personaSig,
+  });
+  return { ...result, keys, personaPkHex };
+}
+
+export async function submitModeration({ transport, state, action, admin, admins, moderator, actorIndex, nonce = random(16) }) {
+  const authModes = [Boolean(admin), Boolean(admins), Boolean(moderator)].filter(Boolean).length;
+  if (authModes !== 1) {
+    throw new Error('Expected exactly one moderation authority (admin, admins, or moderator)');
+  }
+  const role = moderator ? 'bound_moderator' : 'admin';
   const msg = c.moderationSigPreimage(state.deploymentId, wireDecimal(action.epoch), ModerationKind[action.kind],
-    'admin', wireHex(c.hashValue(action)), nonce);
-  const authorization = admins ? ['quorum', Number(unsigned(actorIndex, 65535n)), quorum(admins, msg)] : ['admin', indexed(admin, msg)];
+    role, wireHex(c.hashValue(action)), nonce);
+  let authorization;
+  if (moderator) {
+    const modEdPkHex = bytesToHex(ed25519.getPublicKey(bytes(moderator.ed25519, 32)));
+    authorization = ['moderator', modEdPkHex, signHybridValue(moderator, msg, random(32))];
+  } else if (admins) {
+    authorization = ['quorum', Number(unsigned(actorIndex, 65535n)), quorum(admins, msg)];
+  } else {
+    authorization = ['admin', indexed(admin, msg)];
+  }
   const result = await transport.submitModeration({ action, nonce: bytesToHex(nonce), authorization });
   return { ...result, authorization };
 }

@@ -2,6 +2,7 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { deriveEpochKemKeypair, deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
+import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import { attachLinkGuard } from './link_guard.mjs';
 import {
   deriveDmThreadHash,
@@ -11,6 +12,7 @@ import {
   projectDmConversations,
   sealDirectMessage,
 } from './messages.mjs';
+import { countUnreadDirectMessages } from './unread.mjs';
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -100,6 +102,7 @@ export function mountMessagesController({
   getContext,
   onToggleSavedHandle,
   onToggleIgnoredPeer,
+  onMarkDmsSeen = null,
 }) {
   let active = false;
   let loading = false;
@@ -109,6 +112,7 @@ export function mountMessagesController({
   let showIgnored = false;
   let selectedPeerPk = null;
   let draftNewPeerPk = '';
+  let pendingDeleteMsgId = null;
   let verifiedItems = [];
   let loadedKey = null;
 
@@ -154,9 +158,13 @@ export function mountMessagesController({
 
   function updateMessagesBadge(conversations = []) {
     if (!badgeEl) return;
-    const incoming = conversations.reduce((sum, c) => sum + (c.ignored ? 0 : c.incomingCount), 0);
-    badgeEl.textContent = incoming > 0 ? String(incoming) : '';
-    badgeEl.hidden = incoming === 0;
+    const ctx = getContext();
+    const { totalUnread } = countUnreadDirectMessages({
+      conversations,
+      seenDmIds: ctx?.vaultRecord?.seenDmIds ?? [],
+    });
+    badgeEl.textContent = totalUnread > 0 ? String(totalUnread) : '';
+    badgeEl.hidden = totalUnread === 0;
   }
 
   async function runBusy(label, fn) {
@@ -308,6 +316,10 @@ export function mountMessagesController({
       ignoredPks: ignoredSet,
       showIgnored,
     });
+    const { unreadByPeer } = countUnreadDirectMessages({
+      conversations: allConversations,
+      seenDmIds: ctx.vaultRecord?.seenDmIds ?? [],
+    });
     updateMessagesBadge(allConversations);
 
     if (!showIgnored && selectedPeerPk && ignoredSet.has(selectedPeerPk)) {
@@ -315,6 +327,17 @@ export function mountMessagesController({
     }
     if (!selectedPeerPk && conversations.length > 0) {
       selectedPeerPk = conversations[0].peerPkHex;
+    }
+
+    // Automatically mark incoming messages in the currently visible active conversation as seen.
+    if (selectedPeerPk && onMarkDmsSeen && unreadByPeer.has(selectedPeerPk)) {
+      const openConv = allConversations.find(c => c.peerPkHex === selectedPeerPk);
+      const unseenIds = (openConv?.messages ?? [])
+        .filter(m => !m.isOwn && !m.deleted)
+        .map(m => m.objectId);
+      if (unseenIds.length > 0) {
+        void onMarkDmsSeen(unseenIds).then(() => updateMessagesBadge(allConversations));
+      }
     }
 
     const children = [
@@ -440,16 +463,18 @@ export function mountMessagesController({
       ? conversations.map(conv => {
         const label = conv.peerHandle ? `@${conv.peerHandle}` : `key:${conv.peerPkHex.slice(0, 8)}`;
         const isSelected = selectedPeerPk === conv.peerPkHex;
+        const peerUnread = unreadByPeer.get(conv.peerPkHex) ?? 0;
         return el('li', {}, [
           el('button', {
             type: 'button',
             'aria-pressed': isSelected ? 'true' : 'false',
             onClick: () => {
               selectedPeerPk = conv.peerPkHex;
+              pendingDeleteMsgId = null;
               render();
             },
           }, [
-            el('strong', { textContent: conv.ignored ? `${label} (archived)` : label }),
+            el('strong', { textContent: `${peerUnread > 0 && !isSelected ? `● (${peerUnread}) ` : ''}${conv.ignored ? `${label} (archived)` : label}` }),
             el('small', { textContent: `${conv.lastPreview.slice(0, 60)}${conv.lastCreatedAt ? ` · ${formatTimestamp(conv.lastCreatedAt)}` : ''}` }),
           ]),
         ]);
@@ -569,14 +594,35 @@ export function mountMessagesController({
                 className: 'ghost chat-delete-btn',
                 disabled,
                 textContent: 'Delete',
-                onClick: () => void runBusy('Deleting message…', () => sendDm({
-                  peer: activePeer,
-                  op: DmOp.DeleteMessage,
-                  targetMessageId: msg.objectId,
-                })),
+                onClick: () => {
+                  pendingDeleteMsgId = msg.objectId;
+                  render();
+                },
               })
               : null,
           ]),
+          pendingDeleteMsgId === msg.objectId && activePeer
+            ? buildInlineConfirmCard({
+              title: 'Delete message',
+              does: 'Marks this direct message as deleted for both participants.',
+              finalNote: 'This cannot be undone.',
+              confirmLabel: 'Delete message',
+              tone: ConfirmTone.Danger,
+              disabled,
+              onConfirm: () => {
+                pendingDeleteMsgId = null;
+                void runBusy('Deleting message…', () => sendDm({
+                  peer: activePeer,
+                  op: DmOp.DeleteMessage,
+                  targetMessageId: msg.objectId,
+                }));
+              },
+              onCancel: () => {
+                pendingDeleteMsgId = null;
+                render();
+              },
+            })
+            : null,
         ]);
       });
 
@@ -645,6 +691,7 @@ export function mountMessagesController({
     dispose() {
       document.removeEventListener('keydown', onMessagesKeyDown);
       active = false;
+      pendingDeleteMsgId = null;
       verifiedItems = [];
       loadedKey = null;
       updateMessagesBadge([]);

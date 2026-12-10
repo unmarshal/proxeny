@@ -1,11 +1,19 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
-import { deriveHkdf, qrSas6Digit } from '../../sdk/v2/crypto.mjs';
+import { deriveHkdf, digest, qrSas6Digit } from '../../sdk/v2/crypto.mjs';
 import { decodeBase64, encodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { XWING_PUBKEY_BYTES } from './board.mjs';
 
 const DECIMAL_RE = /^(?:0|[1-9]\d*)$/u;
+const HEX_16B_RE = /^[0-9a-f]{32}$/u;
+const HEX_32B_RE = /^[0-9a-f]{64}$/u;
+const HEX_64B_RE = /^[0-9a-f]{128}$/u;
+
+export const ModeratorRosterOp = Object.freeze({
+  Appoint: 'appoint',
+  Revoke: 'revoke',
+});
 
 export const ScannedQrKind = Object.freeze({
   DirectAdmit: 'direct_admit',
@@ -69,6 +77,93 @@ export function deriveAdminSigningActor({ entropy, deploymentId, adminSet }) {
     }
   }
   return { isAdmin: false, index: -1, actor: null, ed25519PkHex: keys.ed25519PkHex };
+}
+
+/**
+ * Deterministically derives a member's hybrid (Ed25519 + ML-DSA-65) moderator signing keypair
+ * from `(entropy, deploymentId)` for `ModAccept` and moderator-signed `Moderation` leaves.
+ */
+export function deriveModeratorSigningKeypairs(entropy, deploymentId) {
+  if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
+    throw new Error('Expected 16-byte member entropy');
+  }
+  if (typeof deploymentId !== 'string' || deploymentId.length === 0) {
+    throw new Error('Expected non-empty deploymentId');
+  }
+  const ed25519Seed = deriveHkdf(entropy, ['proxeny-mod-ed25519-v2', deploymentId], 32);
+  const mldsa65Seed = deriveHkdf(entropy, ['proxeny-mod-mldsa65-v2', deploymentId], 32);
+  const ed25519Pk = ed25519.getPublicKey(ed25519Seed);
+  const mldsa = ml_dsa65.keygen(mldsa65Seed);
+  return {
+    ed25519: ed25519Seed,
+    ed25519Seed,
+    ed25519Pk,
+    ed25519PkHex: bytesToHex(ed25519Pk).toLowerCase(),
+    mldsa65: mldsa.secretKey,
+    mldsa65SecretKey: mldsa.secretKey,
+    mldsa65PublicKey: mldsa.publicKey,
+    mldsa65PkHex: bytesToHex(mldsa.publicKey).toLowerCase(),
+  };
+}
+
+/**
+ * Pure lookup of a persona's `ModAccept` and `SetModeratorRoster` standing in `protocolState`.
+ * `acceptedModerators` maps `sha256(persona_pk) -> mod_ed25519_pk`; `activeModerators` maps
+ * `mod_ed25519_pk -> sha256(persona_pk)`.
+ */
+export function resolvePersonaModeratorStatus({ protocolState, personaPkHex }) {
+  if (!protocolState || typeof personaPkHex !== 'string' || !HEX_32B_RE.test(personaPkHex.toLowerCase())) {
+    return { personaPkHashHex: null, acceptedModPkHex: null, isAccepted: false, isActive: false };
+  }
+  const personaPkHashHex = digest(hexToBytes(personaPkHex.toLowerCase()));
+  const acceptedMap = protocolState.acceptedModerators instanceof Map ? protocolState.acceptedModerators : new Map();
+  const activeMap = protocolState.activeModerators instanceof Map ? protocolState.activeModerators : new Map();
+
+  let acceptedModPkHex = acceptedMap.get(personaPkHashHex) ?? null;
+  let activeModPkHex = null;
+  for (const [modPkHex, boundHashHex] of activeMap.entries()) {
+    if (String(boundHashHex).toLowerCase() === personaPkHashHex) {
+      activeModPkHex = String(modPkHex).toLowerCase();
+      break;
+    }
+  }
+  if (!acceptedModPkHex && activeModPkHex) {
+    acceptedModPkHex = activeModPkHex;
+  }
+  return {
+    personaPkHashHex,
+    acceptedModPkHex: acceptedModPkHex ? String(acceptedModPkHex).toLowerCase() : null,
+    isAccepted: Boolean(acceptedModPkHex),
+    isActive: Boolean(activeModPkHex),
+  };
+}
+
+/**
+ * Pure builder for the next `AuthorityGovPayload::SetModeratorRoster.moderators` array.
+ * Fails closed if appointing a key that has not published `ModAccept` in `protocolState`.
+ */
+export function buildNextModeratorRoster({ protocolState, targetModPkHex, op }) {
+  if (op !== ModeratorRosterOp.Appoint && op !== ModeratorRosterOp.Revoke) {
+    throw new Error(`Unknown ModeratorRosterOp: ${String(op)}`);
+  }
+  const normalizedTarget = typeof targetModPkHex === 'string' ? targetModPkHex.toLowerCase() : '';
+  if (!HEX_32B_RE.test(normalizedTarget)) {
+    throw new Error('Moderator signing key must be 32-byte lowercase hex');
+  }
+  const activeMap = protocolState?.activeModerators instanceof Map ? protocolState.activeModerators : new Map();
+  const acceptedMap = protocolState?.acceptedModerators instanceof Map ? protocolState.acceptedModerators : new Map();
+
+  const nextSet = new Set([...activeMap.keys()].map(pk => String(pk).toLowerCase()));
+  if (op === ModeratorRosterOp.Appoint) {
+    const isAccepted = [...acceptedMap.values()].some(pk => String(pk).toLowerCase() === normalizedTarget);
+    if (!isAccepted) {
+      throw new Error('Target persona must publish ModAccept before being appointed as moderator');
+    }
+    nextSet.add(normalizedTarget);
+  } else {
+    nextSet.delete(normalizedTarget);
+  }
+  return [...nextSet].sort();
 }
 
 /**
@@ -152,6 +247,145 @@ export function parseScannedQrPayload(rawText, expectedDeploymentId) {
 export function computeDirectAdmitSas({ deploymentId, directoryId, publicKey, adminNonce }) {
   const sas = qrSas6Digit(deploymentId, BigInt(directoryId), publicKey, adminNonce);
   return String(sas).padStart(6, '0');
+}
+
+/**
+ * Encodes the Admin's 16-byte `adminNonce` challenge so the Member can independently compute
+ * and compare the identical 6-digit SAS aloud before the Admin signs Direct-Admit.
+ */
+export function encodeDirectAdmitChallenge({ deploymentId, adminNonce }) {
+  if (typeof deploymentId !== 'string' || !deploymentId) {
+    throw new Error('deploymentId is required');
+  }
+  if (!(adminNonce instanceof Uint8Array) || adminNonce.length !== 16) {
+    throw new Error('Expected 16-byte adminNonce');
+  }
+  return JSON.stringify({
+    v: 2,
+    kind: 'direct_admit_challenge',
+    d: deploymentId,
+    n: bytesToHex(adminNonce),
+  });
+}
+
+/**
+ * Strictly parses an Admin's Direct-Admit SAS challenge QR or pasted 32-hex nonce.
+ */
+export function parseDirectAdmitChallenge(rawText, expectedDeploymentId) {
+  if (typeof rawText !== 'string') {
+    return { ok: false, error: 'Challenge payload must be text' };
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Challenge payload is empty' };
+  }
+  if (HEX_16B_RE.test(trimmed.toLowerCase())) {
+    return { ok: true, deploymentId: expectedDeploymentId ?? null, adminNonce: hexToBytes(trimmed.toLowerCase()) };
+  }
+  if (!trimmed.startsWith('{')) {
+    return { ok: false, error: 'Expected a Direct-Admit challenge QR or 32-hex nonce' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, error: 'Invalid JSON in Direct-Admit challenge' };
+  }
+  if (!parsed || typeof parsed !== 'object' || parsed.v !== 2 || parsed.kind !== 'direct_admit_challenge') {
+    return { ok: false, error: 'Unsupported Direct-Admit challenge format' };
+  }
+  if (expectedDeploymentId && parsed.d !== expectedDeploymentId) {
+    return { ok: false, error: 'Challenge is for a different community deployment' };
+  }
+  if (typeof parsed.n !== 'string' || !HEX_16B_RE.test(parsed.n.toLowerCase())) {
+    return { ok: false, error: 'Invalid 16-byte nonce in Direct-Admit challenge' };
+  }
+  return {
+    ok: true,
+    deploymentId: parsed.d,
+    adminNonce: hexToBytes(parsed.n.toLowerCase()),
+  };
+}
+
+/**
+ * Encodes the Admin's signed Direct-Admit confirmation receipt (`cert` + `epoch`) so the Member
+ * can fetch and verify the X-Wing wrapped board key from `GET /v2/epochs/:e/direct-admit/:hash`.
+ */
+export function encodeDirectAdmitConfirm({ deploymentId, epoch, cert }) {
+  if (typeof deploymentId !== 'string' || !deploymentId) {
+    throw new Error('deploymentId is required');
+  }
+  const epStr = String(BigInt(epoch));
+  if (!DECIMAL_RE.test(epStr) || BigInt(epStr) === 0n) {
+    throw new Error('epoch must be a positive integer');
+  }
+  if (!cert || typeof cert !== 'object' || String(cert.admit_kind) !== '1') {
+    throw new Error('Expected DirectQr admission certificate');
+  }
+  return JSON.stringify({
+    v: 2,
+    kind: 'direct_admit_confirm',
+    d: deploymentId,
+    e: epStr,
+    cert,
+  });
+}
+
+/**
+ * Strictly parses an Admin's Direct-Admit confirmation receipt for the expected deployment & member.
+ */
+export function parseDirectAdmitConfirm(rawText, { expectedDeploymentId, expectedDirectoryId } = {}) {
+  if (typeof rawText !== 'string') {
+    return { ok: false, error: 'Confirmation payload must be text' };
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith('{')) {
+    return { ok: false, error: 'Expected a Direct-Admit confirmation QR or JSON receipt' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, error: 'Invalid JSON in Direct-Admit confirmation' };
+  }
+  if (!parsed || typeof parsed !== 'object' || parsed.v !== 2 || parsed.kind !== 'direct_admit_confirm') {
+    return { ok: false, error: 'Unsupported Direct-Admit confirmation format' };
+  }
+  if (expectedDeploymentId && parsed.d !== expectedDeploymentId) {
+    return { ok: false, error: 'Confirmation is for a different community deployment' };
+  }
+  if (typeof parsed.e !== 'string' || !DECIMAL_RE.test(parsed.e) || BigInt(parsed.e) === 0n) {
+    return { ok: false, error: 'Invalid epoch in Direct-Admit confirmation' };
+  }
+  const cert = parsed.cert;
+  if (
+    !cert
+    || typeof cert !== 'object'
+    || String(cert.admit_kind) !== '1'
+    || cert.code_hash_or_zero !== '00'.repeat(32)
+    || typeof cert.directory_id_hash !== 'string'
+    || !DECIMAL_RE.test(cert.directory_id_hash)
+    || BigInt(cert.directory_id_hash) === 0n
+    || typeof cert.e_mint !== 'string'
+    || !DECIMAL_RE.test(cert.e_mint)
+    || typeof cert.valid_epochs !== 'string'
+    || !DECIMAL_RE.test(cert.valid_epochs)
+    || typeof cert.admin_pk !== 'string'
+    || !HEX_32B_RE.test(cert.admin_pk.toLowerCase())
+    || typeof cert.admin_sig !== 'string'
+    || !HEX_64B_RE.test(cert.admin_sig.toLowerCase())
+  ) {
+    return { ok: false, error: 'Malformed Direct-Admit certificate' };
+  }
+  if (expectedDirectoryId && cert.directory_id_hash !== String(expectedDirectoryId)) {
+    return { ok: false, error: 'Direct-Admit certificate is bound to a different Directory ID' };
+  }
+  return {
+    ok: true,
+    deploymentId: parsed.d,
+    epoch: parsed.e,
+    cert,
+  };
 }
 
 function csvEscape(value) {

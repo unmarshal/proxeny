@@ -239,6 +239,8 @@ function parseCliArgs(argv) {
       i += 1;
     } else if (flag === '--enable-v2') {
       options.enableV2Pwa = true;
+    } else if (flag === '--disable-v2') {
+      options.enableV2Pwa = false;
     } else {
       throw new Error('Unknown or incomplete argument: ' + flag);
     }
@@ -254,7 +256,7 @@ export async function build({
   requireV2Circuits = Boolean(communityJsonPath),
   wasmPkgDir,
   expectedWasmSha256,
-  enableV2Pwa = process.env.PROXENY_ENABLE_V2_PWA === '1',
+  enableV2Pwa = process.env.PROXENY_ENABLE_V2_PWA !== '0',
 } = {}) {
   mkdirSync(pwaDir, { recursive: true });
   mkdirSync(resolve(pwaDir, 'artifacts'), { recursive: true });

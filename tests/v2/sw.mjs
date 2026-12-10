@@ -1163,8 +1163,8 @@ test('headless Chrome live SW + flagged pwa/v2/session + open-lease heartbeat pr
       }
     };
 
-    // Probe 1: without ?v2=1, v2 runtime stays disabled with zero Coordinator requests and v1 auth hidden.
-    await cdp.navigate(pwaUrl + '/');
+    // Probe 1: with ?v2=0, v2 runtime stays disabled with zero Coordinator requests and v1 auth hidden.
+    await cdp.navigate(pwaUrl + '/?v2=0');
     const disabledState = await waitForRuntime();
     assert.equal(disabledState.gate, 'disabled');
     assert.equal(disabledState.posture, null);
@@ -1172,8 +1172,8 @@ test('headless Chrome live SW + flagged pwa/v2/session + open-lease heartbeat pr
     assert.equal(disabledState.authHidden, true);
     assert.equal(mockCoord.getRequestCount(), 0);
 
-    // Probe 2: with ?v2=1, SW caches pinned core WASM (glue bundled in member.js), v2 session boots Ready, and heartbeat updates IndexedDB lease.
-    await cdp.navigate(pwaUrl + '/?v2=1');
+    // Probe 2: at default / (no ?v2=1 required), SW caches pinned core WASM (glue bundled in member.js), v2 session boots Ready, and heartbeat updates IndexedDB lease.
+    await cdp.navigate(pwaUrl + '/');
     const enabledState = await waitForRuntime();
     assert.equal(enabledState.gate, 'enabled');
     assert.equal(enabledState.wasmSha256, pinnedCoreSha);

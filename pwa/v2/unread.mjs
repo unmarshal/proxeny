@@ -1,0 +1,225 @@
+import { ed25519 } from '@noble/curves/ed25519.js';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { banCertPreimage, digest } from '../../sdk/v2/crypto.mjs';
+import { canonical } from '../../sdk/v2/types.mjs';
+
+const HEX_16B_RE = /^[0-9a-f]{32}$/u;
+const HEX_32B_RE = /^[0-9a-f]{64}$/u;
+const DECIMAL_RE = /^(?:0|[1-9]\d*)$/u;
+
+export const MAX_SEEN_IDS = 500;
+export const MAX_MOD_REASON_LEN = 200;
+
+export const ServerMuteOp = Object.freeze({
+  Mute: 'mute',
+  Unmute: 'unmute',
+});
+
+/**
+ * Counts unread private replies by comparing against the member's persisted `seenReplyIds`.
+ */
+export function countUnreadPrivateReplies({ privateReplies = [], seenReplyIds = [] }) {
+  const seen = new Set(seenReplyIds.map(id => String(id).toLowerCase()));
+  const unreadIds = new Set();
+  for (const reply of privateReplies) {
+    const id = typeof reply?.objectId === 'string' ? reply.objectId.toLowerCase() : '';
+    if (id && !seen.has(id)) {
+      unreadIds.add(id);
+    }
+  }
+  return { unreadCount: unreadIds.size, unreadIds };
+}
+
+/**
+ * Counts unread incoming direct messages across non-ignored conversations against `seenDmIds`.
+ */
+export function countUnreadDirectMessages({ conversations = [], seenDmIds = [] }) {
+  const seen = new Set(seenDmIds.map(id => String(id).toLowerCase()));
+  const unreadByPeer = new Map();
+  let totalUnread = 0;
+  for (const conv of conversations) {
+    if (conv.ignored) continue;
+    let peerUnread = 0;
+    for (const msg of conv.messages ?? []) {
+      if (msg.isOwn || msg.deleted) continue;
+      const id = typeof msg.objectId === 'string' ? msg.objectId.toLowerCase() : '';
+      if (id && !seen.has(id)) {
+        peerUnread += 1;
+      }
+    }
+    if (peerUnread > 0) {
+      unreadByPeer.set(conv.peerPkHex, peerUnread);
+      totalUnread += peerUnread;
+    }
+  }
+  return { totalUnread, unreadByPeer };
+}
+
+/**
+ * Pure bounded merge of newly viewed 32-byte hex object IDs into a persisted seen list.
+ */
+export function mergeSeenObjectIds(existingIds = [], newlySeenIds = [], maxSize = MAX_SEEN_IDS) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of [...existingIds, ...newlySeenIds]) {
+    if (typeof raw !== 'string') continue;
+    const norm = raw.toLowerCase();
+    if (!HEX_32B_RE.test(norm) || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+  }
+  if (out.length > maxSize) {
+    return out.slice(out.length - maxSize);
+  }
+  return out;
+}
+
+/**
+ * Serializes an ephemeral in-tab unlock session bound to `genesisHash` for `sessionStorage`.
+ * Strictly cleared on Lock or tab close; never persisted to `localStorage` or IndexedDB.
+ */
+export function serializeTabSession({ entropyHex, genesisHash }) {
+  const cleanEntropy = typeof entropyHex === 'string' ? entropyHex.toLowerCase() : '';
+  const cleanGenesis = typeof genesisHash === 'string' ? genesisHash.toLowerCase() : '';
+  if (!HEX_16B_RE.test(cleanEntropy)) {
+    throw new Error('Invalid entropyHex for tab session');
+  }
+  if (!HEX_32B_RE.test(cleanGenesis)) {
+    throw new Error('Invalid genesisHash for tab session');
+  }
+  return JSON.stringify({ v: 2, entropyHex: cleanEntropy, genesisHash: cleanGenesis });
+}
+
+/**
+ * Parses an ephemeral in-tab unlock session, failing closed if `genesisHash` does not match.
+ */
+export function parseTabSession(raw, expectedGenesisHash) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const expected = typeof expectedGenesisHash === 'string' ? expectedGenesisHash.toLowerCase() : '';
+  if (!HEX_32B_RE.test(expected)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (
+    !parsed
+    || typeof parsed !== 'object'
+    || parsed.v !== 2
+    || typeof parsed.entropyHex !== 'string'
+    || !HEX_16B_RE.test(parsed.entropyHex.toLowerCase())
+    || typeof parsed.genesisHash !== 'string'
+    || parsed.genesisHash.toLowerCase() !== expected
+  ) {
+    return null;
+  }
+  return {
+    entropyHex: parsed.entropyHex.toLowerCase(),
+    genesisHash: expected,
+  };
+}
+
+/**
+ * Replays `protocolState.moderationLog` in ascending `log_seq` order to determine whether
+ * `personaPkHex` is currently muted by server-side moderation (`MutePersona` / `UnmutePersona`).
+ */
+export function isServerMutedPersona({ protocolState, personaPkHex }) {
+  if (!(protocolState?.moderationLog instanceof Map) || typeof personaPkHex !== 'string') {
+    return false;
+  }
+  const target = personaPkHex.toLowerCase();
+  if (!HEX_32B_RE.test(target)) return false;
+  const entries = [...protocolState.moderationLog.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+  let muted = false;
+  for (const [, payload] of entries) {
+    if (!payload || typeof payload !== 'object') continue;
+    const pk = typeof payload.target_persona_pk === 'string' ? payload.target_persona_pk.toLowerCase() : '';
+    if (pk !== target) continue;
+    if (payload.kind === 'MutePersona') muted = true;
+    else if (payload.kind === 'UnmutePersona') muted = false;
+  }
+  return muted;
+}
+
+function cleanModReason(reason, fallback = 'moderated') {
+  const text = typeof reason === 'string' && reason.trim() ? reason.trim() : fallback;
+  if (text.length > MAX_MOD_REASON_LEN || /[\x00-\x1f\x7f]/u.test(text)) {
+    throw new Error('Invalid moderation reason');
+  }
+  return text;
+}
+
+/**
+ * Builds a validated `MutePersona` or `UnmutePersona` wire payload.
+ */
+export function buildServerMuteAction({ epoch, targetPersonaPkHex, targetClaimSeq, op, reason = 'moderated' }) {
+  if (op !== ServerMuteOp.Mute && op !== ServerMuteOp.Unmute) {
+    throw new Error(`Unknown ServerMuteOp: ${String(op)}`);
+  }
+  const epStr = String(BigInt(epoch));
+  const claimStr = String(targetClaimSeq);
+  const pk = typeof targetPersonaPkHex === 'string' ? targetPersonaPkHex.toLowerCase() : '';
+  if (!DECIMAL_RE.test(epStr) || BigInt(epStr) < 1n) {
+    throw new Error('Epoch must be a positive integer');
+  }
+  if (!DECIMAL_RE.test(claimStr)) {
+    throw new Error('targetClaimSeq must be a canonical decimal string');
+  }
+  if (!HEX_32B_RE.test(pk)) {
+    throw new Error('targetPersonaPkHex must be 32-byte lowercase hex');
+  }
+  return {
+    kind: op === ServerMuteOp.Mute ? 'MutePersona' : 'UnmutePersona',
+    epoch: epStr,
+    target_persona_pk: pk,
+    target_claim_log_seq: claimStr,
+    reason: cleanModReason(reason, op === ServerMuteOp.Mute ? 'muted by moderator' : 'unmuted by moderator'),
+  };
+}
+
+/**
+ * Builds and signs a `BanHandleTag` moderation payload matching `proxeny-core::verify_ban_target`.
+ */
+export function buildBanHandleTagAction({
+  deploymentId,
+  epoch,
+  targetClaimSeq,
+  targetTag,
+  targetPersonaPkHex,
+  banSlotIndex,
+  actorEd25519Seed,
+  reason = 'banned by moderator',
+}) {
+  const ep = BigInt(epoch);
+  const claimSeq = BigInt(targetClaimSeq);
+  const tag = BigInt(targetTag);
+  const banSlot = BigInt(banSlotIndex);
+  const pkHex = typeof targetPersonaPkHex === 'string' ? targetPersonaPkHex.toLowerCase() : '';
+  if (!HEX_32B_RE.test(pkHex)) {
+    throw new Error('targetPersonaPkHex must be 32-byte lowercase hex');
+  }
+  if (!(actorEd25519Seed instanceof Uint8Array) || actorEd25519Seed.length !== 32) {
+    throw new Error('Expected 32-byte actorEd25519Seed');
+  }
+  const targetPersonaPkHashHex = digest(hexToBytes(pkHex));
+  const preimage = banCertPreimage(
+    deploymentId,
+    ep,
+    claimSeq,
+    tag,
+    hexToBytes(targetPersonaPkHashHex),
+    banSlot,
+  );
+  const banCertSig = bytesToHex(ed25519.sign(canonical(preimage), actorEd25519Seed));
+  return {
+    kind: 'BanHandleTag',
+    epoch: String(ep),
+    target_claim_log_seq: String(claimSeq),
+    target_tag: String(tag),
+    target_persona_pk_hash: targetPersonaPkHashHex,
+    ban_cert_sig: banCertSig,
+    reason: cleanModReason(reason, 'banned by moderator'),
+  };
+}

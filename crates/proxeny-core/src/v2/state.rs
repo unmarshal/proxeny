@@ -633,6 +633,11 @@ impl V2ProtocolState {
     }
 
     #[must_use]
+    pub const fn accepted_moderators(&self) -> &BTreeMap<Sha256Digest, HybridPubKey> {
+        &self.accepted_mods
+    }
+
+    #[must_use]
     pub const fn active_moderators(&self) -> &BTreeMap<Ed25519PubKeyBytes, BoundModerator> {
         &self.active_mods
     }

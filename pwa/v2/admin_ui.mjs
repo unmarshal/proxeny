@@ -4,9 +4,14 @@ import { generateAdminNonce } from '../../sdk/v2/client.mjs';
 import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { PersonaSlot } from '../../sdk/v2/types.mjs';
 import {
+  buildNextModeratorRoster,
   computeDirectAdmitSas,
+  encodeDirectAdmitChallenge,
+  encodeDirectAdmitConfirm,
   formatV2InviteCsv,
+  ModeratorRosterOp,
   parseScannedQrPayload,
+  resolvePersonaModeratorStatus,
   ScannedQrKind,
 } from './admin.mjs';
 import { encodeInviteBundleFragment } from './vault.mjs';
@@ -99,8 +104,10 @@ export function mountAdminController({
   let errorMessage = null;
   let statusMessage = null;
   let draftAdmitInput = '';
-  // Pending Direct-Admit SAS handshake state: { directoryId, publicKey, adminNonce, sas }
+  // Pending Direct-Admit SAS handshake state: { directoryId, publicKey, adminNonce, sas, challengeText }
   let pendingDirectAdmit = null;
+  // Completed Direct-Admit receipt shown to member: { directoryId, epoch, confirmText }
+  let completedDirectAdmit = null;
   // Minted invites kept in memory for printing / CSV download until cleared.
   let mintedInvites = [];
   let confirmOpenNextEpoch = false;
@@ -145,7 +152,12 @@ export function mountAdminController({
         publicKey: parsed.publicKey,
         adminNonce,
         sas,
+        challengeText: encodeDirectAdmitChallenge({
+          deploymentId: ctx.config.deploymentId,
+          adminNonce,
+        }),
       };
+      completedDirectAdmit = null;
     }
     render();
   }
@@ -181,11 +193,14 @@ export function mountAdminController({
     for (const [seq, claim] of claims.entries()) {
       if (BigInt(claim.epoch) === ep && Number(claim.slot) === PersonaSlot.Primary) {
         const pkHex = claim.pk.toLowerCase();
+        const modStatus = resolvePersonaModeratorStatus({ protocolState: state, personaPkHex: pkHex });
         primaryClaims.push({
           claimSeq: String(seq),
           pkHex,
           handle: handleByPk.get(pkHex) ?? null,
-          isMod: activeMods.has(pkHex),
+          isAcceptedMod: modStatus.isAccepted,
+          acceptedModPkHex: modStatus.acceptedModPkHex,
+          isMod: modStatus.isActive,
         });
       }
     }
@@ -361,7 +376,12 @@ export function mountAdminController({
             publicKey: parsed.publicKey,
             adminNonce,
             sas,
+            challengeText: encodeDirectAdmitChallenge({
+              deploymentId: ctx.config.deploymentId,
+              adminNonce,
+            }),
           };
+          completedDirectAdmit = null;
           errorMessage = null;
           render();
           return;
@@ -425,9 +445,16 @@ export function mountAdminController({
         el('strong', { textContent: `Confirm 6-digit SAS: ${pendingDirectAdmit.sas.slice(0, 3)} ${pendingDirectAdmit.sas.slice(3)}` }),
         el('p', {
           className: 'hint',
-          textContent: `Read these 6 digits aloud with the member (Directory ID ${pendingDirectAdmit.directoryId.slice(0, 14)}…). Confirm ONLY if both screens match.`,
+          textContent: `Have the member scan or paste this SAS challenge (Directory ID ${pendingDirectAdmit.directoryId.slice(0, 14)}…), then read the 6 digits aloud. Confirm ONLY if both screens match.`,
         }),
+        el('div', { className: 'auth-key-qr' }, [buildQrSvgNode(pendingDirectAdmit.challengeText, 136)]),
         el('div', { className: 'actions' }, [
+          el('button', {
+            type: 'button',
+            className: 'secondary compact',
+            textContent: 'Copy SAS challenge',
+            onClick: () => void navigator.clipboard?.writeText?.(pendingDirectAdmit.challengeText).catch(() => {}),
+          }),
           el('button', {
             id: 'admin-confirm-sas',
             type: 'button',
@@ -436,7 +463,7 @@ export function mountAdminController({
             textContent: 'Digits match — Admit member',
             onClick: () => void runBusy('Signing Direct-Admit certificate & wrapping key…', async () => {
               const p = pendingDirectAdmit;
-              await ctx.session.directAdmit({
+              const admitted = await ctx.session.directAdmit({
                 epoch: ep,
                 admin: ctx.admin.actor,
                 directoryId: BigInt(p.directoryId),
@@ -446,9 +473,18 @@ export function mountAdminController({
                 confirmedSas: p.sas,
                 validEpochs: Math.max(1, Math.min(12, Number(validEpochsInput.value) || 2)),
               });
+              completedDirectAdmit = {
+                directoryId: p.directoryId,
+                epoch: String(ep),
+                confirmText: encodeDirectAdmitConfirm({
+                  deploymentId: ctx.config.deploymentId,
+                  epoch: ep,
+                  cert: admitted.cert,
+                }),
+              };
               pendingDirectAdmit = null;
               draftAdmitInput = '';
-              statusMessage = 'Direct-Admit completed and board key wrapped for the member.';
+              statusMessage = 'Direct-Admit completed. Show or send the completion QR below to the member.';
             }),
           }),
           el('button', {
@@ -464,11 +500,40 @@ export function mountAdminController({
       ])
       : null;
 
+    const completedDirectAdmitBox = completedDirectAdmit
+      ? el('div', { className: 'notice stack' }, [
+        el('strong', { textContent: 'Direct-Admit complete — show to member' }),
+        el('p', {
+          className: 'hint',
+          textContent: `Have the member scan or paste this completion code to unwrap Term ${completedDirectAdmit.epoch}’s community key.`,
+        }),
+        el('div', { className: 'auth-key-qr' }, [buildQrSvgNode(completedDirectAdmit.confirmText, 152)]),
+        el('div', { className: 'actions' }, [
+          el('button', {
+            type: 'button',
+            className: 'secondary compact',
+            textContent: 'Copy completion code',
+            onClick: () => void navigator.clipboard?.writeText?.(completedDirectAdmit.confirmText).catch(() => {}),
+          }),
+          el('button', {
+            type: 'button',
+            className: 'ghost compact',
+            textContent: 'Done',
+            onClick: () => {
+              completedDirectAdmit = null;
+              render();
+            },
+          }),
+        ]),
+      ])
+      : null;
+
     const admitCard = el('section', { className: 'card' }, [
       el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Admit a member' })]),
       el('div', { className: 'panel-body stack' }, [
         admitForm,
         directAdmitBox,
+        completedDirectAdmitBox,
       ]),
     ]);
 
@@ -634,10 +699,10 @@ export function mountAdminController({
       ? primaryClaims.map(c => {
         const label = c.handle ? `@${c.handle}` : `claim #${c.claimSeq}`;
         const isSelf = c.pkHex === ctx.identity?.personaPk0Hex;
-        return el('div', { className: 'field-row' }, [
-          el('span', { className: 'mono', textContent: `${label}${c.isMod ? ' · MOD' : ''}${isSelf ? ' (you)' : ''}` }),
-          !isSelf
-            ? el('div', { className: 'actions' }, [
+        let actionNode = null;
+        if (!isSelf) {
+          if (c.isAcceptedMod && canSoloOpen) {
+            actionNode = el('div', { className: 'actions' }, [
               el('button', {
                 type: 'button',
                 className: 'secondary compact',
@@ -646,21 +711,33 @@ export function mountAdminController({
                 onClick: () => void runBusy(
                   c.isMod ? `Removing moderator ${label}…` : `Appointing moderator ${label}…`,
                   async () => {
-                    await ctx.session.submitModeration({
-                      action: {
-                        kind: c.isMod ? 'RevokeModerator' : 'AppointModerator',
-                        epoch: String(ep),
-                        persona_pk: c.pkHex,
+                    const nextRoster = buildNextModeratorRoster({
+                      protocolState: state,
+                      targetModPkHex: c.acceptedModPkHex,
+                      op: c.isMod ? ModeratorRosterOp.Revoke : ModeratorRosterOp.Appoint,
+                    });
+                    await ctx.session.submitGovernance({
+                      payload: {
+                        kind: 'SetModeratorRoster',
+                        moderators: nextRoster,
                       },
-                      admin: ctx.admin.actor,
+                      admins: [ctx.admin.actor],
                     });
                     await ctx.runtime.sync();
                     statusMessage = c.isMod ? `Removed moderator ${label}.` : `Appointed ${label} as moderator.`;
                   },
                 ),
               }),
-            ])
-            : null,
+            ]);
+          } else if (c.isAcceptedMod && !canSoloOpen) {
+            actionNode = el('span', { className: 'hint', textContent: `Requires ${thresholdM}-of-${totalAdmins} quorum` });
+          } else {
+            actionNode = el('span', { className: 'hint', textContent: 'Needs ModAccept (Membership)' });
+          }
+        }
+        return el('div', { className: 'field-row' }, [
+          el('span', { className: 'mono', textContent: `${label}${c.isMod ? ' · MOD' : ''}${isSelf ? ' (you)' : ''}` }),
+          actionNode,
         ]);
       })
       : [el('p', { className: 'hint', textContent: 'No active claims in this term yet.' })];
@@ -692,6 +769,7 @@ export function mountAdminController({
                     epoch: String(ep),
                     object_kind: hideTypeSelect.value,
                     object_id: objId,
+                    reason: 'hidden by administrator',
                   },
                   admin: ctx.admin.actor,
                 });
@@ -761,6 +839,7 @@ export function mountAdminController({
     dispose() {
       active = false;
       pendingDirectAdmit = null;
+      completedDirectAdmit = null;
       mintedInvites = [];
       confirmOpenNextEpoch = false;
       if (rootEl) {

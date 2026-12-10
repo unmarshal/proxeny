@@ -249,6 +249,10 @@ export class V2ClientState {
     return new Map(entries);
   }
 
+  get acceptedModerators() {
+    return new Map(Object.entries(this.#wasm.summary().accepted_moderators ?? {}));
+  }
+
   get activeModerators() {
     return new Map(Object.entries(this.#wasm.summary().active_moderators));
   }

@@ -1,29 +1,19 @@
 # Proxeny Roadmap
 
-## Implemented reference stack
+## Implemented v2 stack
 
-- [Pure Rust core](../crates/proxeny-core/) and [single-tenant Coordinator](../crates/proxeny-coordinator/): strict Ed25519, LeanIMT/Poseidon, RSA-PSS renewal verification, signed history, atomic nullifier use and native Groth16 verification.
-- [Shared SDK](../sdk/), [Member PWA](../pwa/) and [Standing Directory / Steward Console](../stewards/): phrase-derived identities, blind issuance, local history verification, encrypted board and responses, mutual introductions, anonymous polls and quorum recovery/revocation.
-- [Three-service E2E suite](../tests/e2e.mjs) against the real Rust Coordinator; [Directory unit tests](../tests/stewards.test.mjs).
-- [Event models](../specs/MODEL.md), [ThreeService model](../specs/ThreeService.tla), and locked [interop vectors](../interop/README.md).
-- [Build and demo scripts](../scripts/) with pinned browser dependencies and SHA-256-verified Semaphore artifacts.
+- **Pure Rust core & pinned WASM verifier:** [proxeny-core](../crates/proxeny-core/) and [proxeny-core-wasm](../crates/proxeny-core-wasm/) implementing strict Ed25519, hybrid `Ed25519 + ML-DSA-65`, Poseidon/LeanIMT, RFC 6962 / C2SP `tlog`, Groth16 verification (`join_gate`, `claim_gate`, `ban_chunk_gate`, `semaphore-16`), and full `state_log` audit alarms.
+- **Auditable Coordinator:** [proxeny-coordinator](../crates/proxeny-coordinator/) (`serve-v2`) with atomic SQLite transactions, `.hwm` rollback protection, scheduled epoch activation / enrollment sealing / `PollSeal`, and read-token / PoW pre-gates.
+- **SW-pinned Member & Admin PWA:** [pwa/](../pwa/) and [sdk/v2/](../sdk/v2/) with guided onboarding (targeted invites, blank bearer QR cards, in-person Direct-Admit QR + 6-digit SAS), WebAuthn PRF passkey / passphrase local vaults, encrypted threaded boards, X-Wing private replies & direct messages, anonymous ZK polls, peer & admin key-wrap delivery, `ModAccept` + `SetModeratorRoster` + server moderation (`HideObject`, `MutePersona`, `BanHandleTag`), and multi-term rollover.
+- **Verification & reproducible builds:** [justfile](../justfile), [flake.nix](../flake.nix), [mutation-check.mjs](../scripts/mutation-check.mjs), TLA+ models in [specs/](../specs/), and live Chromium + `serve-v2` browser tests.
 
-The earlier implementation is preserved at `epoch-0-archive`. Current paths and commands are documented in the [README](../README.md).
+## Next follow-up slices
 
-## Next work
+1. **Multi-admin quorum UI (`threshold_m > 1`) & full governance controls:** co-signing workflow for `OpenEpoch`, `SetAdminSet`, `SetPolicy`, `SetWitnesses`, `SetTransport`, and recovery/migration flows.
+2. **Double-opt-in Mutual Contact Exchange in Messages:** port v1's mutual-consent contact sealing/release flow onto v2 encrypted messaging.
+3. **Handle rotation & secondary slot (`PersonaSlot.Secondary`):** member UI to retire/rotate handles within a term and optional `AllowAnonymous` posting policy.
+4. **Blind Recruiting (`6 Roles`, `features.jobs`):** port v1's feature-flagged Talent Profiles & Open Roles views onto v2 encrypted content.
+5. **Hosted multi-tenant CLI & OHTTP/witness deployment templates:** expose `MultiTenantV2Registry` in `serve-v2` and ship turnkey C2SP witness + OHTTP relay deployment templates.
+6. **Full-flow Chromium UI E2E suite:** expand live browser automation beyond boot/sync replay to cover interactive onboarding, boards, messages, polls, moderation, and term rollover.
 
-1. Separate steward share custody and recovery ceremonies from the disposable local demo setup.
-2. Harden the Member PWA's local custody, browser lifecycle and accessibility; add browser-driven regression coverage alongside the HTTP E2E suite.
-3. Complete pairwise mailbox user flows and validate them under reconnects and interrupted delivery.
-4. Make community configuration and static deployment reproducible, including authenticated distribution of the deployment fingerprint.
-5. Define explicit epoch scheduling and introduction-completion policy before adding automatic cutover operations.
-
-## Hardening and research
-
-- Independent checkpoint comparison or co-signing to expose split views.
-- Store-and-forward relay experiments to reduce issuance/redemption timing correlation.
-- Topic-blind push notifications without uploading category subscriptions.
-- Signed client distribution and reproducible bundle verification.
-- Independent review of blind signing, proof verification, browser custody, origin boundaries and transactional behavior.
-
-[THREAT_MODEL.md](THREAT_MODEL.md) distinguishes implemented guarantees from assumptions. Proposed protocol mechanisms remain in [DESIGN.md](../specs/DESIGN.md); the [event baseline](../specs/EVENT.md) and locked wire profiles remain compatible.
+See [OPERATOR_BLIND_V2.md](../specs/OPERATOR_BLIND_V2.md) and [THREAT_MODEL.md](THREAT_MODEL.md) for specification details and security boundaries.

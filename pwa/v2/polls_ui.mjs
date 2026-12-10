@@ -1,6 +1,8 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
+import { resolvePersonaModeratorStatus } from './admin.mjs';
+import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import { attachLinkGuard } from './link_guard.mjs';
 import {
   MAX_POLL_OPTIONS,
@@ -64,6 +66,7 @@ export function mountPollsController({
   let busyMessage = null;
   let errorMessage = null;
   let statusMessage = null;
+  let pendingConfirm = null;
   let polls = [];
   let loadedKey = null;
 
@@ -168,15 +171,21 @@ export function mountPollsController({
   async function toggleHidePoll(pollId, shouldHide) {
     const ctx = getContext();
     if (!ctx?.session || !ctx?.identity) throw new Error('Session not ready');
-    const modOpts = ctx.admin?.isAdmin
-      ? { admin: ctx.admin.actor }
-      : { moderatorSeed: ctx.identity.personaSeed0 };
+    let modOpts;
+    if (ctx.admin?.isAdmin) {
+      modOpts = { admin: ctx.admin.actor };
+    } else if (ctx.moderator?.isActive && ctx.moderator?.actor) {
+      modOpts = { moderator: ctx.moderator.actor };
+    } else {
+      throw new Error('Active administrator or moderator standing is required.');
+    }
     await ctx.session.submitModeration({
       action: {
         kind: shouldHide ? 'HideObject' : 'UnhideObject',
         epoch: String(ctx.targetEpoch),
         object_kind: 'Poll',
         object_id: pollId,
+        reason: shouldHide ? 'hidden by moderator' : 'restored by moderator',
       },
       ...modOpts,
     });
@@ -194,18 +203,40 @@ export function mountPollsController({
               type: 'button',
               disabled,
               textContent: 'Unhide',
-              onClick: () => void runBusy('Restoring poll…', () => toggleHidePoll(poll.pollId, false)),
+              onClick: () => {
+                pendingConfirm = {
+                  key: `poll:${poll.pollId}`,
+                  title: 'Restore hidden poll',
+                  does: 'Makes this poll visible to members again.',
+                  confirmLabel: 'Restore poll',
+                  tone: ConfirmTone.Normal,
+                  run: () => runBusy('Restoring poll…', () => toggleHidePoll(poll.pollId, false)),
+                };
+                render();
+              },
             })
             : null,
         ]),
+        pendingConfirm?.key === `poll:${poll.pollId}`
+          ? buildInlineConfirmCard({
+            ...pendingConfirm,
+            disabled,
+            onConfirm: () => { const fn = pendingConfirm.run; pendingConfirm = null; void fn(); },
+            onCancel: () => { pendingConfirm = null; render(); },
+          })
+          : null,
       ]);
     }
 
+    const authorIsMod = resolvePersonaModeratorStatus({
+      protocolState: ctx.protocolState,
+      personaPkHex: poll.authorPkHex,
+    }).isActive;
     const bodyNodes = [
       el('h3', { textContent: poll.question }),
       el('p', {
         className: 'hint',
-        textContent: `Term ${poll.epoch} · By ${formatAuthorLabel(poll)} · ${poll.sealed ? `Closed · ${poll.tally?.totalValid ?? 0} verified votes` : (poll.isArchivedTerm ? 'Closed (archive)' : 'Open for anonymous voting')}`,
+        textContent: `Term ${poll.epoch} · By ${formatAuthorLabel(poll)}${authorIsMod ? ' · mod' : ''} · ${poll.sealed ? `Closed · ${poll.tally?.totalValid ?? 0} verified votes` : (poll.isArchivedTerm ? 'Closed (archive)' : 'Open for anonymous voting')}`,
       }),
     ];
 
@@ -262,27 +293,37 @@ export function mountPollsController({
       voteBtn.addEventListener('click', () => {
         if (selectedIdx === null) return;
         const choice = selectedIdx;
-        void runBusy('Generating anonymous membership proof & casting vote…', async () => {
-          const ep = BigInt(ctx.targetEpoch);
-          const boardKey = hexToBytes(ctx.boardKeyHex);
-          const encryptedChoice = await sealPollBallot({
-            boardKey,
-            deploymentId: ctx.config.deploymentId,
-            epoch: ep,
-            pollId: poll.pollId,
-            choiceIndex: choice,
-            optionCount: poll.options.length,
-          });
-          await ctx.session.votePoll({
-            epoch: ep,
-            pollId: poll.pollId,
-            encryptedChoice,
-            entropy: hexToBytes(ctx.vaultRecord.entropyHex),
-            credential: makeReadToken(ctx),
-          });
-          await onRecordVote(poll.pollId, choice);
-          statusMessage = 'Anonymous vote cast (one vote per member enforced by zero-knowledge nullifier).';
-        });
+        const optionLabel = poll.options[choice] ?? `Option ${choice + 1}`;
+        pendingConfirm = {
+          key: `poll:${poll.pollId}`,
+          title: 'Cast anonymous vote',
+          does: `Casts your one anonymous vote in “${poll.question}” for “${optionLabel}”.`,
+          finalNote: 'A vote cannot be changed or withdrawn.',
+          confirmLabel: `Confirm vote for “${optionLabel}”`,
+          tone: ConfirmTone.Normal,
+          run: () => runBusy('Generating anonymous membership proof & casting vote…', async () => {
+            const ep = BigInt(ctx.targetEpoch);
+            const boardKey = hexToBytes(ctx.boardKeyHex);
+            const encryptedChoice = await sealPollBallot({
+              boardKey,
+              deploymentId: ctx.config.deploymentId,
+              epoch: ep,
+              pollId: poll.pollId,
+              choiceIndex: choice,
+              optionCount: poll.options.length,
+            });
+            await ctx.session.votePoll({
+              epoch: ep,
+              pollId: poll.pollId,
+              encryptedChoice,
+              entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+              credential: makeReadToken(ctx),
+            });
+            await onRecordVote(poll.pollId, choice);
+            statusMessage = 'Anonymous vote cast (one vote per member enforced by zero-knowledge nullifier).';
+          }),
+        };
+        render();
       });
       bodyNodes.push(optionsStack, el('div', { className: 'actions' }, [voteBtn]));
     }
@@ -294,9 +335,28 @@ export function mountPollsController({
           type: 'button',
           disabled,
           textContent: 'Hide',
-          onClick: () => void runBusy('Hiding poll…', () => toggleHidePoll(poll.pollId, true)),
+          onClick: () => {
+            pendingConfirm = {
+              key: `poll:${poll.pollId}`,
+              title: 'Hide poll',
+              does: 'Hides this poll from members via a signed moderation leaf.',
+              confirmLabel: 'Hide poll',
+              tone: ConfirmTone.Danger,
+              run: () => runBusy('Hiding poll…', () => toggleHidePoll(poll.pollId, true)),
+            };
+            render();
+          },
         }),
       ]));
+    }
+
+    if (pendingConfirm?.key === `poll:${poll.pollId}`) {
+      bodyNodes.push(buildInlineConfirmCard({
+        ...pendingConfirm,
+        disabled,
+        onConfirm: () => { const fn = pendingConfirm.run; pendingConfirm = null; void fn(); },
+        onCancel: () => { pendingConfirm = null; render(); },
+      }));
     }
 
     return el('article', { className: 'feed-item stack' }, bodyNodes);
@@ -313,8 +373,7 @@ export function mountPollsController({
 
     rootEl.hidden = false;
     const disabled = Boolean(busyMessage || loading);
-    const viewerPkHex = ctx.identity?.personaPk0Hex ?? '';
-    const isModerator = Boolean(ctx.admin?.isAdmin || ctx.protocolState?.activeModerators?.has?.(viewerPkHex));
+    const isModerator = Boolean(ctx.admin?.isAdmin || ctx.moderator?.isActive);
     const linkPolicy = ctx.config.links === LinkPolicy.Disallow ? LinkPolicy.Disallow : LinkPolicy.Plain;
     const votedMap = ctx.vaultRecord?.votedPolls ?? {};
 
@@ -460,6 +519,7 @@ export function mountPollsController({
     },
     dispose() {
       active = false;
+      pendingConfirm = null;
       polls = [];
       loadedKey = null;
       if (rootEl) {

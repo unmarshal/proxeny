@@ -1631,6 +1631,7 @@ struct StateSummaryDto {
     ban_count: String,
     moderation_count: String,
     gateway_config_count: String,
+    accepted_moderators: BTreeMap<String, String>,
     active_moderators: BTreeMap<String, String>,
     moderation_log: BTreeMap<String, ModerationPayload>,
     gateway_configs: BTreeMap<String, GatewayConfigPayload>,
@@ -1723,6 +1724,11 @@ pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeEr
             coord_pk: pk.to_hex(),
         })
         .collect();
+    let accepted_moderators = state
+        .accepted_moderators()
+        .iter()
+        .map(|(persona_hash, key)| (persona_hash.to_hex(), key.ed25519.to_hex()))
+        .collect();
     let active_moderators = state
         .active_moderators()
         .iter()
@@ -1784,6 +1790,7 @@ pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeEr
         ban_count: state.global_bans().len().to_string(),
         moderation_count: state.moderation_log().len().to_string(),
         gateway_config_count: state.gateway_configs().count().to_string(),
+        accepted_moderators,
         active_moderators,
         moderation_log,
         gateway_configs,

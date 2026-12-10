@@ -4,14 +4,23 @@ import { hexToBytes } from '@noble/hashes/utils.js';
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import * as sdk from '../../sdk/v2/index.mjs';
 import {
+  buildNextModeratorRoster,
   computeDirectAdmitSas,
   deriveAdminSigningActor,
   deriveAdminSigningKeypairs,
+  deriveModeratorSigningKeypairs,
+  encodeDirectAdmitChallenge,
+  encodeDirectAdmitConfirm,
   encodeDirectAdmitQr,
   formatV2InviteCsv,
+  ModeratorRosterOp,
+  parseDirectAdmitChallenge,
+  parseDirectAdmitConfirm,
   parseScannedQrPayload,
+  resolvePersonaModeratorStatus,
   ScannedQrKind,
 } from '../../pwa/v2/admin.mjs';
+import { selectUnwrappedPeerClaims } from '../../pwa/v2/rollover.mjs';
 import { d, fill, inputs } from './fixtures.mjs';
 
 test('admin hybrid key matching, Direct-Admit QR parsing, 6-digit SAS, and CSV export fail closed', () => {
@@ -199,4 +208,279 @@ test('JS createBearerInvite and claimInviteAndAck match Rust/WASM BearerInvite v
   );
   nextState.free();
   wasmState.free();
+});
+
+test('ModAccept, SetModeratorRoster, and bound_moderator signing enforce fail-closed guards', async () => {
+  const { ed25519 } = await import('@noble/curves/ed25519.js');
+  const { bytesToHex } = await import('@noble/hashes/utils.js');
+  const { e } = await import('./fixtures.mjs');
+
+  const modEntropy = fill(16, 41);
+  const personaSeed = fill(32, 42);
+  const personaPkHex = bytesToHex(ed25519.getPublicKey(personaSeed)).toLowerCase();
+  const personaHashHex = sdk.digest(ed25519.getPublicKey(personaSeed));
+  const modKeys = deriveModeratorSigningKeypairs(modEntropy, d);
+
+  // 1. submitModAccept produces verifiable Ed25519 persona_sig + hybrid moderator signature.
+  let modAcceptBody = null;
+  const mockTransport = {
+    async submitModAccept(body) {
+      modAcceptBody = body;
+      return { log_seq: '10' };
+    },
+    async submitModeration(body) {
+      return { log_seq: '11', body };
+    },
+  };
+  const mockState = { deploymentId: d };
+  const acceptRes = await sdk.submitModAccept({
+    transport: mockTransport,
+    state: mockState,
+    personaSeed,
+    moderator: modKeys,
+  });
+  assert.equal(acceptRes.personaPkHex, personaPkHex);
+  assert.equal(modAcceptBody.persona_pk, personaPkHex);
+  assert.equal(modAcceptBody.keys.ed25519, modKeys.ed25519PkHex);
+  assert.equal(modAcceptBody.keys.mldsa65, modKeys.mldsa65PkHex);
+  const preimage = sdk.modAcceptSigPreimage(d, hexToBytes(personaHashHex), hexToBytes(sdk.hashValue(modAcceptBody.keys)));
+  assert.equal(
+    sdk.verifyEd25519StrictBytes(hexToBytes(personaPkHex), sdk.canonical(preimage), hexToBytes(modAcceptBody.persona_sig)),
+    true,
+  );
+  assert.equal(
+    sdk.verifyEd25519StrictBytes(hexToBytes(modKeys.ed25519PkHex), sdk.canonical(preimage), hexToBytes(modAcceptBody.signatures.ed25519)),
+    true,
+  );
+
+  // 2. resolvePersonaModeratorStatus checks sha256(persona_pk) against acceptedModerators & activeModerators.
+  const stateWithAcceptedOnly = {
+    acceptedModerators: new Map([[personaHashHex, modKeys.ed25519PkHex]]),
+    activeModerators: new Map(),
+  };
+  const acceptedOnly = resolvePersonaModeratorStatus({
+    protocolState: stateWithAcceptedOnly,
+    personaPkHex,
+  });
+  assert.equal(acceptedOnly.isAccepted, true);
+  assert.equal(acceptedOnly.isActive, false);
+  assert.equal(acceptedOnly.acceptedModPkHex, modKeys.ed25519PkHex);
+
+  const nextRoster = buildNextModeratorRoster({
+    protocolState: stateWithAcceptedOnly,
+    targetModPkHex: modKeys.ed25519PkHex,
+    op: ModeratorRosterOp.Appoint,
+  });
+  assert.deepEqual(nextRoster, [modKeys.ed25519PkHex]);
+
+  // Negative: cannot appoint a moderator who has not published ModAccept.
+  assert.throws(
+    () => buildNextModeratorRoster({
+      protocolState: { acceptedModerators: new Map(), activeModerators: new Map() },
+      targetModPkHex: modKeys.ed25519PkHex,
+      op: ModeratorRosterOp.Appoint,
+    }),
+    /ModAccept/,
+  );
+  // Negative: invalid op or malformed key fails closed.
+  assert.throws(
+    () => buildNextModeratorRoster({
+      protocolState: stateWithAcceptedOnly,
+      targetModPkHex: modKeys.ed25519PkHex,
+      op: 'invalid',
+    }),
+    /Unknown ModeratorRosterOp/,
+  );
+  assert.throws(
+    () => buildNextModeratorRoster({
+      protocolState: stateWithAcceptedOnly,
+      targetModPkHex: 'not-hex',
+      op: ModeratorRosterOp.Revoke,
+    }),
+    /32-byte lowercase hex/,
+  );
+
+  // Active moderator lookup & revoke.
+  const stateWithActive = {
+    acceptedModerators: new Map([[personaHashHex, modKeys.ed25519PkHex]]),
+    activeModerators: new Map([[modKeys.ed25519PkHex, personaHashHex]]),
+  };
+  const activeStatus = resolvePersonaModeratorStatus({
+    protocolState: stateWithActive,
+    personaPkHex,
+  });
+  assert.equal(activeStatus.isAccepted, true);
+  assert.equal(activeStatus.isActive, true);
+  assert.deepEqual(
+    buildNextModeratorRoster({
+      protocolState: stateWithActive,
+      targetModPkHex: modKeys.ed25519PkHex,
+      op: ModeratorRosterOp.Revoke,
+    }),
+    [],
+  );
+
+  // 3. submitModeration with bound moderator signs with role 'bound_moderator' and emits ['moderator', pk, sig].
+  const action = { kind: 'HideObject', epoch: String(e), object_kind: 'Post', object_id: 'aa'.repeat(32) };
+  const modNonce = fill(16, 7);
+  const modRes = await sdk.submitModeration({
+    transport: mockTransport,
+    state: mockState,
+    action,
+    moderator: modKeys,
+    nonce: modNonce,
+  });
+  assert.equal(modRes.authorization[0], 'moderator');
+  assert.equal(modRes.authorization[1], modKeys.ed25519PkHex);
+  const expectedModMsg = sdk.moderationSigPreimage(
+    d,
+    e,
+    sdk.ModerationKind.HideObject,
+    'bound_moderator',
+    hexToBytes(sdk.hashValue(action)),
+    modNonce,
+  );
+  assert.equal(
+    sdk.verifyEd25519StrictBytes(
+      hexToBytes(modKeys.ed25519PkHex),
+      sdk.canonical(expectedModMsg),
+      hexToBytes(modRes.authorization[2].ed25519),
+    ),
+    true,
+  );
+
+  // Negative: passing neither or multiple moderation authorities throws.
+  await assert.rejects(
+    () => sdk.submitModeration({ transport: mockTransport, state: mockState, action }),
+    /Expected exactly one moderation authority/,
+  );
+  await assert.rejects(
+    () => sdk.submitModeration({
+      transport: mockTransport,
+      state: mockState,
+      action,
+      admin: { index: 0, ed25519: fill(32, 1), mldsa65: modKeys.mldsa65 },
+      moderator: modKeys,
+    }),
+    /Expected exactly one moderation authority/,
+  );
+});
+
+test('Direct-Admit member SAS challenge + confirmation receipt and peer wrap selector fail closed', async () => {
+  const { admin, boardKey, e } = await import('./fixtures.mjs');
+  const memberKem = xwing.keygen(fill(32, 61));
+  const dirId = '9876543210987654321';
+  const adminNonce = fill(16, 13);
+
+  // Challenge round-trip and identical 6-digit SAS on both sides.
+  const challengeText = encodeDirectAdmitChallenge({ deploymentId: d, adminNonce });
+  const parsedChallenge = parseDirectAdmitChallenge(challengeText, d);
+  assert.equal(parsedChallenge.ok, true);
+  assert.deepEqual(parsedChallenge.adminNonce, adminNonce);
+  const adminSas = computeDirectAdmitSas({ deploymentId: d, directoryId: dirId, publicKey: memberKem.publicKey, adminNonce });
+  const memberSas = computeDirectAdmitSas({
+    deploymentId: d,
+    directoryId: dirId,
+    publicKey: memberKem.publicKey,
+    adminNonce: parsedChallenge.adminNonce,
+  });
+  assert.equal(memberSas, adminSas);
+
+  // Negative challenge guards: wrong deployment, wrong nonce length.
+  assert.equal(parseDirectAdmitChallenge(challengeText, 'other-deployment').ok, false);
+  assert.equal(parseDirectAdmitChallenge(JSON.stringify({ v: 2, kind: 'direct_admit_challenge', d, n: 'abcd' }), d).ok, false);
+
+  // Full Direct-Admit -> Confirm QR -> fetchDirectAdmit round-trip.
+  let storedWrapBytes = null;
+  const mockTransport = {
+    async directAdmit(_ep, body) {
+      storedWrapBytes = hexToBytes(body.wrapped_board_key);
+      return { log_seq: '4' };
+    },
+    async fetchDirectAdmit(_ep, _hash) {
+      return storedWrapBytes;
+    },
+  };
+  const admitted = await sdk.directAdmit({
+    transport: mockTransport,
+    deploymentId: d,
+    epoch: e,
+    admin: { index: 0, ed25519: admin.secret.ed25519, mldsa65: admin.secret.mldsa65 },
+    directoryId: BigInt(dirId),
+    publicKey: memberKem.publicKey,
+    boardKey,
+    adminNonce,
+    confirmedSas: adminSas,
+    validEpochs: 2,
+  });
+  const confirmText = encodeDirectAdmitConfirm({ deploymentId: d, epoch: e, cert: admitted.cert });
+  const parsedConfirm = parseDirectAdmitConfirm(confirmText, {
+    expectedDeploymentId: d,
+    expectedDirectoryId: dirId,
+  });
+  assert.equal(parsedConfirm.ok, true);
+  assert.equal(parsedConfirm.epoch, String(e));
+
+  const recoveredKey = await sdk.fetchDirectAdmit({
+    transport: mockTransport,
+    state: { deploymentId: d, verifyEpochBoardKey: () => {} },
+    epoch: BigInt(parsedConfirm.epoch),
+    cert: parsedConfirm.cert,
+    keypair: memberKem,
+  });
+  assert.deepEqual(recoveredKey, boardKey);
+
+  // Negative confirm guards: wrong deployment, wrong directory ID, wrong admit_kind, non-zero code_hash.
+  assert.equal(parseDirectAdmitConfirm(confirmText, { expectedDeploymentId: 'other', expectedDirectoryId: dirId }).ok, false);
+  assert.equal(parseDirectAdmitConfirm(confirmText, { expectedDeploymentId: d, expectedDirectoryId: '11111' }).ok, false);
+  assert.equal(
+    parseDirectAdmitConfirm(
+      JSON.stringify({ v: 2, kind: 'direct_admit_confirm', d, e: String(e), cert: { ...admitted.cert, admit_kind: '0' } }),
+      { expectedDeploymentId: d, expectedDirectoryId: dirId },
+    ).ok,
+    false,
+  );
+  assert.equal(
+    parseDirectAdmitConfirm(
+      JSON.stringify({ v: 2, kind: 'direct_admit_confirm', d, e: String(e), cert: { ...admitted.cert, code_hash_or_zero: '11'.repeat(32) } }),
+      { expectedDeploymentId: d, expectedDirectoryId: dirId },
+    ).ok,
+    false,
+  );
+
+  // Peer key-wrap claim selector matches bitmap bits, excludes self, skips slot-1/other-epoch, caps at 3.
+  const claims = new Map([
+    [10n, { epoch: 2n, slot: 0 }],
+    [12n, { epoch: 2n, slot: 0 }],
+    [15n, { epoch: 2n, slot: 1 }], // secondary slot ignored
+    [18n, { epoch: 2n, slot: 0 }],
+    [20n, { epoch: 2n, slot: 0 }],
+    [25n, { epoch: 2n, slot: 0 }],
+    [30n, { epoch: 1n, slot: 0 }], // other epoch ignored
+  ]);
+  // Sorted slot-0 claims for epoch 2: [10n (bit 0), 12n (bit 1), 18n (bit 2), 20n (bit 3), 25n (bit 4)].
+  // Mark bit 0 (10n) and bit 2 (18n) as already wrapped -> 0b00000101 = 5.
+  const bitmap = new Uint8Array([0b00000101]);
+  const selected = selectUnwrappedPeerClaims({
+    protocolState: { claims },
+    epoch: 2n,
+    bitmapBytes: bitmap,
+    excludeClaimSeq: 12n, // viewer's own claim
+    maxCount: 3,
+  });
+  assert.deepEqual(selected, [20n, 25n]);
+
+  // Negative selector guards: out-of-range maxCount and non-Uint8Array bitmap fail closed.
+  assert.throws(
+    () => selectUnwrappedPeerClaims({ protocolState: { claims }, epoch: 2n, maxCount: 4 }),
+    /Peer wrap count must be between 1 and 3/,
+  );
+  assert.throws(
+    () => selectUnwrappedPeerClaims({ protocolState: { claims }, epoch: 2n, maxCount: 0 }),
+    /Peer wrap count must be between 1 and 3/,
+  );
+  assert.throws(
+    () => selectUnwrappedPeerClaims({ protocolState: { claims }, epoch: 2n, bitmapBytes: [0] }),
+    /Expected Uint8Array wrap bitmap/,
+  );
 });

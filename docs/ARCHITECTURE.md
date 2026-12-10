@@ -1,65 +1,39 @@
 # Proxeny Architecture
 
-Proxeny deploys three services with four trust boundaries. The [Member PWA](../pwa/), [Standing Directory and Steward Console](../stewards/), and [Rust Coordinator](../crates/proxeny-coordinator/) communicate across separate origins. Steward threshold custody is a fourth boundary. Shared browser and service cryptography lives in [sdk/](../sdk/); pure Rust protocol decisions live in [proxeny-core](../crates/proxeny-core/).
+Proxeny (`epoch-derived-v2`) eliminates the legacy Standing Directory and unifies all client-verifiable state around two core boundaries: the static [Member & Admin PWA](../pwa/) running a SHA-256-pinned Rust WebAssembly verifier ([proxeny-core-wasm](../crates/proxeny-core-wasm/)), and the [Rust Coordinator](../crates/proxeny-coordinator/) (`serve-v2`) backed by pure Rust protocol rules ([proxeny-core](../crates/proxeny-core/)). Optional independent C2SP `tlog-witness` cosigners add split-view detection.
 
 ## State boundaries
 
 | Boundary | Holds |
 |---|---|
-| Member device | Phrase entropy, derived membership and authentication keys, board key, local filters, checkpoint pins |
-| Coordinator | Commitments, public signed history, spent token digests, scoped nullifiers and encrypted community objects |
-| Standing Directory | Random pseudonyms, authentication public keys, standing, blind-issuance ledger, epoch RSA keys and board keys, encrypted escrow |
-| Steward quorum | Shares permitting t-of-n (default 3-of-5) escrow recovery and quorum-signed standing revocation (Directory-held in the reference release; separate custody is not yet implemented) |
+| Member device | 12-word BIP-39 phrase entropy, derived directory/epoch/persona/KEM/moderator/admin keys, epoch board keys, local passkey/passphrase encrypted vault, IndexedDB `state_log` pins, and compromise alarms |
+| Coordinator (`serve-v2`) | Unified C2SP `state_log` Merkle transparency log, content-addressed proof/payload blobs, padded wrap & content pages, scoped nullifiers, and high-watermark (`.hwm`) durability sidecar |
+| Optional C2SP witnesses (`k >= 1`) | Independent Ed25519 cosignatures over `state_log` checkpoints preventing split views |
 
-The Coordinator holds no names, pseudonyms, directory authentication keys or board keys. The Directory holds no membership commitments or community activity. Its epoch board keys do permit board and poll decryption if the corresponding ciphertexts are obtained. The current reference release generates and stores all steward shares on the Directory and sends them to administrators; independent share custody is not yet separated.
+The Coordinator never holds `@handles`, post/comment/poll/DM plaintexts, epoch `board_key`s, or member 12-word entropy. Admins and active members verify `state_log` transitions locally in WASM before wrapping or decrypting epoch keys.
 
-## Member client and key hierarchy
+## Unified `state_log` and verification
 
-[pwa/community.json](../pwa/community.json) selects the deployment ID, origins, pinned manifest fingerprint, enabled modules, link policy (`links`: `"plain"` default or `"disallow"`), and categories. The PWA uses the shared [member client](../sdk/member.mjs) for enrollment/history and [community client](../sdk/community.mjs) for encrypted activity. User-authored posts, comments, polls and messages render strictly as plain text with zero link previews; [links.mjs](../sdk/links.mjs) provides pure client-side URL detection and tracking-parameter cleanup for composer privacy guardrails. Password-based AES-GCM wrapping and phrase confirmation are implemented in [browser.mjs](../pwa/browser.mjs); [pins.mjs](../pwa/pins.mjs) advances IndexedDB checkpoint pins using compare-and-swap.
+Every piece of protocol state relied upon by clients or wrappers is a canonical fixed-width binary leaf (`StateLeaf`) in an RFC 6962 / C2SP `tlog` SHA-256 Merkle tree:
 
-A twelve-word English BIP-39 phrase encodes 16 entropy bytes. HKDF-SHA256 uses the existing salt `SHA256(UTF8("introducer/hkdf/v1"))` and compact JSON context arrays:
+- **10 leaf classes:** `AuthorityGov`, `Moderation`, `Admission`, `EnrollmentSeal`, `PersonaClaim`, `PersonaName`, `ModAccept`, `GatewayConfig`, `PollSeal`, `EpochActivate`.
+- **Non-circular completeness (`type_heads_pre`):** each leaf embeds the 10-slot per-type chain heads immediately preceding it, anchored across epochs by `OpenEpoch.audit_checkpoint`.
+- **Origin stickiness & single-writer fencing:** once an origin persists v2 state, [runtime.mjs](../pwa/v2/runtime.mjs) and [session.mjs](../pwa/v2/session.mjs) enforce Web Locks single-active-tab fencing (`ownerEpoch`), strict IndexedDB pin compare-and-swap, and permanent fail-closed compromise alarms on downgrade or verification failure.
+- **Pinned WASM & circuits:** [sw.js](../pwa/sw.js) verifies SHA-256 digests of the shell bundle, `proxeny-core-wasm`, and Groth16 circuit artifacts (`join_gate`, `claim_gate`, `ban_chunk_gate`, `semaphore-16`) before caching or execution.
 
-| Purpose | Context | Output |
-|---|---|---|
-| Frozen event membership *(interop v1)* | `[D, "membership", 1]` | 32 B |
-| Epoch membership | `[D, "membership-epoch", 1, e]` | 32 B |
-| Directory authentication | `[D, "directory-auth", 1]` | 32 B |
-| Deterministic renewal blind | `[D, "renewal-blind", 1, e]` | 112 B (`token_msg` 32 ‖ `pss_salt` 48 ‖ `blind_seed` 32) |
+## Enrollment, handles, and rollover
 
-[sdk/crypto.mjs](../sdk/crypto.mjs) derives and signs these values. Deterministic blinding makes retries reconstructible from the phrase. The [interop suite](../interop/README.md) retains the locked identity/tree and public-history profiles.
+1. **Admission (`Admission`):** Admins admit members via targeted signed invites (`AdmitKind::InviteClaim`), blank bearer QR cards (`AdmitKind::BearerInvite`), or in-person Direct-Admit QR with 6-digit SAS verification (`AdmitKind::DirectQr`), wrapping the initial term's `board_key`.
+2. **Zero-knowledge enrollment (`join_gate` → `EnrollmentSeal`):** Admitted members prove membership in the term's admission tree `R_e` and non-membership in the frozen ban list `B_e` without revealing their `directory_id`.
+3. **Persona & handle binding (`claim_gate` → `PersonaClaim` → `PersonaName`):** Enrolled members claim a deterministic persistent slot-0 Ed25519 persona key plus fresh epoch X-Wing KEM keypair (`kem_pub_e`), then publish an encrypted `@handle` under `persona_log_key_e`. First-claim-wins uniqueness is verified client-side via `resolveHandles`.
+4. **Term rollover & key wrapping:** `OpenEpoch` publishes a fresh `board_key_{e+1}` (with `prev_key_wrap` backchain so members decrypt archived history) wrapped to Admins. Members enroll and claim across separate app-opens (`RolloverSeparation`), and Admins or peers (`uploadMemberWrapBatch`, capped at 3 wraps per open) deliver X-Wing encrypted wraps to verified non-banned claims.
 
-## Enrollment and cutover
+## Encrypted community activity & moderation
 
-1. The Console registers a random pseudonym, its directory authentication public key, and encrypted `{person_ref, pseudonym_id}` escrow.
-2. The Directory signs one blinded token per active pseudonym per epoch. An exact retry returns the recorded signature; a different blind is rejected.
-3. The member unblinds and verifies the RSA-PSS-SHA384 signature, then redeems it with an independently derived epoch commitment at the Coordinator.
-4. The Coordinator records the spent token digest and pending commitment atomically. Sealing shuffles and appends pending commitments to the LeanIMT and signs the public checkpoint.
-5. At cutover, the Directory activates a distinct pinned RSA key. Revoked members cannot obtain fresh issuance; existing tokens cannot be selectively cancelled.
-
-Rolling appends admit members during an epoch. Clients replay ordered history and verify signed checkpoints before using a sealed root. [ThreeService.tla](../specs/ThreeService.tla) models issuance, redemption, quorum revocation and cutover; [tests/e2e.mjs](../tests/e2e.mjs) exercises these flows against the Rust binary.
-
-## Coordinator transport and administration
-
-The single-tenant binary exposes `/v1/health`, `/v1/manifest`, epoch snapshots, redemption, board posts, responses, mailbox, introductions and polls. [http.rs](../crates/proxeny-coordinator/src/http.rs) defines the routes; [transport.rs](../crates/proxeny-coordinator/src/transport.rs) enforces request limits, canonical paths, origin policies and security headers.
-
-Member writes allow only the configured Member origin. Administration allows only the configured Steward origin when an Origin header is present and always requires a signature. Server-to-server requests may omit Origin.
-
-The Steward service signs `/v1/admin/epochs`, `/v1/admin/seal`, `/v1/admin/hide`, `/v1/admin/mute-persona`, `/v1/admin/unmute-persona` and `/v1/admin/policy` with a persisted Ed25519 key. The pure `signAdminRequest` helper accepts explicit timestamps, nonces and the exact serialized body. The existing signed array is:
-
-```text
-["proxeny-admin-v1", "steward:" + D, method, path, timestamp_string, nonce_hex, sha256(raw_body)]
-```
-
-Headers are `x-admin-timestamp`, `x-admin-nonce` and `x-admin-sig`. Rust enforces the 300-second window and consumes valid nonces once, including when an authenticated operation is rejected. The Coordinator public signing key and the Steward administration key serve distinct roles.
-
-Protocol domain tags, including `introducer-manifest-v1`, `introducer-identity-tree-v1`, `epoch-manifest-v2` and `proxeny-epoch-roster-v1`, retain their existing encodings.
-
-## Anonymous community activity
-
-Semaphore v4 depth-16 Groth16 membership proofs authorize board posts, encrypted responses, mailbox writes, introduction deposits and polls. The Rust core verifies proofs using `ark-groth16`; unique nullifier inserts and object writes occur in the same SQLite transaction. Clients perform category filtering and decrypt content locally.
-
-Contact packages become available only after both parties deposit and accept. Signed acknowledgements remove the corresponding retained ciphertext packages. Poll votes use a stable per-member, per-poll nullifier. The Coordinator can hide board posts, comments and polls through signed administration requests, and enforces each community's `posting_policy` (`handle_required` by default, or `allow_anonymous` opt-in via `/v1/admin/policy`) on board posts and comments while keeping polls anonymous. Persona reads (`GET /v1/epochs/{epoch}/personas`) are cohort-scoped to personas claimed in `<= epoch`.
+- **Boards, Comments, Private Replies & Direct Messages:** Board posts and threaded comments are Ed25519-signed and AES-256-GCM encrypted under `board_key_e`. Private replies and dual-recipient direct messages (`mailbox`) use post-quantum X-Wing (`ML-KEM-768 + X25519`) encryption with author signatures and context-bound AAD.
+- **Anonymous Polls (`PollSeal`):** Poll definitions are encrypted under `board_key_e`; ballots use stock `semaphore-16` Groth16 proofs with per-poll nullifiers and encrypted choices, sealed into `StateLeaf::PollSeal` automatically when the next term activates.
+- **Moderation & Governance:** Members opt in to moderator eligibility via hybrid-signed `ModAccept`, Admins update the roster via `AuthorityGov::SetModeratorRoster`, and Admins or active moderators sign `HideObject`, `UnhideObject`, `MutePersona`, `UnmutePersona`, and `BanHandleTag` leaves verified by every client.
 
 ## Implementation discipline
 
-The Rust core receives explicit state and time and returns decisions or effect plans. The Axum/SQLite shell reads inputs, invokes that core and applies effects transactionally. Shared JS cryptographic helpers remain separate from HTTP, storage and browser shells. See the [glossary](UBIQUITOUS_LANGUAGE.md) and [threat model](THREAT_MODEL.md) for terminology and limits.
+See [AGENTS.md](../AGENTS.md) and [OPERATOR_BLIND_V2.md](../specs/OPERATOR_BLIND_V2.md) for full invariants: pure functional core in Rust/WASM and JS domain modules, thin imperative shells, fail-closed boundary validation, and paired negative/mutation tests.

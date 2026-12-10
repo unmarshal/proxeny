@@ -1,10 +1,28 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist as englishWordlist } from '@scure/bip39/wordlists/english.js';
 import qrcode from 'qrcode-generator';
+import { pickRandomWrapBatchSlot } from '../../sdk/v2/client.mjs';
 import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { wasmNormalizeHandle, wasmValidateHandle } from '../../sdk/v2/wasm.mjs';
-import { deriveAdminSigningActor } from './admin.mjs';
+import {
+  computeDirectAdmitSas,
+  deriveAdminSigningActor,
+  deriveModeratorSigningKeypairs,
+  encodeDirectAdmitQr,
+  parseDirectAdmitChallenge,
+  parseDirectAdmitConfirm,
+  resolvePersonaModeratorStatus,
+} from './admin.mjs';
+import {
+  canGenerateNewPhrase,
+  canUseInPersonDirectAdmit,
+  canUseInviteCode,
+  parseGuideBlocks,
+  renderGuideBlocks,
+  resolveAllowedUnlockMethods,
+} from './guide.mjs';
 import {
   checkHandleAvailability,
   deriveOnboardingView,
@@ -22,7 +40,8 @@ import {
   passkeyApiAvailable,
   recoveryKeyFilename,
 } from './passkey.mjs';
-import { RolloverMode } from './rollover.mjs';
+import { MAX_WRAPS_PER_OPEN, RolloverMode, selectUnwrappedPeerClaims } from './rollover.mjs';
+import { mergeSeenObjectIds, parseTabSession, serializeTabSession } from './unread.mjs';
 import {
   createProtectedMemberVault,
   generateRecoveryMnemonic,
@@ -140,6 +159,7 @@ export function mountOnboardingController({
   handleEl,
   lockBtnEl = null,
   getRuntime,
+  openQrScanner = null,
   onOpenHowItWorks = () => {},
   onStatusError = () => {},
   onStateChange = () => {},
@@ -155,6 +175,8 @@ export function mountOnboardingController({
   let quickUnlockPending = false;
   let quickUnlockError = null;
   let draftHandle = '';
+  // Ephemeral in-person Direct-Admit handshake state: { deploymentId, directoryId, keypair, qrText, sas, draftChallenge, draftConfirm }
+  let directAdmitState = null;
   let lastView = null;
   let resolvedHandles = null;
   let resolvedHandlesCacheKey = null;
@@ -165,11 +187,54 @@ export function mountOnboardingController({
   let adminKeyInFlight = null;
   let autoRedeemAttemptedInvite = null;
   let autoRedeemInFlight = null;
+  let peerWrapAttemptedKey = null;
+  let peerWrapInFlight = null;
+  const usedPeerWrapSlotsByEpoch = new Map();
   let suppressCard = false;
   let showMembershipTab = false;
   let membershipMessage = null;
+  let tabSessionRestoredFor = null;
 
   const browserCtx = detectBrowserContext();
+
+  function tabSessionKey(config) {
+    return config?.deploymentId ? `proxeny-v2-session:${config.deploymentId}` : null;
+  }
+
+  function persistTabSession(config, entropyHex) {
+    const key = tabSessionKey(config);
+    if (!key || !config?.genesisHash || !entropyHex) return;
+    try {
+      sessionStorage.setItem(key, serializeTabSession({ entropyHex, genesisHash: config.genesisHash }));
+    } catch { /* Ignore unavailable sessionStorage. */ }
+  }
+
+  function clearTabSession(config) {
+    const key = tabSessionKey(config);
+    if (!key) return;
+    try { sessionStorage.removeItem(key); } catch { /* Ignore unavailable sessionStorage. */ }
+  }
+
+  function tryRestoreTabSession(vault, config) {
+    const key = tabSessionKey(config);
+    if (!key || !config?.genesisHash || vault.isUnlocked()) return;
+    if (tabSessionRestoredFor === key) return;
+    tabSessionRestoredFor = key;
+    try {
+      const raw = sessionStorage.getItem(key);
+      const parsed = parseTabSession(raw, config.genesisHash);
+      if (!parsed) return;
+      vault.unlockInMemory({
+        version: 1,
+        entropyHex: parsed.entropyHex,
+        backedUp: true,
+        boardKeys: {},
+        handle: null,
+        handleClaimSeq: null,
+        mutedPks: [],
+      });
+    } catch { /* Ignore unavailable or invalid sessionStorage. */ }
+  }
 
   function stopSealPoll() {
     if (sealPollTimer !== null) {
@@ -206,6 +271,7 @@ export function mountOnboardingController({
     if (!session || !runtime?.config) {
       activeVault = null;
       activeSessionRef = null;
+      directAdmitState = null;
       return null;
     }
     if (activeSessionRef === session && activeVault) {
@@ -219,6 +285,7 @@ export function mountOnboardingController({
       savePassphraseEnvelope: (prev, next) => session.savePassphraseEnvelope(prev, next),
     });
     await vault.inspectSavedMethods();
+    tryRestoreTabSession(vault, runtime.config);
     activeVault = vault;
     activeSessionRef = session;
     return vault;
@@ -357,6 +424,69 @@ export function mountOnboardingController({
     return true;
   }
 
+  async function deliverPeerWrapsForEpoch(runtime, view, vaultRecord, { maxCount = MAX_WRAPS_PER_OPEN } = {}) {
+    const session = runtime?.session;
+    const config = runtime?.config;
+    const protocolState = session?.getState?.();
+    if (!session || !config || !protocolState || !vaultRecord || !view?.targetEpoch || !view?.boardKeyHex) {
+      return { wrappedCount: 0, reason: 'not_ready' };
+    }
+    const ep = BigInt(view.targetEpoch);
+    const epStr = String(ep);
+    const boardKey = hexToBytes(view.boardKeyHex);
+    const credential = { kind: 'read-token', token: deriveReadToken(boardKey, config.deploymentId, ep) };
+
+    const progress = session.getProgress?.();
+    const openId = session.getEffectiveOpenId?.();
+    const alreadyUsed = progress?.peerWrapEpoch === epStr && progress?.peerWrapSessionId === openId
+      ? (progress.peerWrapsInSession ?? 0)
+      : 0;
+    const remainingBudget = Math.max(0, MAX_WRAPS_PER_OPEN - alreadyUsed);
+    if (remainingBudget < 1) {
+      return { wrappedCount: 0, reason: 'session_cap_reached' };
+    }
+
+    const bitmapResp = await session.fetchWrapBitmap({ epoch: ep, credential });
+    const claimSeqs = selectUnwrappedPeerClaims({
+      protocolState,
+      epoch: ep,
+      bitmapBytes: bitmapResp.bitmap,
+      excludeClaimSeq: view.standing?.confirmedClaimSeq ?? null,
+      maxCount: Math.min(maxCount, remainingBudget),
+    });
+    if (claimSeqs.length === 0) {
+      return { wrappedCount: 0, reason: 'none_pending' };
+    }
+
+    let usedSlots = usedPeerWrapSlotsByEpoch.get(epStr);
+    if (!usedSlots) {
+      usedSlots = new Set();
+      usedPeerWrapSlotsByEpoch.set(epStr, usedSlots);
+    }
+    const entropy = hexToBytes(vaultRecord.entropyHex);
+    while (usedSlots.size < 16) {
+      const batchSlot = pickRandomWrapBatchSlot(usedSlots);
+      usedSlots.add(batchSlot);
+      try {
+        await session.uploadMemberWrapBatch({
+          epoch: ep,
+          batchSlot,
+          claimSeqs,
+          boardKey,
+          entropy,
+          credential,
+        });
+        return { wrappedCount: claimSeqs.length, reason: 'uploaded' };
+      } catch (err) {
+        if (err?.status === 409 && usedSlots.size < 16) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return { wrappedCount: 0, reason: 'slots_exhausted' };
+  }
+
   function setBusy(label) {
     busyMessage = label;
     render();
@@ -437,7 +567,33 @@ export function mountOnboardingController({
       placeholder: 'Paste an invitation link or JSON bundle',
     });
 
+    const protocolState = runtime?.session?.getState?.() ?? null;
+    const modStatus = resolvePersonaModeratorStatus({
+      protocolState,
+      personaPkHex: view.identity?.personaPk0Hex,
+    });
+    const modStatusLabel = modStatus.isActive
+      ? 'Active moderator'
+      : (modStatus.isAccepted ? 'Eligible (ModAccept confirmed)' : 'Not registered');
+
+    const unlockPolicy = resolveAllowedUnlockMethods(config?.unlockMethods);
+    const onboardingMode = config?.onboardingMode ?? 'InviteAndQr';
+    const allowInPerson = canUseInPersonDirectAdmit({ onboardingMode });
+    const allowInvite = canUseInviteCode({ onboardingMode });
+    const guideBlocks = parseGuideBlocks(config?.member_guide ?? '');
+    const guideCard = guideBlocks.length > 0
+      ? (() => {
+        const prose = el('div', { className: 'community-prose' });
+        renderGuideBlocks(prose, guideBlocks);
+        return el('section', { className: 'card', id: 'membership-guide-card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Community guide' })]),
+          el('div', { className: 'panel-body' }, [prose]),
+        ]);
+      })()
+      : null;
+
     const leftStack = el('div', { className: 'panel-stack' }, [
+      guideCard,
       el('section', { className: 'card' }, [
         el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Community handle' })]),
         el('div', { className: 'panel-body stack' }, [
@@ -458,126 +614,162 @@ export function mountOnboardingController({
                 : (unlockMethod === VaultUnlockMethod.Passphrase ? 'Passphrase' : 'In-memory only'),
             }),
           ]),
+          el('div', { className: 'stack divider' }, [
+            el('div', { className: 'field-row' }, [
+              el('span', { className: 'eyebrow', textContent: 'Moderator eligibility' }),
+              el('span', {
+                className: `badge ${modStatus.isActive || modStatus.isAccepted ? 'standing' : 'neutral'}`,
+                textContent: modStatusLabel,
+              }),
+            ]),
+            !modStatus.isAccepted && view.standing?.confirmedClaimSeq
+              ? el('div', { className: 'actions' }, [
+                el('button', {
+                  id: 'btn-submit-mod-accept',
+                  type: 'button',
+                  className: 'secondary compact',
+                  disabled,
+                  textContent: 'Register as eligible moderator',
+                  onClick: () => void runBusy('Publishing hybrid ModAccept binding…', async () => {
+                    const entropy = hexToBytes(vaultRecord.entropyHex);
+                    const modKeys = deriveModeratorSigningKeypairs(entropy, config.deploymentId);
+                    await runtime.session.submitModAccept({
+                      personaSeed: view.identity.personaSeed0,
+                      moderator: modKeys,
+                    });
+                    await runtime.sync();
+                    membershipMessage = 'Moderator eligibility published (ModAccept confirmed). An administrator can now appoint you.';
+                  }),
+                }),
+              ])
+              : null,
+          ]),
         ]),
       ]),
 
       el('section', { className: 'card' }, [
         el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Device protection & identity' })]),
         el('div', { className: 'panel-body stack' }, [
-          el('div', { className: 'stack' }, [
-            el('div', { className: 'field-row' }, [
-              el('span', { className: 'eyebrow', textContent: 'Passkey unlock' }),
-              el('span', {
-                className: `badge ${hasPasskey ? 'standing' : 'neutral'}`,
-                textContent: hasPasskey ? 'Configured' : 'Not configured',
-              }),
-            ]),
-            el('p', {
-              className: 'hint',
-              textContent: 'Wrap your recovery phrase locally with Face ID, Touch ID, or a platform passkey (WebAuthn PRF). Nothing is sent to any server.',
-            }),
-            el('div', { className: 'actions' }, [
-              el('button', {
-                id: 'btn-save-passkey',
-                type: 'button',
-                className: 'compact',
-                disabled: disabled || !passkeyApiAvailable(),
-                textContent: hasPasskey ? 'Replace passkey' : 'Save with Face ID / passkey',
-                onClick: () => void runBusy('Creating local passkey…', async () => {
-                  const res = await activeVault.enablePasskey();
-                  if (res.status !== VaultStatus.Saved) {
-                    throw new Error(`Could not save passkey (${res.status})`);
-                  }
-                  membershipMessage = 'Passkey unlock enabled on this device.';
-                }),
-              }),
-              hasPasskey
-                ? el('button', {
-                  id: 'btn-remove-passkey',
-                  type: 'button',
-                  className: 'danger compact',
-                  disabled,
-                  textContent: 'Remove passkey',
-                  onClick: () => void runBusy('Removing passkey…', async () => {
-                    const res = await activeVault.removePasskey();
-                    if (res.status !== VaultStatus.Saved) {
-                      throw new Error(`Could not remove passkey (${res.status})`);
-                    }
-                    membershipMessage = 'Passkey removed from this device.';
-                  }),
-                })
-                : null,
-            ]),
-          ]),
-
-          el('form', {
-            className: 'stack divider',
-            onSubmit: ev => {
-              ev.preventDefault();
-              if (disabled) return;
-              void runBusy('Encrypting with device passphrase…', async () => {
-                const res = await activeVault.enablePassphrase(passphraseInput.value);
-                if (res.status !== VaultStatus.Saved) {
-                  throw new Error(`Could not save passphrase (${res.status})`);
-                }
-                passphraseInput.value = '';
-                membershipMessage = 'Device passphrase saved.';
-              });
-            },
-          }, [
-            el('div', { className: 'field-row' }, [
-              el('span', { className: 'eyebrow', textContent: 'Device passphrase' }),
-              el('span', {
-                className: `badge ${hasPassphrase ? 'standing' : 'neutral'}`,
-                textContent: hasPassphrase ? 'Configured' : 'Not configured',
-              }),
-            ]),
-            el('label', {}, [
-              hasPassphrase ? 'Change device passphrase' : 'Save with a device passphrase (optional)',
-              passphraseInput,
-            ]),
-            el('div', { className: 'actions' }, [
-              el('button', {
-                id: 'btn-save-passphrase',
-                type: 'submit',
-                className: 'secondary compact',
-                disabled,
-                textContent: hasPassphrase ? 'Update passphrase' : 'Save passphrase',
-              }),
-              hasPassphrase
-                ? el('button', {
-                  id: 'btn-remove-passphrase',
-                  type: 'button',
-                  className: 'danger compact',
-                  disabled,
-                  textContent: 'Remove passphrase',
-                  onClick: () => void runBusy('Removing saved passphrase…', async () => {
-                    const res = await activeVault.removePassphrase();
-                    if (res.status !== VaultStatus.Saved) {
-                      throw new Error(`Could not remove passphrase (${res.status})`);
-                    }
-                    membershipMessage = 'Saved passphrase removed.';
-                  }),
-                })
-                : null,
-            ]),
-          ]),
-
-          el('details', { className: 'divider' }, [
-            el('summary', { textContent: 'Show Directory ID & QR for in-person registration' }),
-            el('div', { className: 'stack details-body' }, [
-              el('div', { className: 'auth-key-qr' }, [buildQrSvgNode(view.identity.directoryId)]),
-              el('code', { className: 'wrap', textContent: view.identity.directoryId }),
-              el('div', { className: 'actions' }, [
-                el('button', {
-                  type: 'button',
-                  className: 'secondary compact',
-                  textContent: 'Copy Directory ID',
-                  onClick: () => void navigator.clipboard?.writeText?.(view.identity.directoryId).catch(() => {}),
+          unlockPolicy.allowPasskey
+            ? el('div', { className: 'stack' }, [
+              el('div', { className: 'field-row' }, [
+                el('span', { className: 'eyebrow', textContent: 'Passkey unlock' }),
+                el('span', {
+                  className: `badge ${hasPasskey ? 'standing' : 'neutral'}`,
+                  textContent: hasPasskey ? 'Configured' : 'Not configured',
                 }),
               ]),
-            ]),
-          ]),
+              el('p', {
+                className: 'hint',
+                textContent: 'Wrap your recovery phrase locally with Face ID, Touch ID, or a platform passkey (WebAuthn PRF). Nothing is sent to any server.',
+              }),
+              el('div', { className: 'actions' }, [
+                el('button', {
+                  id: 'btn-save-passkey',
+                  type: 'button',
+                  className: 'compact',
+                  disabled: disabled || !passkeyApiAvailable(),
+                  textContent: hasPasskey ? 'Replace passkey' : 'Save with Face ID / passkey',
+                  onClick: () => void runBusy('Creating local passkey…', async () => {
+                    const res = await activeVault.enablePasskey();
+                    if (res.status !== VaultStatus.Saved) {
+                      throw new Error(`Could not save passkey (${res.status})`);
+                    }
+                    membershipMessage = 'Passkey unlock enabled on this device.';
+                  }),
+                }),
+                hasPasskey
+                  ? el('button', {
+                    id: 'btn-remove-passkey',
+                    type: 'button',
+                    className: 'danger compact',
+                    disabled,
+                    textContent: 'Remove passkey',
+                    onClick: () => void runBusy('Removing passkey…', async () => {
+                      const res = await activeVault.removePasskey();
+                      if (res.status !== VaultStatus.Saved) {
+                        throw new Error(`Could not remove passkey (${res.status})`);
+                      }
+                      membershipMessage = 'Passkey removed from this device.';
+                    }),
+                  })
+                  : null,
+              ]),
+            ])
+            : null,
+
+          unlockPolicy.allowPassword
+            ? el('form', {
+              className: 'stack divider',
+              onSubmit: ev => {
+                ev.preventDefault();
+                if (disabled) return;
+                void runBusy('Encrypting with device passphrase…', async () => {
+                  const res = await activeVault.enablePassphrase(passphraseInput.value);
+                  if (res.status !== VaultStatus.Saved) {
+                    throw new Error(`Could not save passphrase (${res.status})`);
+                  }
+                  passphraseInput.value = '';
+                  membershipMessage = 'Device passphrase saved.';
+                });
+              },
+            }, [
+              el('div', { className: 'field-row' }, [
+                el('span', { className: 'eyebrow', textContent: 'Device passphrase' }),
+                el('span', {
+                  className: `badge ${hasPassphrase ? 'standing' : 'neutral'}`,
+                  textContent: hasPassphrase ? 'Configured' : 'Not configured',
+                }),
+              ]),
+              el('label', {}, [
+                hasPassphrase ? 'Change device passphrase' : 'Save with a device passphrase (optional)',
+                passphraseInput,
+              ]),
+              el('div', { className: 'actions' }, [
+                el('button', {
+                  id: 'btn-save-passphrase',
+                  type: 'submit',
+                  className: 'secondary compact',
+                  disabled,
+                  textContent: hasPassphrase ? 'Update passphrase' : 'Save passphrase',
+                }),
+                hasPassphrase
+                  ? el('button', {
+                    id: 'btn-remove-passphrase',
+                    type: 'button',
+                    className: 'danger compact',
+                    disabled,
+                    textContent: 'Remove passphrase',
+                    onClick: () => void runBusy('Removing saved passphrase…', async () => {
+                      const res = await activeVault.removePassphrase();
+                      if (res.status !== VaultStatus.Saved) {
+                        throw new Error(`Could not remove passphrase (${res.status})`);
+                      }
+                      membershipMessage = 'Saved passphrase removed.';
+                    }),
+                  })
+                  : null,
+              ]),
+            ])
+            : null,
+
+          allowInPerson
+            ? el('details', { className: 'divider' }, [
+              el('summary', { textContent: 'Show Directory ID & QR for in-person registration' }),
+              el('div', { className: 'stack details-body' }, [
+                el('div', { className: 'auth-key-qr' }, [buildQrSvgNode(view.identity.directoryId)]),
+                el('code', { className: 'wrap', textContent: view.identity.directoryId }),
+                el('div', { className: 'actions' }, [
+                  el('button', {
+                    type: 'button',
+                    className: 'secondary compact',
+                    textContent: 'Copy Directory ID',
+                    onClick: () => void navigator.clipboard?.writeText?.(view.identity.directoryId).catch(() => {}),
+                  }),
+                ]),
+              ]),
+            ])
+            : null,
 
           mutedPks.length > 0
             ? el('div', { className: 'stack divider' }, [
@@ -604,44 +796,46 @@ export function mountOnboardingController({
             ])
             : null,
 
-          el('div', { className: 'stack divider' }, [
-            el('label', {}, [
-              'Apply an invitation link or bundle',
-              el('div', { className: 'input-action' }, [
-                inviteInput,
-                el('button', {
-                  type: 'button',
-                  className: 'secondary compact',
-                  disabled,
-                  textContent: 'Redeem',
-                  onClick: () => void runBusy('Verifying invitation…', async () => {
-                    const bundle = parseInviteBundle(inviteInput.value);
-                    const { boardKey, mintEpoch } = await runtime.session.claimInviteAndAck({
-                      epoch: BigInt(view.targetEpoch),
-                      code: bundle.code,
-                      cert: bundle.cert,
-                      entropy: hexToBytes(vaultRecord.entropyHex),
-                      expectedDirectoryId: BigInt(view.identity.directoryId),
-                    });
-                    const saved = await activeVault.save({
-                      ...vaultRecord,
-                      boardKeys: {
-                        ...vaultRecord.boardKeys,
-                        [String(mintEpoch)]: bytesToHex(boardKey),
-                        [view.targetEpoch]: bytesToHex(boardKey),
-                      },
-                    });
-                    if (saved.status !== VaultStatus.Saved) {
-                      throw new Error(`Could not save board key (${saved.status})`);
-                    }
-                    inviteInput.value = '';
-                    await runtime.sync();
-                    membershipMessage = 'Invitation applied.';
+          allowInvite
+            ? el('div', { className: 'stack divider' }, [
+              el('label', {}, [
+                'Apply an invitation link or bundle',
+                el('div', { className: 'input-action' }, [
+                  inviteInput,
+                  el('button', {
+                    type: 'button',
+                    className: 'secondary compact',
+                    disabled,
+                    textContent: 'Redeem',
+                    onClick: () => void runBusy('Verifying invitation…', async () => {
+                      const bundle = parseInviteBundle(inviteInput.value);
+                      const { boardKey, mintEpoch } = await runtime.session.claimInviteAndAck({
+                        epoch: BigInt(view.targetEpoch),
+                        code: bundle.code,
+                        cert: bundle.cert,
+                        entropy: hexToBytes(vaultRecord.entropyHex),
+                        expectedDirectoryId: BigInt(view.identity.directoryId),
+                      });
+                      const saved = await activeVault.save({
+                        ...vaultRecord,
+                        boardKeys: {
+                          ...vaultRecord.boardKeys,
+                          [String(mintEpoch)]: bytesToHex(boardKey),
+                          [view.targetEpoch]: bytesToHex(boardKey),
+                        },
+                      });
+                      if (saved.status !== VaultStatus.Saved) {
+                        throw new Error(`Could not save board key (${saved.status})`);
+                      }
+                      inviteInput.value = '';
+                      await runtime.sync();
+                      membershipMessage = 'Invitation applied.';
+                    }),
                   }),
-                }),
+                ]),
               ]),
-            ]),
-          ]),
+            ])
+            : null,
         ]),
       ]),
 
@@ -693,6 +887,25 @@ export function mountOnboardingController({
               await ensureResolvedHandles(runtime, { force: true });
             }),
           }),
+          view.boardKeyHex && view.standing?.confirmedClaimSeq
+            ? el('button', {
+              id: 'btn-help-peer-wraps',
+              type: 'button',
+              className: 'secondary compact',
+              disabled,
+              textContent: 'Deliver key wraps to peers',
+              onClick: () => void runBusy('Checking unwrapped peers & proving membership…', async () => {
+                const res = await deliverPeerWrapsForEpoch(runtime, view, vaultRecord);
+                if (res.wrappedCount > 0) {
+                  membershipMessage = `Delivered encrypted community key wraps to ${res.wrappedCount} peer${res.wrappedCount === 1 ? '' : 's'}.`;
+                } else if (res.reason === 'session_cap_reached') {
+                  membershipMessage = `Already delivered the maximum ${MAX_WRAPS_PER_OPEN} peer wraps for this session.`;
+                } else {
+                  membershipMessage = 'All active members in this term already have community key wraps.';
+                }
+              }),
+            })
+            : null,
         ]),
         el('details', { className: 'divider' }, [
           el('summary', { textContent: 'View 12-word recovery phrase' }),
@@ -958,6 +1171,33 @@ export function mountOnboardingController({
       }
     }
 
+    if (
+      view.step === OnboardingStep.EnrolledReady
+      && view.boardKeyHex
+      && view.standing?.confirmedClaimSeq
+      && !busyMessage
+      && !peerWrapInFlight
+      && protocolState?.claims instanceof Map
+    ) {
+      const openId = session?.getEffectiveOpenId?.() ?? '';
+      const attemptKey = `${config?.deploymentId ?? ''}:${view.targetEpoch}:${openId}:${String(protocolState.claims.size)}`;
+      const otherPrimaryCount = [...protocolState.claims.entries()].filter(
+        ([seq, claim]) => BigInt(claim.epoch) === BigInt(view.targetEpoch)
+          && Number(claim.slot) === 0
+          && String(seq) !== view.standing.confirmedClaimSeq,
+      ).length;
+      if (otherPrimaryCount > 0 && peerWrapAttemptedKey !== attemptKey) {
+        peerWrapAttemptedKey = attemptKey;
+        peerWrapInFlight = deliverPeerWrapsForEpoch(runtime, view, vaultRecord)
+          .catch(() => {
+            // Peer wrap delivery is best-effort; never interrupt active reading/posting.
+          })
+          .finally(() => {
+            peerWrapInFlight = null;
+          });
+      }
+    }
+
     // Render 4 Membership panel when active; hide onboarding wizard once enrolled & tabs take over.
     renderMembershipPanel({ view, vaultRecord, config, runtime });
 
@@ -1020,6 +1260,11 @@ export function mountOnboardingController({
     const disabled = Boolean(busyMessage);
 
     // Step 3 of 4: Quick Unlock (Passkey / Passphrase / Skip) right after backup confirmation.
+    const unlockPolicy = resolveAllowedUnlockMethods(config?.unlockMethods);
+    const onboardingMode = config?.onboardingMode ?? 'InviteAndQr';
+    if (quickUnlockPending && vaultRecord && !unlockPolicy.allowPasskey && !unlockPolicy.allowPassword) {
+      quickUnlockPending = false;
+    }
     if (quickUnlockPending && vaultRecord) {
       const passphraseInput = el('input', {
         id: 'onboarding-passphrase',
@@ -1029,7 +1274,7 @@ export function mountOnboardingController({
         autocomplete: 'new-password',
         placeholder: `At least ${MIN_PASSPHRASE_LENGTH} characters`,
       });
-      const canPasskey = passkeyApiAvailable();
+      const canPasskey = unlockPolicy.allowPasskey && passkeyApiAvailable();
 
       return el('div', { className: 'card onboarding-card' }, [
         el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Quick unlock' })]),
@@ -1039,7 +1284,9 @@ export function mountOnboardingController({
             el('h2', { textContent: 'Unlock faster next time' }),
             el('p', {
               className: 'hint',
-              textContent: 'Protect your saved key on this device with Face ID or Touch ID so you don’t need to re-enter your 12 words.',
+              textContent: canPasskey
+                ? 'Protect your saved key on this device with Face ID or Touch ID so you don’t need to re-enter your 12 words.'
+                : 'Protect your saved key on this device with a local passphrase so you don’t need to re-enter your 12 words.',
             }),
           ]),
           canPasskey
@@ -1070,33 +1317,35 @@ export function mountOnboardingController({
           quickUnlockError
             ? el('p', { className: 'notice error', role: 'alert', textContent: quickUnlockError })
             : null,
-          el('details', { className: 'onboarding-details', open: !canPasskey ? 'open' : undefined }, [
-            el('summary', { textContent: 'Use a device passphrase instead' }),
-            el('form', {
-              className: 'stack details-body',
-              onSubmit: ev => {
-                ev.preventDefault();
-                if (disabled) return;
-                void runBusy('Encrypting with device passphrase…', async () => {
-                  const res = await activeVault.enablePassphrase(passphraseInput.value);
-                  if (res.status !== VaultStatus.Saved) {
-                    throw new Error(`Could not save passphrase (${res.status})`);
-                  }
-                  quickUnlockPending = false;
-                  quickUnlockError = null;
-                });
-              },
-            }, [
-              el('label', {}, ['Device passphrase', passphraseInput]),
-              el('button', {
-                id: 'onboarding-save-passphrase',
-                type: 'submit',
-                className: 'secondary onboarding-cta',
-                disabled,
-                textContent: 'Save passphrase & continue',
-              }),
-            ]),
-          ]),
+          unlockPolicy.allowPassword
+            ? el('details', { className: 'onboarding-details', open: !canPasskey ? 'open' : undefined }, [
+              el('summary', { textContent: 'Use a device passphrase instead' }),
+              el('form', {
+                className: 'stack details-body',
+                onSubmit: ev => {
+                  ev.preventDefault();
+                  if (disabled) return;
+                  void runBusy('Encrypting with device passphrase…', async () => {
+                    const res = await activeVault.enablePassphrase(passphraseInput.value);
+                    if (res.status !== VaultStatus.Saved) {
+                      throw new Error(`Could not save passphrase (${res.status})`);
+                    }
+                    quickUnlockPending = false;
+                    quickUnlockError = null;
+                  });
+                },
+              }, [
+                el('label', {}, ['Device passphrase', passphraseInput]),
+                el('button', {
+                  id: 'onboarding-save-passphrase',
+                  type: 'submit',
+                  className: 'secondary onboarding-cta',
+                  disabled,
+                  textContent: 'Save passphrase & continue',
+                }),
+              ]),
+            ])
+            : null,
           el('div', { className: 'onboarding-footer' }, [
             el('button', {
               id: 'onboarding-skip-unlock',
@@ -1117,8 +1366,19 @@ export function mountOnboardingController({
 
     switch (view.step) {
       case OnboardingStep.CreateOrRestoreSeed: {
+        const frontDoorBlocks = parseGuideBlocks(config?.front_door_copy ?? '');
+        const makeFrontDoorProse = () => {
+          if (frontDoorBlocks.length === 0) return null;
+          const prose = el('div', { className: 'community-prose' });
+          renderGuideBlocks(prose, frontDoorBlocks);
+          return prose;
+        };
+        const allowGenerate = canGenerateNewPhrase({ onboardingMode, hasPendingInvite });
+        const allowInPerson = canUseInPersonDirectAdmit({ onboardingMode });
+        const allowInvite = canUseInviteCode({ onboardingMode });
+
         // Path A: Guided Invite Welcome (when arriving via #invite=... link or pasted invite).
-        if (hasPendingInvite) {
+        if (hasPendingInvite && allowInvite) {
           return el('div', { className: 'card onboarding-card' }, [
             el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Private invitation' })]),
             el('div', { className: 'panel-body stack' }, [
@@ -1126,6 +1386,7 @@ export function mountOnboardingController({
                 el('span', { className: 'eyebrow', textContent: 'Step 1 of 4 · Welcome' }),
                 el('h2', { textContent: config?.communityName || 'You’re invited' }),
                 config?.tagline ? el('p', { className: 'hint', textContent: config.tagline }) : null,
+                makeFrontDoorProse(),
               ]),
               el('ul', { className: 'onboarding-list' }, [
                 el('li', { textContent: 'Other members know you by a handle you choose, never by your name.' }),
@@ -1168,14 +1429,23 @@ export function mountOnboardingController({
                   textContent: 'How does this work?',
                   onClick: () => onOpenHowItWorks(),
                 }),
+                browserCtx.iosNonStandalone
+                  ? el('button', {
+                    id: 'onboarding-copy-code',
+                    type: 'button',
+                    className: 'ghost compact',
+                    textContent: 'Using the Home Screen app? Copy code',
+                    onClick: () => void navigator.clipboard?.writeText?.(draftInvite).catch(() => {}),
+                  })
+                  : null,
               ]),
             ]),
           ]);
         }
 
         // Path B: v1 Front Door / Unlock Screen (#auth-screen).
-        const hasPasskey = activeVault?.hasSavedPasskey?.() ?? false;
-        const hasPassphrase = activeVault?.hasSavedPassphrase?.() ?? false;
+        const hasPasskey = unlockPolicy.allowPasskey && (activeVault?.hasSavedPasskey?.() ?? false);
+        const hasPassphrase = unlockPolicy.allowPassword && (activeVault?.hasSavedPassphrase?.() ?? false);
         const passphraseInput = el('input', {
           id: 'unlock-passphrase',
           type: 'password',
@@ -1215,7 +1485,8 @@ export function mountOnboardingController({
               textContent: 'Unlock with passkey',
               onClick: () => void runBusy('Unlocking with passkey…', async () => {
                 const vault = await ensureVault(runtime);
-                await vault.unlockWithPasskey();
+                const rec = await vault.unlockWithPasskey();
+                if (rec?.entropyHex) persistTabSession(config, rec.entropyHex);
                 await ensureResolvedHandles(runtime, { force: true });
               }),
             }),
@@ -1233,8 +1504,9 @@ export function mountOnboardingController({
               if (disabled) return;
               void runBusy('Unlocking saved membership…', async () => {
                 const vault = await ensureVault(runtime);
-                await vault.unlockWithPassphrase(passphraseInput.value);
+                const rec = await vault.unlockWithPassphrase(passphraseInput.value);
                 passphraseInput.value = '';
+                if (rec?.entropyHex) persistTabSession(config, rec.entropyHex);
                 await ensureResolvedHandles(runtime, { force: true });
               });
             },
@@ -1265,83 +1537,27 @@ export function mountOnboardingController({
                 onClick: () => void runBusy('Restoring phrase and checking standing…', async () => {
                   const { entropy } = parseRecoveryMnemonic(restoreInput.value);
                   const vault = await ensureVault(runtime);
+                  const entropyHex = bytesToHex(entropy);
                   vault.unlockInMemory({
                     version: 1,
-                    entropyHex: bytesToHex(entropy),
+                    entropyHex,
                     backedUp: true,
                     boardKeys: {},
                     handle: null,
                     handleClaimSeq: null,
                     mutedPks: [],
                   });
+                  persistTabSession(config, entropyHex);
                   await ensureResolvedHandles(runtime, { force: true });
                 }),
               }),
-              el('button', {
-                id: 'btn-create-seed',
-                type: 'button',
-                className: 'secondary',
-                disabled,
-                textContent: 'Generate a phrase',
-                onClick: () => void runBusy('Generating 12-word recovery phrase…', async () => {
-                  const vault = await ensureVault(runtime);
-                  const { entropy } = generateRecoveryMnemonic();
-                  vault.unlockInMemory({
-                    version: 1,
-                    entropyHex: bytesToHex(entropy),
-                    backedUp: false,
-                    boardKeys: {},
-                    handle: null,
-                    handleClaimSeq: null,
-                    mutedPks: [],
-                  });
-                }),
-              }),
-            ]),
-          ]),
-          el('form', {
-            className: 'stack divider',
-            onSubmit: ev => {
-              ev.preventDefault();
-              if (disabled) return;
-              try {
-                parseInviteBundle(applyInviteInput.value);
-                draftInvite = applyInviteInput.value.trim();
-                inviteModeDismissed = false;
-                errorMessage = null;
-                render();
-              } catch (err) {
-                errorMessage = err?.message || 'Invalid invitation link or bundle.';
-                render();
-              }
-            },
-          }, [
-            el('label', {}, [
-              'Have an invitation link?',
-              el('div', { className: 'input-action' }, [
-                applyInviteInput,
-                el('button', {
-                  type: 'submit',
-                  className: 'secondary',
-                  disabled,
-                  textContent: 'Apply code',
-                }),
-              ]),
-            ]),
-          ]),
-          el('details', { className: 'divider' }, [
-            el('summary', { textContent: 'Registering in person with an administrator?' }),
-            el('div', { className: 'stack details-body' }, [
-              el('p', {
-                className: 'hint',
-                textContent: 'Generate your 12-word recovery phrase on this device, then show your Directory ID QR code to an administrator.',
-              }),
-              el('div', { className: 'actions' }, [
-                el('button', {
+              allowGenerate
+                ? el('button', {
+                  id: 'btn-create-seed',
                   type: 'button',
                   className: 'secondary',
                   disabled,
-                  textContent: 'Generate a phrase for in-person registration',
+                  textContent: 'Generate a phrase',
                   onClick: () => void runBusy('Generating 12-word recovery phrase…', async () => {
                     const vault = await ensureVault(runtime);
                     const { entropy } = generateRecoveryMnemonic();
@@ -1355,16 +1571,91 @@ export function mountOnboardingController({
                       mutedPks: [],
                     });
                   }),
-                }),
-              ]),
+                })
+                : null,
             ]),
           ]),
+          allowInvite
+            ? el('form', {
+              className: 'stack divider',
+              onSubmit: ev => {
+                ev.preventDefault();
+                if (disabled) return;
+                try {
+                  parseInviteBundle(applyInviteInput.value);
+                  draftInvite = applyInviteInput.value.trim();
+                  inviteModeDismissed = false;
+                  errorMessage = null;
+                  render();
+                } catch (err) {
+                  errorMessage = err?.message || 'Invalid invitation link or bundle.';
+                  render();
+                }
+              },
+            }, [
+              !allowGenerate
+                ? el('p', {
+                  className: 'hint',
+                  textContent: config?.invite_only_note?.trim()
+                    || 'Membership here is by invitation. Paste an invitation link or bundle below to join, or restore your recovery phrase above.',
+                })
+                : null,
+              el('label', {}, [
+                'Have an invitation link?',
+                el('div', { className: 'input-action' }, [
+                  applyInviteInput,
+                  el('button', {
+                    type: 'submit',
+                    className: 'secondary',
+                    disabled,
+                    textContent: 'Apply code',
+                  }),
+                ]),
+              ]),
+            ])
+            : null,
+          allowInPerson
+            ? el('details', { className: 'divider' }, [
+              el('summary', { textContent: 'Registering in person with an administrator?' }),
+              el('div', { className: 'stack details-body' }, [
+                el('p', {
+                  className: 'hint',
+                  textContent: 'Generate your 12-word recovery phrase on this device, then show your Direct-Admit QR or Directory ID to an administrator.',
+                }),
+                el('div', { className: 'actions' }, [
+                  el('button', {
+                    type: 'button',
+                    className: 'secondary',
+                    disabled,
+                    textContent: 'Generate a phrase for in-person registration',
+                    onClick: () => void runBusy('Generating 12-word recovery phrase…', async () => {
+                      const vault = await ensureVault(runtime);
+                      const { entropy } = generateRecoveryMnemonic();
+                      vault.unlockInMemory({
+                        version: 1,
+                        entropyHex: bytesToHex(entropy),
+                        backedUp: false,
+                        boardKeys: {},
+                        handle: null,
+                        handleClaimSeq: null,
+                        mutedPks: [],
+                      });
+                    }),
+                  }),
+                ]),
+              ]),
+            ])
+            : null,
         );
 
         return el('div', { className: 'auth-screen' }, [
           el('div', { className: 'auth-intro' }, [
             el('span', { className: 'eyebrow', textContent: 'Private Community Access' }),
             el('h2', { textContent: 'Unlock your membership' }),
+            makeFrontDoorProse(),
+            !allowGenerate && config?.invite_only_note?.trim()
+              ? el('p', { className: 'hint', textContent: config.invite_only_note.trim() })
+              : null,
             el('p', {
               className: 'hint',
               textContent: 'Keys stay on your device. Unlock with Face ID, a device passphrase, or your 12-word recovery phrase.',
@@ -1400,7 +1691,8 @@ export function mountOnboardingController({
             if (saved.status !== VaultStatus.Saved) {
               throw new Error(`Could not update vault (${saved.status})`);
             }
-            quickUnlockPending = true;
+            persistTabSession(config, vaultRecord.entropyHex);
+            quickUnlockPending = unlockPolicy.allowPasskey || unlockPolicy.allowPassword;
             quickUnlockError = null;
           }),
         });
@@ -1485,6 +1777,213 @@ export function mountOnboardingController({
         inviteInput.value = draftInvite;
         inviteInput.addEventListener('input', () => { draftInvite = inviteInput.value; });
 
+        if (
+          directAdmitState
+          && (directAdmitState.deploymentId !== config?.deploymentId
+            || directAdmitState.directoryId !== view.identity.directoryId)
+        ) {
+          directAdmitState = null;
+        }
+
+        const applyChallengeText = raw => {
+          if (!directAdmitState) return;
+          directAdmitState.draftChallenge = String(raw ?? '').trim();
+          const parsed = parseDirectAdmitChallenge(directAdmitState.draftChallenge, config?.deploymentId);
+          if (!parsed.ok) {
+            directAdmitState.sas = null;
+            errorMessage = parsed.error;
+            render();
+            return;
+          }
+          directAdmitState.sas = computeDirectAdmitSas({
+            deploymentId: config.deploymentId,
+            directoryId: view.identity.directoryId,
+            publicKey: directAdmitState.keypair.publicKey,
+            adminNonce: parsed.adminNonce,
+          });
+          errorMessage = null;
+          render();
+        };
+
+        const redeemDirectAdmitConfirm = raw => {
+          if (!directAdmitState) return;
+          directAdmitState.draftConfirm = String(raw ?? '').trim();
+          const parsed = parseDirectAdmitConfirm(directAdmitState.draftConfirm, {
+            expectedDeploymentId: config?.deploymentId,
+            expectedDirectoryId: view.identity.directoryId,
+          });
+          if (!parsed.ok) {
+            errorMessage = parsed.error;
+            render();
+            return;
+          }
+          const keypair = directAdmitState.keypair;
+          void runBusy('Unwrapping & verifying Direct-Admit community key…', async () => {
+            const boardKey = await session.fetchDirectAdmit({
+              epoch: BigInt(parsed.epoch),
+              cert: parsed.cert,
+              keypair,
+            });
+            const nextBoardKeys = {
+              ...vaultRecord.boardKeys,
+              [String(parsed.epoch)]: bytesToHex(boardKey),
+              [view.targetEpoch]: bytesToHex(boardKey),
+            };
+            const saved = await activeVault.save({ ...vaultRecord, boardKeys: nextBoardKeys });
+            if (saved.status !== VaultStatus.Saved) {
+              throw new Error(`Could not persist community key (${saved.status})`);
+            }
+            directAdmitState = null;
+            await runtime.sync();
+          });
+        };
+
+        const directAdmitNodes = [];
+        if (!directAdmitState) {
+          directAdmitNodes.push(
+            el('p', {
+              className: 'hint',
+              textContent: 'Meeting an administrator in person? Generate an encrypted Direct-Admit QR with 6-digit SAS verification, or share your bare Directory ID below.',
+            }),
+            el('div', { className: 'actions' }, [
+              el('button', {
+                id: 'btn-start-direct-admit',
+                type: 'button',
+                className: 'secondary compact',
+                disabled,
+                textContent: 'Show Direct-Admit QR (in-person)',
+                onClick: () => {
+                  const keypair = xwing.keygen();
+                  const qrText = encodeDirectAdmitQr({
+                    deploymentId: config.deploymentId,
+                    directoryId: view.identity.directoryId,
+                    publicKey: keypair.publicKey,
+                  });
+                  directAdmitState = {
+                    deploymentId: config.deploymentId,
+                    directoryId: view.identity.directoryId,
+                    keypair,
+                    qrText,
+                    sas: null,
+                    draftChallenge: '',
+                    draftConfirm: '',
+                  };
+                  errorMessage = null;
+                  render();
+                },
+              }),
+            ]),
+          );
+        } else {
+          const challengeInput = el('input', {
+            id: 'direct-admit-challenge-input',
+            type: 'text',
+            className: 'mono',
+            autocomplete: 'off',
+            spellcheck: 'false',
+            placeholder: 'Paste or scan Admin’s SAS challenge',
+          });
+          challengeInput.value = directAdmitState.draftChallenge;
+          challengeInput.addEventListener('input', () => {
+            if (directAdmitState) directAdmitState.draftChallenge = challengeInput.value;
+          });
+
+          const confirmInput = el('input', {
+            id: 'direct-admit-confirm-input',
+            type: 'text',
+            className: 'mono',
+            autocomplete: 'off',
+            spellcheck: 'false',
+            placeholder: 'Paste or scan Admin’s completion code',
+          });
+          confirmInput.value = directAdmitState.draftConfirm;
+          confirmInput.addEventListener('input', () => {
+            if (directAdmitState) directAdmitState.draftConfirm = confirmInput.value;
+          });
+
+          directAdmitNodes.push(
+            el('div', { className: 'stack' }, [
+              el('span', { className: 'eyebrow', textContent: '1. Show this QR to the administrator' }),
+              el('div', { className: 'auth-key-qr' }, [buildQrSvgNode(directAdmitState.qrText)]),
+              el('div', { className: 'actions' }, [
+                el('button', {
+                  id: 'btn-copy-direct-admit-qr',
+                  type: 'button',
+                  className: 'secondary compact',
+                  textContent: 'Copy Direct-Admit QR',
+                  onClick: () => void navigator.clipboard?.writeText?.(directAdmitState.qrText).catch(() => {}),
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'ghost compact',
+                  disabled,
+                  textContent: 'Reset QR',
+                  onClick: () => {
+                    directAdmitState = null;
+                    render();
+                  },
+                }),
+              ]),
+            ]),
+            el('div', { className: 'stack divider' }, [
+              el('span', { className: 'eyebrow', textContent: '2. Verify 6-digit SAS aloud' }),
+              el('div', { className: 'input-action' }, [
+                challengeInput,
+                openQrScanner
+                  ? el('button', {
+                    id: 'btn-scan-direct-challenge',
+                    type: 'button',
+                    className: 'secondary compact',
+                    disabled,
+                    textContent: 'Scan',
+                    onClick: () => openQrScanner(applyChallengeText),
+                  })
+                  : null,
+                el('button', {
+                  id: 'btn-apply-direct-challenge',
+                  type: 'button',
+                  className: 'secondary compact',
+                  disabled,
+                  textContent: 'Compute SAS',
+                  onClick: () => applyChallengeText(challengeInput.value),
+                }),
+              ]),
+              directAdmitState.sas
+                ? el('div', { className: 'notice', role: 'status' }, [
+                  el('strong', {
+                    id: 'member-direct-admit-sas',
+                    textContent: `Your 6-digit SAS: ${directAdmitState.sas.slice(0, 3)} ${directAdmitState.sas.slice(3)}`,
+                  }),
+                ])
+                : null,
+            ]),
+            el('div', { className: 'stack divider' }, [
+              el('span', { className: 'eyebrow', textContent: '3. Complete admission after digits match' }),
+              el('div', { className: 'input-action' }, [
+                confirmInput,
+                openQrScanner
+                  ? el('button', {
+                    id: 'btn-scan-direct-confirm',
+                    type: 'button',
+                    className: 'secondary compact',
+                    disabled,
+                    textContent: 'Scan',
+                    onClick: () => openQrScanner(redeemDirectAdmitConfirm),
+                  })
+                  : null,
+                el('button', {
+                  id: 'btn-fetch-direct-admit',
+                  type: 'button',
+                  className: 'compact',
+                  disabled,
+                  textContent: 'Fetch community key',
+                  onClick: () => redeemDirectAdmitConfirm(confirmInput.value),
+                }),
+              ]),
+            ]),
+          );
+        }
+
         return el('div', { className: 'card onboarding-card' }, [
           el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Redeem invitation' })]),
           el('div', { className: 'panel-body stack' }, [
@@ -1493,7 +1992,7 @@ export function mountOnboardingController({
               el('h2', { textContent: 'Redeem your invitation' }),
               el('p', {
                 className: 'hint',
-                textContent: 'Paste your invitation bundle below, or share your Directory ID with an administrator to be issued one.',
+                textContent: 'Paste your invitation bundle below, use in-person Direct-Admit QR, or share your Directory ID with an administrator.',
               }),
             ]),
             el('label', {}, ['Invitation link or bundle', inviteInput]),
@@ -1524,30 +2023,35 @@ export function mountOnboardingController({
                     throw new Error(`Could not persist community key (${saved.status})`);
                   }
                   draftInvite = '';
+                  directAdmitState = null;
                   await runtime.sync();
                 }),
               }),
             ]),
             el('details', { className: 'divider', open: !draftInvite ? 'open' : undefined }, [
-              el('summary', { textContent: 'Show Directory ID & QR for an administrator' }),
+              el('summary', { textContent: 'In-person Direct-Admit QR & Directory ID' }),
               el('div', { className: 'stack details-body' }, [
-                el('div', { className: 'auth-key-qr' }, [buildQrSvgNode(view.identity.directoryId)]),
-                el('code', { id: 'member-directory-id', className: 'wrap', textContent: view.identity.directoryId }),
-                el('div', { className: 'actions' }, [
-                  el('button', {
-                    id: 'btn-copy-directory-id',
-                    type: 'button',
-                    className: 'secondary compact',
-                    textContent: 'Copy Directory ID',
-                    onClick: () => void navigator.clipboard?.writeText?.(view.identity.directoryId).catch(() => {}),
-                  }),
-                  el('button', {
-                    type: 'button',
-                    className: 'ghost compact',
-                    disabled,
-                    textContent: 'Check status now',
-                    onClick: () => void runBusy('Checking state log…', () => runtime.sync()),
-                  }),
+                ...directAdmitNodes,
+                el('div', { className: 'stack divider' }, [
+                  el('span', { className: 'eyebrow', textContent: 'Directory ID (for signed invite bundle)' }),
+                  el('div', { className: 'auth-key-qr' }, [buildQrSvgNode(view.identity.directoryId)]),
+                  el('code', { id: 'member-directory-id', className: 'wrap', textContent: view.identity.directoryId }),
+                  el('div', { className: 'actions' }, [
+                    el('button', {
+                      id: 'btn-copy-directory-id',
+                      type: 'button',
+                      className: 'secondary compact',
+                      textContent: 'Copy Directory ID',
+                      onClick: () => void navigator.clipboard?.writeText?.(view.identity.directoryId).catch(() => {}),
+                    }),
+                    el('button', {
+                      type: 'button',
+                      className: 'ghost compact',
+                      disabled,
+                      textContent: 'Check status now',
+                      onClick: () => void runBusy('Checking state log…', () => runtime.sync()),
+                    }),
+                  ]),
                 ]),
               ]),
             ]),
@@ -2136,6 +2640,16 @@ export function mountOnboardingController({
           adminSet: protocolState.adminSet,
         })
         : { isAdmin: false, index: -1, actor: null, ed25519PkHex: null };
+      const modStatus = resolvePersonaModeratorStatus({
+        protocolState,
+        personaPkHex: lastView?.identity?.personaPk0Hex,
+      });
+      const moderator = (vaultRecord && config && modStatus.isActive)
+        ? {
+          ...modStatus,
+          actor: deriveModeratorSigningKeypairs(hexToBytes(vaultRecord.entropyHex), config.deploymentId),
+        }
+        : { ...modStatus, actor: null };
       return {
         runtime,
         session: runtime?.session ?? null,
@@ -2145,6 +2659,7 @@ export function mountOnboardingController({
         resolvedHandles,
         view: lastView,
         admin,
+        moderator,
         targetEpoch: lastView?.targetEpoch ?? null,
         boardKeyHex: lastView?.boardKeyHex ?? null,
         identity: lastView?.identity ?? null,
@@ -2222,6 +2737,22 @@ export function mountOnboardingController({
       }
       render();
     },
+    async markRepliesSeen(replyIds) {
+      const current = activeVault?.getCached?.();
+      if (!current || !Array.isArray(replyIds) || replyIds.length === 0) return;
+      const prev = current.seenReplyIds ?? [];
+      const next = mergeSeenObjectIds(prev, replyIds);
+      if (next.length === prev.length && next.every((id, i) => id === prev[i])) return;
+      await activeVault.save({ ...current, seenReplyIds: next }).catch(() => {});
+    },
+    async markDmsSeen(dmIds) {
+      const current = activeVault?.getCached?.();
+      if (!current || !Array.isArray(dmIds) || dmIds.length === 0) return;
+      const prev = current.seenDmIds ?? [];
+      const next = mergeSeenObjectIds(prev, dmIds);
+      if (next.length === prev.length && next.every((id, i) => id === prev[i])) return;
+      await activeVault.save({ ...current, seenDmIds: next }).catch(() => {});
+    },
     getBoardKeyBytes: epoch => {
       const rec = activeVault?.getCached?.();
       const hex = rec?.boardKeys?.[String(epoch)] ?? null;
@@ -2231,9 +2762,11 @@ export function mountOnboardingController({
       stopSealPoll();
       stopPauseCountdown();
       getRuntime()?.setLeaseRenewalPaused?.(false);
+      clearTabSession(getRuntime()?.config);
       activeVault?.lock?.();
       quickUnlockPending = false;
       quickUnlockError = null;
+      directAdmitState = null;
       resolvedHandles = null;
       resolvedHandlesCacheKey = null;
       resolveHandlesInFlight = null;
@@ -2241,6 +2774,9 @@ export function mountOnboardingController({
       wrapRecoverInFlight = null;
       adminKeyAttemptedKey = null;
       adminKeyInFlight = null;
+      peerWrapAttemptedKey = null;
+      peerWrapInFlight = null;
+      usedPeerWrapSlotsByEpoch.clear();
       membershipMessage = null;
       errorMessage = null;
       showMembershipTab = false;
@@ -2251,9 +2787,11 @@ export function mountOnboardingController({
       stopSealPoll();
       stopPauseCountdown();
       getRuntime()?.setLeaseRenewalPaused?.(false);
+      clearTabSession(getRuntime()?.config);
       activeVault?.lock?.();
       activeVault = null;
       activeSessionRef = null;
+      directAdmitState = null;
       resolvedHandles = null;
       resolvedHandlesCacheKey = null;
       resolveHandlesInFlight = null;
@@ -2261,6 +2799,9 @@ export function mountOnboardingController({
       wrapRecoverInFlight = null;
       adminKeyAttemptedKey = null;
       adminKeyInFlight = null;
+      peerWrapAttemptedKey = null;
+      peerWrapInFlight = null;
+      usedPeerWrapSlotsByEpoch.clear();
     },
   };
 }

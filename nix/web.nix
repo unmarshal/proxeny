@@ -103,6 +103,7 @@ let
     {
       theme ? null,
       communityJson ? null,
+      v2Circuits ? null,
       name ? "proxeny-pwa",
     }:
     pkgs.runCommand name
@@ -110,6 +111,7 @@ let
         webInputs
         // lib.optionalAttrs (theme != null) { PROXENY_THEME_DIR = theme; }
         // lib.optionalAttrs (communityJson != null) { PROXENY_COMMUNITY_JSON = communityJson; }
+        // lib.optionalAttrs (v2Circuits != null) { PROXENY_V2_CIRCUITS = v2Circuits; }
       )
       ''
         ${prepareWeb}

@@ -3,6 +3,11 @@ import { deriveEpochKemKeypair, deriveReadToken } from '../../sdk/v2/crypto.mjs'
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
 import {
+  buildNextModeratorRoster,
+  ModeratorRosterOp,
+  resolvePersonaModeratorStatus,
+} from './admin.mjs';
+import {
   BoardContentKind,
   BoardOp,
   BoardVisibility,
@@ -15,7 +20,16 @@ import {
   sealBoardPayload,
   sealPrivateReply,
 } from './board.mjs';
+import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
+import { motdDismissalKey } from './guide.mjs';
 import { attachLinkGuard } from './link_guard.mjs';
+import {
+  buildBanHandleTagAction,
+  buildServerMuteAction,
+  countUnreadPrivateReplies,
+  isServerMutedPersona,
+  ServerMuteOp,
+} from './unread.mjs';
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -91,6 +105,7 @@ export function mountBoardController({
   getContext,
   onToggleMute,
   onDirectMessage = null,
+  onMarkRepliesSeen = null,
 }) {
   let active = false;
   let loading = false;
@@ -107,6 +122,8 @@ export function mountBoardController({
   let expandedComments = new Set();
   // Active inline action: { kind: 'reply_post' | 'reply_comment' | 'edit_post' | 'edit_comment' | 'private_reply', postId, targetId? }
   let activeInline = null;
+  // Pending irreversible confirmation: { key, title, does, finalNote, confirmLabel, tone, run }
+  let pendingConfirm = null;
   let openHandleMenuKey = null;
   let epochBatches = [];
   let privateReplies = [];
@@ -135,9 +152,13 @@ export function mountBoardController({
 
   function updateBoardBadge() {
     if (!badgeEl) return;
-    const count = privateReplies.length;
-    badgeEl.textContent = count > 0 ? String(count) : '';
-    badgeEl.hidden = count === 0;
+    const ctx = getContext();
+    const { unreadCount } = countUnreadPrivateReplies({
+      privateReplies,
+      seenReplyIds: ctx?.vaultRecord?.seenReplyIds ?? [],
+    });
+    badgeEl.textContent = unreadCount > 0 ? String(unreadCount) : '';
+    badgeEl.hidden = unreadCount === 0;
   }
 
   async function runBusy(label, fn) {
@@ -332,19 +353,28 @@ export function mountBoardController({
     statusMessage = 'Private reply sent (end-to-end encrypted to the post author).';
   }
 
+  function resolveModerationAuth(ctx) {
+    if (ctx.admin?.isAdmin) {
+      return { modOpts: { admin: ctx.admin.actor }, actorEd25519Seed: ctx.admin.actor.ed25519 };
+    }
+    if (ctx.moderator?.isActive && ctx.moderator?.actor) {
+      return { modOpts: { moderator: ctx.moderator.actor }, actorEd25519Seed: ctx.moderator.actor.ed25519 };
+    }
+    throw new Error('Active administrator or moderator standing is required.');
+  }
+
   async function toggleModerationHide({ objectKind, objectId, shouldHide }) {
     const ctx = getContext();
     if (!ctx?.session || !ctx?.identity) throw new Error('Session not ready');
     const ep = String(ctx.targetEpoch);
-    const modOpts = ctx.admin?.isAdmin
-      ? { admin: ctx.admin.actor }
-      : { moderatorSeed: ctx.identity.personaSeed0 };
+    const { modOpts } = resolveModerationAuth(ctx);
     await ctx.session.submitModeration({
       action: {
         kind: shouldHide ? 'HideObject' : 'UnhideObject',
         epoch: ep,
         object_kind: objectKind,
         object_id: objectId,
+        reason: shouldHide ? 'hidden by moderator' : 'restored by moderator',
       },
       ...modOpts,
     });
@@ -352,24 +382,71 @@ export function mountBoardController({
     await fetchBoardData({ force: true });
   }
 
-  function buildAuthorControl({ item, viewerPkHex, mutedSet }) {
+  async function toggleServerMute({ targetPersonaPkHex, targetClaimSeq, shouldMute }) {
+    const ctx = getContext();
+    if (!ctx?.session) throw new Error('Session not ready');
+    const { modOpts } = resolveModerationAuth(ctx);
+    const action = buildServerMuteAction({
+      epoch: ctx.targetEpoch,
+      targetPersonaPkHex,
+      targetClaimSeq,
+      op: shouldMute ? ServerMuteOp.Mute : ServerMuteOp.Unmute,
+    });
+    await ctx.session.submitModeration({ action, ...modOpts });
+    await ctx.runtime.sync();
+    statusMessage = shouldMute ? 'Handle muted by moderation.' : 'Handle unmuted by moderation.';
+  }
+
+  async function submitServerBan({ targetPersonaPkHex, targetClaimSeq }) {
+    const ctx = getContext();
+    if (!ctx?.session || !ctx?.protocolState) throw new Error('Session not ready');
+    const claim = ctx.protocolState.claims?.get?.(BigInt(targetClaimSeq));
+    if (!claim) throw new Error('Target claim is not present in verified state log.');
+    const { modOpts, actorEd25519Seed } = resolveModerationAuth(ctx);
+    const banSlotIndex = Array.isArray(ctx.protocolState.globalBans) ? ctx.protocolState.globalBans.length : 0;
+    const action = buildBanHandleTagAction({
+      deploymentId: ctx.config.deploymentId,
+      epoch: ctx.targetEpoch,
+      targetClaimSeq,
+      targetTag: claim.tag,
+      targetPersonaPkHex,
+      banSlotIndex,
+      actorEd25519Seed,
+    });
+    await ctx.session.submitModeration({ action, ...modOpts });
+    await ctx.runtime.sync();
+    statusMessage = 'Handle tag banned. Eviction takes effect at the next term rollover.';
+  }
+
+  function buildAuthorControl({ item, viewerPkHex, mutedSet, ctx }) {
     const label = formatAuthorLabel(item);
     const pk = item.authorPkHex ?? item.senderPkHex ?? '';
+    const claimSeq = item.authorClaimSeq ?? item.senderClaimSeq ?? null;
+    const protocolState = ctx?.protocolState ?? null;
+    const targetModStatus = resolvePersonaModeratorStatus({ protocolState, personaPkHex: pk });
+    const targetServerMuted = isServerMutedPersona({ protocolState, personaPkHex: pk });
+    const displaySuffix = `${targetModStatus.isActive ? ' · mod' : ''}${targetServerMuted ? ' · muted' : ''}`;
     const isSelf = pk === viewerPkHex;
     // Never expose self-targeted actions on the viewer's own handle.
     if (isSelf) {
-      return el('span', { className: 'outline-author-self', textContent: `${label} (you)` });
+      return el('span', { className: 'outline-author-self', textContent: `${label}${displaySuffix} (you)` });
     }
     const menuKey = `${item.objectId}:${pk}`;
     const isOpen = openHandleMenuKey === menuKey;
     const isMuted = mutedSet.has(pk);
+    const viewerIsAdmin = Boolean(ctx?.admin?.isAdmin);
+    const viewerIsMod = Boolean(ctx?.moderator?.isActive);
+    const canSoloGov = viewerIsAdmin && Number(protocolState?.adminSet?.threshold_m ?? 1) === 1;
+    const canServerModerateTarget = Boolean(
+      claimSeq && (viewerIsAdmin || (viewerIsMod && !targetModStatus.isActive)),
+    );
 
     const wrap = el('span', { className: 'handle-menu-wrap' }, [
       el('button', {
         type: 'button',
         className: 'handle-trigger',
         'aria-expanded': isOpen ? 'true' : 'false',
-        textContent: label,
+        textContent: `${label}${displaySuffix}`,
         onClick: ev => {
           ev.stopPropagation();
           openHandleMenuKey = isOpen ? null : menuKey;
@@ -379,7 +456,7 @@ export function mountBoardController({
     ]);
 
     if (isOpen) {
-      wrap.appendChild(el('span', { className: 'handle-menu', role: 'menu' }, [
+      const menuItems = [
         onDirectMessage
           ? el('button', {
             type: 'button',
@@ -395,7 +472,7 @@ export function mountBoardController({
         el('button', {
           type: 'button',
           role: 'menuitem',
-          textContent: isMuted ? `Unmute ${label}` : `Mute ${label}`,
+          textContent: isMuted ? `Unmute ${label} (local)` : `Mute ${label} (local)`,
           onClick: ev => {
             ev.stopPropagation();
             openHandleMenuKey = null;
@@ -404,7 +481,102 @@ export function mountBoardController({
             });
           },
         }),
-      ]));
+      ];
+
+      if (canSoloGov && targetModStatus.isAccepted) {
+        menuItems.push(el('button', {
+          type: 'button',
+          role: 'menuitem',
+          textContent: targetModStatus.isActive ? `Remove moderator ${label}` : `Appoint moderator ${label}`,
+          onClick: ev => {
+            ev.stopPropagation();
+            openHandleMenuKey = null;
+            const op = targetModStatus.isActive ? ModeratorRosterOp.Revoke : ModeratorRosterOp.Appoint;
+            pendingConfirm = {
+              key: `global`,
+              title: targetModStatus.isActive ? `Remove moderator ${label}` : `Appoint moderator ${label}`,
+              does: targetModStatus.isActive
+                ? `Removes ${label} from the community moderator roster.`
+                : `Grants ${label} community moderation permissions.`,
+              confirmLabel: targetModStatus.isActive ? 'Remove moderator' : 'Appoint moderator',
+              tone: targetModStatus.isActive ? ConfirmTone.Danger : ConfirmTone.Normal,
+              run: () => runBusy(
+                targetModStatus.isActive ? `Removing moderator ${label}…` : `Appointing moderator ${label}…`,
+                async () => {
+                  const nextRoster = buildNextModeratorRoster({
+                    protocolState,
+                    targetModPkHex: targetModStatus.acceptedModPkHex,
+                    op,
+                  });
+                  await ctx.session.submitGovernance({
+                    payload: { kind: 'SetModeratorRoster', moderators: nextRoster },
+                    admins: [ctx.admin.actor],
+                  });
+                  await ctx.runtime.sync();
+                  statusMessage = targetModStatus.isActive
+                    ? `Removed moderator ${label}.`
+                    : `Appointed ${label} as moderator.`;
+                },
+              ),
+            };
+            render();
+          },
+        }));
+      }
+
+      if (canServerModerateTarget) {
+        menuItems.push(el('button', {
+          type: 'button',
+          role: 'menuitem',
+          textContent: targetServerMuted ? `Server unmute ${label}` : `Server mute ${label}`,
+          onClick: ev => {
+            ev.stopPropagation();
+            openHandleMenuKey = null;
+            pendingConfirm = {
+              key: `global`,
+              title: targetServerMuted ? `Server unmute ${label}` : `Server mute ${label}`,
+              does: targetServerMuted
+                ? `Publishes a signed UnmutePersona leaf for ${label}.`
+                : `Publishes a signed MutePersona leaf for ${label} visible to all members.`,
+              confirmLabel: targetServerMuted ? 'Confirm unmute' : 'Confirm server mute',
+              tone: targetServerMuted ? ConfirmTone.Normal : ConfirmTone.Danger,
+              run: () => runBusy(
+                targetServerMuted ? `Unmuting ${label}…` : `Muting ${label}…`,
+                () => toggleServerMute({
+                  targetPersonaPkHex: pk,
+                  targetClaimSeq: claimSeq,
+                  shouldMute: !targetServerMuted,
+                }),
+              ),
+            };
+            render();
+          },
+        }));
+        menuItems.push(el('button', {
+          type: 'button',
+          role: 'menuitem',
+          textContent: `Ban ${label}`,
+          onClick: ev => {
+            ev.stopPropagation();
+            openHandleMenuKey = null;
+            pendingConfirm = {
+              key: `global`,
+              title: `Ban ${label}`,
+              does: `Publishes a cryptographic BanHandleTag leaf for ${label}. They will be excluded from the next term’s roll and receive zero future community keys.`,
+              finalNote: 'Reversing a ban requires an administrator quorum RevokeBan governance action.',
+              confirmLabel: `Ban ${label}`,
+              tone: ConfirmTone.Danger,
+              run: () => runBusy(
+                `Banning ${label}…`,
+                () => submitServerBan({ targetPersonaPkHex: pk, targetClaimSeq: claimSeq }),
+              ),
+            };
+            render();
+          },
+        }));
+      }
+
+      wrap.appendChild(el('span', { className: 'handle-menu', role: 'menu' }, menuItems));
     }
     return wrap;
   }
@@ -524,7 +696,7 @@ export function mountBoardController({
     return container;
   }
 
-  function buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled }) {
+  function buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, ctx }) {
     const itemCursorKey = `comment:${comment.objectId}`;
     const isCursor = cursorKey === itemCursorKey;
 
@@ -542,14 +714,32 @@ export function mountBoardController({
               type: 'button',
               disabled,
               textContent: 'Unhide',
-              onClick: () => void runBusy('Restoring comment…', () => toggleModerationHide({
-                objectKind: 'Comment',
-                objectId: comment.objectId,
-                shouldHide: false,
-              })),
+              onClick: () => {
+                pendingConfirm = {
+                  key: `comment:${comment.objectId}`,
+                  title: 'Restore hidden reply',
+                  does: 'Makes this reply visible to members again.',
+                  confirmLabel: 'Restore reply',
+                  tone: ConfirmTone.Normal,
+                  run: () => runBusy('Restoring comment…', () => toggleModerationHide({
+                    objectKind: 'Comment',
+                    objectId: comment.objectId,
+                    shouldHide: false,
+                  })),
+                };
+                render();
+              },
             })
             : null,
         ]),
+        pendingConfirm?.key === `comment:${comment.objectId}`
+          ? buildInlineConfirmCard({
+            ...pendingConfirm,
+            disabled,
+            onConfirm: () => { const fn = pendingConfirm.run; pendingConfirm = null; void fn(); },
+            onCancel: () => { pendingConfirm = null; render(); },
+          })
+          : null,
       ]);
     }
     if (comment.visibility === BoardVisibility.MutedByViewer) {
@@ -557,7 +747,7 @@ export function mountBoardController({
         el('div', { className: 'outline-footer' }, [
           el('span', { className: 'outline-meta' }, [
             '[muted] ',
-            buildAuthorControl({ item: comment, viewerPkHex, mutedSet }),
+            buildAuthorControl({ item: comment, viewerPkHex, mutedSet, ctx }),
           ]),
         ]),
       ]);
@@ -595,7 +785,7 @@ export function mountBoardController({
       itemEl.appendChild(el('p', { className: 'outline-body', textContent: comment.body }));
       const footerActions = [
         el('span', { className: 'outline-meta' }, [
-          buildAuthorControl({ item: comment, viewerPkHex, mutedSet }),
+          buildAuthorControl({ item: comment, viewerPkHex, mutedSet, ctx }),
           comment.editedAt ? ' · edited' : '',
         ]),
       ];
@@ -625,14 +815,25 @@ export function mountBoardController({
             type: 'button',
             disabled,
             textContent: 'Delete',
-            onClick: () => void runBusy('Deleting reply…', async () => {
-              await publishBoardOp({
-                kind: BoardContentKind.Comments,
-                op: BoardOp.DeleteComment,
-                targetHash: post.objectId,
-                fields: { targetObjectId: comment.objectId },
-              });
-            }),
+            onClick: () => {
+              pendingConfirm = {
+                key: `comment:${comment.objectId}`,
+                title: 'Delete reply',
+                does: 'Marks this reply as deleted for all members.',
+                finalNote: 'This cannot be undone.',
+                confirmLabel: 'Delete reply',
+                tone: ConfirmTone.Danger,
+                run: () => runBusy('Deleting reply…', async () => {
+                  await publishBoardOp({
+                    kind: BoardContentKind.Comments,
+                    op: BoardOp.DeleteComment,
+                    targetHash: post.objectId,
+                    fields: { targetObjectId: comment.objectId },
+                  });
+                }),
+              };
+              render();
+            },
           }),
         );
       }
@@ -641,14 +842,33 @@ export function mountBoardController({
           type: 'button',
           disabled,
           textContent: 'Hide',
-          onClick: () => void runBusy('Hiding reply…', () => toggleModerationHide({
-            objectKind: 'Comment',
-            objectId: comment.objectId,
-            shouldHide: true,
-          })),
+          onClick: () => {
+            pendingConfirm = {
+              key: `comment:${comment.objectId}`,
+              title: 'Hide reply',
+              does: 'Hides this reply from the board for all members via a signed moderation leaf.',
+              confirmLabel: 'Hide reply',
+              tone: ConfirmTone.Danger,
+              run: () => runBusy('Hiding reply…', () => toggleModerationHide({
+                objectKind: 'Comment',
+                objectId: comment.objectId,
+                shouldHide: true,
+              })),
+            };
+            render();
+          },
         }));
       }
       itemEl.appendChild(el('div', { className: 'outline-footer' }, footerActions));
+
+      if (pendingConfirm?.key === `comment:${comment.objectId}`) {
+        itemEl.appendChild(buildInlineConfirmCard({
+          ...pendingConfirm,
+          disabled,
+          onConfirm: () => { const fn = pendingConfirm.run; pendingConfirm = null; void fn(); },
+          onCancel: () => { pendingConfirm = null; render(); },
+        }));
+      }
 
       if (isReplying || isEditing) {
         itemEl.appendChild(buildInlineComposer({
@@ -664,7 +884,7 @@ export function mountBoardController({
     return itemEl;
   }
 
-  function buildPostNode({ post, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled }) {
+  function buildPostNode({ post, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, ctx }) {
     const itemCursorKey = `post:${post.objectId}`;
     const isCursor = cursorKey === itemCursorKey;
 
@@ -682,14 +902,32 @@ export function mountBoardController({
               type: 'button',
               disabled,
               textContent: 'Unhide',
-              onClick: () => void runBusy('Restoring post…', () => toggleModerationHide({
-                objectKind: 'Post',
-                objectId: post.objectId,
-                shouldHide: false,
-              })),
+              onClick: () => {
+                pendingConfirm = {
+                  key: `post:${post.objectId}`,
+                  title: 'Restore hidden post',
+                  does: 'Makes this post visible to members again.',
+                  confirmLabel: 'Restore post',
+                  tone: ConfirmTone.Normal,
+                  run: () => runBusy('Restoring post…', () => toggleModerationHide({
+                    objectKind: 'Post',
+                    objectId: post.objectId,
+                    shouldHide: false,
+                  })),
+                };
+                render();
+              },
             })
             : null,
         ]),
+        pendingConfirm?.key === `post:${post.objectId}`
+          ? buildInlineConfirmCard({
+            ...pendingConfirm,
+            disabled,
+            onConfirm: () => { const fn = pendingConfirm.run; pendingConfirm = null; void fn(); },
+            onCancel: () => { pendingConfirm = null; render(); },
+          })
+          : null,
       ]);
     }
     if (post.visibility === BoardVisibility.MutedByViewer) {
@@ -697,7 +935,7 @@ export function mountBoardController({
         el('div', { className: 'outline-footer', style: 'padding: 10px 16px; margin: 0; border-top: 0;' }, [
           el('span', { className: 'outline-meta' }, [
             'Muted post by ',
-            buildAuthorControl({ item: post, viewerPkHex, mutedSet }),
+            buildAuthorControl({ item: post, viewerPkHex, mutedSet, ctx }),
           ]),
         ]),
       ]);
@@ -746,7 +984,7 @@ export function mountBoardController({
       article.appendChild(el('p', { className: 'outline-body', textContent: post.body }));
       const footerActions = [
         el('span', { className: 'outline-meta' }, [
-          buildAuthorControl({ item: post, viewerPkHex, mutedSet }),
+          buildAuthorControl({ item: post, viewerPkHex, mutedSet, ctx }),
           ` · ${post.category}`,
           isArchivedTerm ? ` · Term ${post.epoch} (archive)` : '',
           post.editedAt ? ' · edited' : '',
@@ -789,13 +1027,24 @@ export function mountBoardController({
             type: 'button',
             disabled,
             textContent: 'Delete',
-            onClick: () => void runBusy('Deleting post…', async () => {
-              await publishBoardOp({
-                kind: BoardContentKind.Board,
-                op: BoardOp.DeletePost,
-                fields: { targetObjectId: post.objectId },
-              });
-            }),
+            onClick: () => {
+              pendingConfirm = {
+                key: `post:${post.objectId}`,
+                title: 'Delete post',
+                does: 'Marks this post as deleted for all members.',
+                finalNote: 'This cannot be undone.',
+                confirmLabel: 'Delete post',
+                tone: ConfirmTone.Danger,
+                run: () => runBusy('Deleting post…', async () => {
+                  await publishBoardOp({
+                    kind: BoardContentKind.Board,
+                    op: BoardOp.DeletePost,
+                    fields: { targetObjectId: post.objectId },
+                  });
+                }),
+              };
+              render();
+            },
           }),
         );
       }
@@ -804,14 +1053,33 @@ export function mountBoardController({
           type: 'button',
           disabled,
           textContent: 'Hide',
-          onClick: () => void runBusy('Hiding post…', () => toggleModerationHide({
-            objectKind: 'Post',
-            objectId: post.objectId,
-            shouldHide: true,
-          })),
+          onClick: () => {
+            pendingConfirm = {
+              key: `post:${post.objectId}`,
+              title: 'Hide post',
+              does: 'Hides this post from the board for all members via a signed moderation leaf.',
+              confirmLabel: 'Hide post',
+              tone: ConfirmTone.Danger,
+              run: () => runBusy('Hiding post…', () => toggleModerationHide({
+                objectKind: 'Post',
+                objectId: post.objectId,
+                shouldHide: true,
+              })),
+            };
+            render();
+          },
         }));
       }
       article.appendChild(el('div', { className: 'outline-footer' }, footerActions));
+
+      if (pendingConfirm?.key === `post:${post.objectId}`) {
+        article.appendChild(buildInlineConfirmCard({
+          ...pendingConfirm,
+          disabled,
+          onConfirm: () => { const fn = pendingConfirm.run; pendingConfirm = null; void fn(); },
+          onCancel: () => { pendingConfirm = null; render(); },
+        }));
+      }
 
       if (isReplying || isEditing || isPrivateReplying) {
         article.appendChild(buildInlineComposer({
@@ -825,7 +1093,7 @@ export function mountBoardController({
 
       if (post.comments.length > 0) {
         article.appendChild(el('div', { className: 'thread-rail' }, post.comments.map(comment => (
-          buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled })
+          buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, ctx })
         ))));
       }
     }
@@ -879,9 +1147,10 @@ export function mountBoardController({
     if (ev.key === 'Escape') {
       pendingG = false;
       clearTimeout(pendingGTimer);
-      if (openHandleMenuKey || activeInline || showComposer || showShortcuts) {
+      if (openHandleMenuKey || activeInline || pendingConfirm || showComposer || showShortcuts) {
         openHandleMenuKey = null;
         activeInline = null;
+        pendingConfirm = null;
         showComposer = false;
         showShortcuts = false;
         render();
@@ -994,7 +1263,7 @@ export function mountBoardController({
       : ['General'];
     const linkPolicy = ctx.config.links === LinkPolicy.Disallow ? LinkPolicy.Disallow : LinkPolicy.Plain;
     const viewerPkHex = ctx.identity?.personaPk0Hex ?? '';
-    const isModerator = Boolean(ctx.admin?.isAdmin || ctx.protocolState?.activeModerators?.has?.(viewerPkHex));
+    const isModerator = Boolean(ctx.admin?.isAdmin || ctx.moderator?.isActive);
     const mutedSet = new Set(ctx.vaultRecord?.mutedPks ?? []);
     const threads = epochBatches
       .flatMap(batch => projectBoardThreads({
@@ -1063,9 +1332,51 @@ export function mountBoardController({
         el('code', { textContent: 'n' }), ' new post · ',
         el('code', { textContent: 'gg' }), '/', el('code', { textContent: 'G' }), ' top/bottom · ',
         el('code', { textContent: 'R' }), ' refresh · ',
-        el('code', { textContent: '1' }), '–', el('code', { textContent: '4' }), ' tabs · ',
+        el('code', { textContent: '1' }), '–', el('code', { textContent: ctx.admin?.isAdmin ? '5' : '4' }), ' tabs · ',
         el('code', { textContent: 'Esc' }), ' close',
       ]));
+    }
+
+    // Dismissible community notice (MOTD) from config.motd
+    const motdText = typeof ctx.config.motd === 'string' ? ctx.config.motd.trim() : '';
+    if (motdText) {
+      let dismissed = false;
+      let dismissKey = null;
+      try {
+        dismissKey = motdDismissalKey(ctx.config.deploymentId, motdText);
+        dismissed = localStorage.getItem(dismissKey) === '1';
+      } catch {
+        dismissed = false;
+      }
+      if (!dismissed) {
+        children.push(el('aside', { id: 'board-motd', className: 'motd-banner', 'aria-label': 'Community notice' }, [
+          el('div', { className: 'motd-head' }, [
+            el('span', { className: 'eyebrow', textContent: 'Notice' }),
+            el('button', {
+              id: 'board-motd-dismiss',
+              type: 'button',
+              className: 'ghost compact',
+              textContent: 'Dismiss',
+              onClick: () => {
+                if (dismissKey) {
+                  try { localStorage.setItem(dismissKey, '1'); } catch { /* Ignore unavailable localStorage. */ }
+                }
+                render();
+              },
+            }),
+          ]),
+          el('p', { id: 'board-motd-body', className: 'motd-body', textContent: motdText }),
+        ]));
+      }
+    }
+
+    if (pendingConfirm?.key === 'global') {
+      children.push(buildInlineConfirmCard({
+        ...pendingConfirm,
+        disabled,
+        onConfirm: () => { const fn = pendingConfirm.run; pendingConfirm = null; void fn(); },
+        onCancel: () => { pendingConfirm = null; render(); },
+      }));
     }
 
     if (statusMessage) {
@@ -1185,7 +1496,7 @@ export function mountBoardController({
 
     // Board outline frame
     const outlineChildren = threads.length > 0
-      ? threads.map(post => buildPostNode({ post, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled }))
+      ? threads.map(post => buildPostNode({ post, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, ctx }))
       : [el('p', {
         className: 'hint',
         textContent: loading
@@ -1201,15 +1512,23 @@ export function mountBoardController({
       el('div', { className: 'board-outline' }, outlineChildren),
     ]));
 
-    // Private replies to your posts (v1 parity card)
+    // Private replies to your posts (v1 parity card with unread indicator)
+    const { unreadCount: unreadRepliesCount, unreadIds: unreadReplyIds } = countUnreadPrivateReplies({
+      privateReplies,
+      seenReplyIds: ctx.vaultRecord?.seenReplyIds ?? [],
+    });
+    updateBoardBadge();
+
     const responseNodes = privateReplies.length > 0
       ? privateReplies.map(reply => el('div', { className: 'feed-item' }, [
-        el('h3', { textContent: `Re: ${postSubjectById.get(reply.postObjectId) ?? 'Your post'}` }),
+        el('h3', {
+          textContent: `${unreadReplyIds.has(reply.objectId) ? '● ' : ''}Re: ${postSubjectById.get(reply.postObjectId) ?? 'Your post'}`,
+        }),
         el('p', { className: 'outline-body', style: 'margin: 6px 0;', textContent: reply.body }),
         el('div', { className: 'outline-footer', style: 'margin: 0;' }, [
           el('span', { className: 'outline-meta' }, [
             'From ',
-            buildAuthorControl({ item: reply, viewerPkHex, mutedSet }),
+            buildAuthorControl({ item: reply, viewerPkHex, mutedSet, ctx }),
             ` · ${formatTimestamp(reply.createdAt)}`,
           ]),
         ]),
@@ -1219,7 +1538,18 @@ export function mountBoardController({
     children.push(el('section', { className: 'card' }, [
       el('div', { className: 'panel-head' }, [
         el('h3', { textContent: 'Private replies to your posts' }),
-        el('span', { className: 'eyebrow', textContent: 'Readable by you alone' }),
+        unreadRepliesCount > 0 && onMarkRepliesSeen
+          ? el('button', {
+            id: 'btn-mark-replies-read',
+            type: 'button',
+            className: 'ghost compact',
+            textContent: `Mark ${unreadRepliesCount} read`,
+            onClick: () => void onMarkRepliesSeen([...unreadReplyIds]).then(() => {
+              updateBoardBadge();
+              render();
+            }),
+          })
+          : el('span', { className: 'eyebrow', textContent: 'Readable by you alone' }),
       ]),
       el('div', { className: 'panel-body' }, [
         el('div', { className: 'feed' }, responseNodes),
@@ -1249,6 +1579,7 @@ export function mountBoardController({
       document.removeEventListener('keydown', onKeyDown);
       clearTimeout(pendingGTimer);
       active = false;
+      pendingConfirm = null;
       epochBatches = [];
       privateReplies = [];
       loadedEpochKey = null;

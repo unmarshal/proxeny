@@ -17,6 +17,7 @@ import {
   readContentPage,
   resolveHandles,
   submitGovernance,
+  submitModAccept,
   submitModeration,
   unwrapAdminEpochKey,
   uploadAdminWrapBatch,
@@ -28,6 +29,7 @@ import { derivePersonaSeed } from '../../sdk/v2/crypto.mjs';
 import { probeWebCryptoSpeccheck } from '../../sdk/v2/ed25519.mjs';
 import { AuditAlarmKind, V2AuditAlarm } from '../../sdk/v2/state.mjs';
 import { parsePin, serializePin, syncStateLog, verifyClientSync } from '../../sdk/v2/sync.mjs';
+import { unpackPaddedBitmapBucket } from '../../sdk/v2/wire.mjs';
 import { WasmTrapResetError } from '../../sdk/v2/wasm.mjs';
 import { SessionGate } from './alarm.mjs';
 import {
@@ -1635,6 +1637,21 @@ export async function bootV2Session({
       }));
     },
 
+    async fetchWrapBitmap({ epoch, credential }) {
+      requireReady();
+      const raw = await transport.fetchWrapBitmap(epoch, credential);
+      const unpacked = unpackPaddedBitmapBucket(raw.bytes);
+      if (unpacked.epoch !== String(BigInt(epoch))) {
+        throw new Error('Wrong bitmap epoch');
+      }
+      return {
+        epoch: unpacked.epoch,
+        bitmap: unpacked.bitmap,
+        slotCount: unpacked.slotCount,
+        totalPages: raw.totalPages,
+      };
+    },
+
     async uploadMemberWrapBatch(options) {
       requireReady();
       const count = Array.isArray(options.claimSeqs)
@@ -1681,6 +1698,11 @@ export async function bootV2Session({
     votePoll(options) {
       requireReady();
       return withStateLease(liveState => votePoll({ transport, state: liveState, artifacts: proverArtifacts, ...options }));
+    },
+
+    submitModAccept(options) {
+      requireReady();
+      return withStateLease(liveState => submitModAccept({ transport, state: liveState, ...options }));
     },
 
     submitModeration(options) {

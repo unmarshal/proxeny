@@ -634,3 +634,49 @@ export function planRolloverStep({
   }
   return { step: RolloverStep.Idle, epoch: targetEpoch };
 }
+
+/**
+ * Pure selector for peer key-wrap delivery (`uploadMemberWrapBatch`).
+ * Matches Rust `audit::compute_wrap_bitmap`: slot-0 claims in `epoch` sorted ascending by
+ * `log_seq`, where bit `(i & 7)` of `bitmapBytes[i >> 3]` is `1` when already wrapped.
+ */
+export function selectUnwrappedPeerClaims({
+  protocolState,
+  epoch,
+  bitmapBytes = null,
+  excludeClaimSeq = null,
+  maxCount = MAX_WRAPS_PER_OPEN,
+}) {
+  if (!Number.isSafeInteger(maxCount) || maxCount < 1 || maxCount > MAX_WRAPS_PER_OPEN) {
+    throw new Error(`Peer wrap count must be between 1 and ${MAX_WRAPS_PER_OPEN}`);
+  }
+  if (bitmapBytes !== null && !(bitmapBytes instanceof Uint8Array)) {
+    throw new Error('Expected Uint8Array wrap bitmap');
+  }
+  if (!(protocolState?.claims instanceof Map)) {
+    return [];
+  }
+  const targetEp = BigInt(epoch);
+  const excludeSeq = excludeClaimSeq == null ? null : BigInt(excludeClaimSeq);
+  const slot0Seqs = [];
+  for (const [seq, claim] of protocolState.claims.entries()) {
+    if (BigInt(claim.epoch) === targetEp && Number(claim.slot) === 0) {
+      slot0Seqs.push(BigInt(seq));
+    }
+  }
+  slot0Seqs.sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
+
+  const unwrapped = [];
+  for (let i = 0; i < slot0Seqs.length; i += 1) {
+    const seq = slot0Seqs[i];
+    if (excludeSeq !== null && seq === excludeSeq) continue;
+    const byteIdx = i >> 3;
+    const isWrapped = bitmapBytes !== null
+      && byteIdx < bitmapBytes.length
+      && ((bitmapBytes[byteIdx] & (1 << (i & 7))) !== 0);
+    if (isWrapped) continue;
+    unwrapped.push(seq);
+    if (unwrapped.length >= maxCount) break;
+  }
+  return unwrapped;
+}

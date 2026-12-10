@@ -351,6 +351,8 @@ export function normalizeVaultRecord(raw) {
   };
   const savedHandles = normalizePkList(raw.savedHandles, 'savedHandles');
   const ignoredPks = normalizePkList(raw.ignoredPks, 'ignoredPks');
+  const seenReplyIds = normalizePkList(raw.seenReplyIds, 'seenReplyIds');
+  const seenDmIds = normalizePkList(raw.seenDmIds, 'seenDmIds');
   return {
     version: 1,
     entropyHex: raw.entropyHex,
@@ -362,6 +364,8 @@ export function normalizeVaultRecord(raw) {
     votedPolls,
     savedHandles,
     ignoredPks,
+    seenReplyIds,
+    seenDmIds,
   };
 }
 

@@ -376,7 +376,7 @@ async function main() {
 
   console.log('');
   console.log('======================================================================');
-  console.log(`  Proxeny v2 PWA:         ${pwaUrl}/?v2=1`);
+  console.log(`  Proxeny v2 PWA:         ${pwaUrl}/`);
   console.log(`  Proxeny v2 Coordinator: ${coordUrl}`);
   console.log(`  Origin:                 ${liveGenesis.origin}`);
   if (adminMnemonic) {
@@ -422,7 +422,7 @@ async function main() {
         console.log('\n  Invite JSON (paste into "Invite bundle or link"):');
         console.log(`  ${JSON.stringify(bundle)}\n`);
         console.log('  Or open one-click link:');
-        console.log(`  ${pwaUrl}/?v2=1#invite=${frag}\n`);
+        console.log(`  ${pwaUrl}/#invite=${frag}\n`);
       } catch (err) {
         console.error('  Failed to mint invite:', err?.message || err);
       }

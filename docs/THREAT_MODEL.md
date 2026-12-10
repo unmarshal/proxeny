@@ -1,49 +1,39 @@
 # Proxeny Threat Model
 
-The reference implementation separates member devices, the Coordinator, the Standing Directory and steward custody. These boundaries describe protocol state; they do not prevent an operator from collecting network metadata or replacing code it serves. See [ARCHITECTURE.md](ARCHITECTURE.md).
+Proxeny (`epoch-derived-v2`) separates member devices, the Coordinator (`serve-v2`), static PWA hosting, and optional independent C2SP witnesses. These boundaries describe cryptographic protocol state; they do not by themselves hide network metadata (IP addresses, request timing) in `Direct` transport mode. See [ARCHITECTURE.md](ARCHITECTURE.md) and [OPERATOR_BLIND_V2.md](../specs/OPERATOR_BLIND_V2.md).
 
 ## Guarantees and assumptions
 
 | Property | Mechanism and limit |
 |---|---|
-| No Coordinator roster | The schema stores no names, pseudonyms, directory authentication keys or person-to-leaf mapping. Covert network logging is outside that guarantee. |
-| Anonymous authorization | Stock Semaphore v4 Groth16 proofs hide the authorizing leaf. Scoped nullifiers enforce budgets and identify duplicate spends within their scope. |
-| Atomic admission and budgets | Spent-token records, pending commitments, nullifiers and associated writes are committed transactionally by the Rust Coordinator. |
-| Mutually consented contact release | Both parties must deposit and accept before release commits. Correct Coordinator execution is required; release cannot be undone. |
-| Private category selection | The Member PWA downloads content and filters locally. Category preferences are not sent to the Coordinator. |
-| Auditable membership history | Clients replay ordered LeanIMT history, verify strict Ed25519 checkpoints and advance local pins using compare-and-swap. Detecting split views requires independent comparison. |
-| Plain-text content rendering | User-authored posts, comments, polls and messages render strictly as plain text (`textContent`) with no auto-linkification, no client- or server-side link previews, and `Referrer-Policy: no-referrer`. |
+| Operator blindness | Coordinator never receives `board_key_e`, `@handle` plaintexts, post/comment/DM/poll plaintexts, or 12-word entropy. |
+| Cryptographic ban eviction | Banned handles are committed in `OpenEpoch.frozen_bans` (`ban_list_digest`); banned keys cannot satisfy `join_gate`/`claim_gate`/`ban_chunk_gate` and receive zero future `board_key` wraps. |
+| Tamper-evident `state_log` | Every leaf commits `type_heads_pre` in an RFC 6962 / C2SP Merkle tree. Clients verify checkpoints, consistency proofs, and companion blobs inside a SHA-256-pinned WASM verifier and halt fail-closed with persisted compromise alarms on any contradiction or downgrade. |
+| Post-quantum confidentiality & authority | Board-key wraps, private replies, and direct messages use hybrid X-Wing (`ML-KEM-768 + X25519`); Admin and Moderator authority leaves use hybrid `Ed25519 + ML-DSA-65`. |
+| Anonymous voting & ballot privacy | Polls use `semaphore-16` Groth16 membership proofs with per-poll nullifiers and encrypted choices sealed into `PollSeal` on epoch close. |
+| Plain-text content & link guardrails | User-authored text renders strictly via `textContent` with `Referrer-Policy: no-referrer`, zero auto-linkification, composer link-privacy warnings, tracking-parameter stripping, and optional `links: "disallow"`. |
+| Single-writer browser custody | Web Locks (`ownerEpoch`) fencing, strict IndexedDB compare-and-swap pins, local WebAuthn PRF passkey / PBKDF2 passphrase wrapping, and `RolloverSeparation` across app-opens. |
 
 ## Compromise boundaries
 
 | Component | Exposure or authority |
 |---|---|
-| Coordinator | Commitments, nullifiers, encrypted objects and public counts; can deny service or record timing. It lacks directory identities and epoch board keys. |
-| Standing Directory | Pseudonyms, authentication keys, standing, issuance records, epoch RSA private keys and board keys. A compromise can issue unauthorized tokens and decrypt board/poll content obtained from the Coordinator. It has no stored person-to-leaf mapping. |
-| Independent steward quorum | Three shares can recover `{person_ref, pseudonym_id}` and authorize standing revocation. This does not reveal a cryptographic link to a membership commitment. |
-| Directory plus Coordinator | Can correlate timing, IPs or restricted issuance cohorts. Algebraic blind transcripts remain unlinkable within a same-key cohort; traffic patterns may identify members. |
-| Member device / phrase | The phrase reconstructs authentication, membership and phrase-derived decryption keys. Local password wrapping protects stored entropy only to the strength of its password and implementation. |
-| Static code host | Replacement JavaScript can steal secrets or skip verification. Separate origins prevent the Coordinator alone from changing the Member bundle. |
-| Steward administration key | Can register/activate epoch keys, seal admissions and hide objects. Rust verifies signed raw-body digests and rejects reused or expired nonces. |
-
-The local demo stores all five disposable steward shares in one data directory. Compromise of that directory defeats threshold separation in the demo. Separate custody and an independently reviewed ceremony are deployment work.
+| Passive Coordinator | Sees padded ciphertexts, `read_token_hash`, `state_log` leaves/roots, `persona_pk`, quantized timestamps, and client IPs (in `Direct` mode). Cannot read content, `@handles`, or `board_key_e`. |
+| Active malicious Coordinator | Can censor or withhold requests, but cannot forge hybrid Admin/Moderator leaves, redirect bans, mint unauthorized `board_key` wraps, or alter sealed poll tallies. At `k >= 1` witnesses, split views are cryptographically detectable; at `k = 0`, `audit_checkpoint` + `next_open_deadline` bound split views to at most one epoch. |
+| Member device / 12-word phrase | Reconstructs all derived keys for that member. Local passkey/passphrase wrapping protects stored entropy on disk; ephemeral `sessionStorage` tab sessions clear on Lock or tab close. |
+| Static PWA host | Serves executable JS/WASM on initial load and updates; cache-first SHA-256 Service Worker pinning verifies subsequent loads against the installed shell manifest. |
+| Admin / Moderator keys | Admins control `AuthorityGov` quorum actions (epoch opens, moderator roster, revocations, policy). Active moderators can hide/mute/ban within policy caps (`mod_*_cap`) and cannot ban bound moderators without Admin quorum. |
 
 ## Residual risks
 
-- Revocation stops new issuance. It does not retract existing blind tokens or immediately invalidate an already sealed current-epoch membership. Cutover excludes a revoked member only if they have not already obtained the next epoch's token.
-- Persona listing (`GET /v1/epochs/{epoch}/personas`) is scoped to personas first claimed in `<= epoch`, preventing past-epoch read tokens from enumerating handles claimed in future epochs. For personas that already existed in `<= epoch`, the returned `status` field (`active` / `muted` / `burned`) reflects current lifecycle state rather than a historical snapshot.
-- By default, communities enforce `posting_policy = "handle_required"` at the Coordinator so board posts and comments carry a valid active persona signature (preventing muted personas from bypassing mutes anonymously), while polls remain anonymous. Communities that opt into `allow_anonymous` accept that anonymous misconduct cannot be muted or attributed to a person from a stock Semaphore proof; content hiding and per-credential budgets do not establish unique personhood.
-- Direct network connections expose IP addresses and request timing. Blind signing alone does not hide these observations.
-- A pinned Coordinator signature authenticates a history but does not prove that all members received the same history.
-- Contact disclosure depends on correct transactional execution and can be retained by recipients after release.
-- Phrase-only restoration still requires an authenticated deployment configuration and public history. There is no operator phrase reset.
-- Copying and opening an external URL from boards or messages exposes the visitor's IP address, user-agent and existing destination cookies (a deanonymization or canary-trap vector, especially in 1-to-1 messages). Client-side composer warnings, tracking-parameter cleanup ([sdk/links.mjs](../sdk/links.mjs)), and the optional `links: "disallow"` setting in [community.json](../pwa/community.json) are privacy guardrails and community norms rather than server-enforced restrictions, because the Coordinator only sees encrypted fixed-size payloads.
+- **Network metadata in `Direct` mode:** Client IP addresses and coarse request timing remain visible to the Coordinator and TLS perimeter until OHTTP or Tor transport is configured.
+- **Same-session timing correlation:** `RolloverSeparation` enforces separate app-opens between enrollment and persona claim; communities enabling `open_epoch_lead_secs_min = 0` allow manual zero-lead overrides with an explicit timing-correlation warning.
+- **External URLs:** Copying and opening URLs posted in boards or DMs exposes IP/cookies to third-party servers; client-side link guardrails mitigate accidental leaks but cannot enforce URL bans server-side because payloads are encrypted.
+- **No phrase reset:** Losing the 12-word recovery phrase permanently loses access to that membership identity; no operator or admin can reset it.
 
 ## Verification evidence
 
-- [tests/e2e.mjs](../tests/e2e.mjs) builds browser bundles and runs three services with the real Rust Coordinator. It checks origin restrictions, SQLite rows and WAL bytes, blind issuance/redemption, signed history, real Groth16 board authorization, encrypted responses, introductions, polls, all ten 3-of-5 recovery quorums, revocation, cutover and restore.
-- [Coordinator integration tests](../crates/proxeny-coordinator/tests/coordinator.rs) cover Rust transport and transactional behavior; [proxeny-core](../crates/proxeny-core/) tests pure validation and cryptography.
-- [ThreeService.tla](../specs/ThreeService.tla) models issuance, revocation, redemption and cutover. The [event suite](../specs/MODEL.md) retains 71 safety, recovery, reachability and mutation checks.
-- [interop/](../interop/README.md) checks locked identity/tree vectors and signed public-history encodings across JS, Python and Rust.
-
-These tests cover their specified models and scenarios; they are not a proof of the complete implementation.
+- Pure Rust protocol & crypto tests in [crates/proxeny-core/](../crates/proxeny-core/) and transactional/durability/fork-prevention tests in [crates/proxeny-coordinator/](../crates/proxeny-coordinator/).
+- WASM purity, golden vector parity, trap recovery, and 5,120-leaf / 65,536-vote scale tests in [tests/v2/](../tests/v2/).
+- Live `serve-v2` bootstrap, Chromium Service Worker pinning, and end-to-end tests in [tests/v2_serve_bootstrap.test.mjs](../tests/v2_serve_bootstrap.test.mjs), [tests/v2_serve_browser.test.mjs](../tests/v2_serve_browser.test.mjs), and [tests/v2_sdk.test.mjs](../tests/v2_sdk.test.mjs).
+- Guard mutation testing via `just mutate` ([mutation-check.mjs](../scripts/mutation-check.mjs)) and TLA+ model checking via `just models` ([specs/](../specs/)).

@@ -14,6 +14,7 @@ import {
 } from './v2/runtime.mjs';
 import { mountAdminController } from './v2/admin_ui.mjs';
 import { mountBoardController } from './v2/board_ui.mjs';
+import { parseGuideBlocks, renderGuideBlocks } from './v2/guide.mjs';
 import { mountMessagesController } from './v2/messages_ui.mjs';
 import { OnboardingStep } from './v2/onboarding.mjs';
 import { mountOnboardingController } from './v2/onboarding_ui.mjs';
@@ -325,6 +326,12 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   const memberTabsEl = byId('member-tabs');
   const lockBtnEl = byId('lock-btn');
   const howItWorksDialog = byId('how-it-works-dialog');
+  const openGuideBtn = byId('open-guide-btn');
+  const memberGuideDialog = byId('member-guide-dialog');
+  const memberGuideBody = byId('member-guide-dialog-body');
+  let tabStorageKey = null;
+
+  try { void navigator.storage?.persist?.().catch(() => {}); } catch { /* Ignore unavailable Storage API. */ }
 
   const tabButtons = {
     board: byId('tab-board'),
@@ -360,29 +367,28 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     if (ev.target === howItWorksDialog) howItWorksDialog.close();
   });
 
-  function renderComingSoonSection(root, eyebrow, title, description) {
-    if (!root) return;
-    const head = document.createElement('div');
-    head.className = 'view-head';
-    const left = document.createElement('div');
-    const eb = document.createElement('span');
-    eb.className = 'eyebrow';
-    eb.textContent = eyebrow;
-    const h2 = document.createElement('h2');
-    h2.textContent = title;
-    left.append(eb, h2);
-    head.appendChild(left);
+  function openMemberGuide() {
+    if (memberGuideDialog && typeof memberGuideDialog.showModal === 'function') {
+      if (!memberGuideDialog.open) memberGuideDialog.showModal();
+    }
+  }
+  openGuideBtn?.addEventListener('click', openMemberGuide);
+  byId('member-guide-close')?.addEventListener('click', () => memberGuideDialog?.close?.());
+  memberGuideDialog?.addEventListener('click', ev => {
+    if (ev.target === memberGuideDialog) memberGuideDialog.close();
+  });
 
-    const card = document.createElement('section');
-    card.className = 'card';
-    const body = document.createElement('div');
-    body.className = 'panel-body';
-    const hint = document.createElement('p');
-    hint.className = 'hint';
-    hint.textContent = description;
-    body.appendChild(hint);
-    card.appendChild(body);
-    root.replaceChildren(head, card);
+  function persistActiveTab(tab) {
+    if (!tabStorageKey) return;
+    try { sessionStorage.setItem(tabStorageKey, tab); } catch { /* Ignore unavailable sessionStorage. */ }
+  }
+
+  function restoreActiveTab() {
+    if (!tabStorageKey) return;
+    try {
+      const saved = sessionStorage.getItem(tabStorageKey);
+      if (saved && Object.hasOwn(tabButtons, saved)) activeMemberTab = saved;
+    } catch { /* Ignore unavailable sessionStorage. */ }
   }
 
   let board = null;
@@ -393,6 +399,17 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   const syncMemberTabs = ({ view, admin: adminInfo } = {}) => {
     const canShowTabs = view?.step === OnboardingStep.EnrolledReady && Boolean(view?.boardKeyHex);
     const isAdmin = Boolean(adminInfo?.isAdmin ?? onboarding?.getContext?.()?.admin?.isAdmin);
+    const guideText = v2Runtime?.config?.member_guide ?? '';
+    const hasGuide = canShowTabs && Boolean(guideText.trim());
+    if (openGuideBtn) openGuideBtn.hidden = !hasGuide;
+    if (memberGuideBody) {
+      if (hasGuide) {
+        renderGuideBlocks(memberGuideBody, parseGuideBlocks(guideText));
+      } else {
+        memberGuideBody.replaceChildren();
+        if (memberGuideDialog?.open) memberGuideDialog.close();
+      }
+    }
     if (memberTabsEl) memberTabsEl.hidden = !canShowTabs;
     if (tabButtons.admin) tabButtons.admin.hidden = !(canShowTabs && isAdmin);
     if (activeMemberTab === 'admin' && !isAdmin) activeMemberTab = 'board';
@@ -424,6 +441,10 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     handleEl: byId('telemetry-handle'),
     lockBtnEl,
     getRuntime: () => v2Runtime,
+    openQrScanner: cb => {
+      qrScanCallback = cb;
+      void qrScanner.open();
+    },
     onOpenHowItWorks: openHowItWorks,
     onStateChange: syncMemberTabs,
   });
@@ -440,6 +461,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       await onboarding.setIgnoredPeer(pkHex, shouldIgnore);
       messages.refresh();
     },
+    onMarkDmsSeen: dmIds => onboarding.markDmsSeen(dmIds),
   });
 
   board = mountBoardController({
@@ -452,9 +474,11 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     },
     onDirectMessage: peerPkHex => {
       activeMemberTab = 'messages';
+      persistActiveTab('messages');
       messages.openConversationWithPeer(peerPkHex);
       syncMemberTabs({ view: onboarding.getContext().view });
     },
+    onMarkRepliesSeen: replyIds => onboarding.markRepliesSeen(replyIds),
   });
 
   polls = mountPollsController({
@@ -482,8 +506,23 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   for (const [key, btn] of Object.entries(tabButtons)) {
     btn?.addEventListener('click', () => {
       activeMemberTab = key;
+      persistActiveTab(key);
       const ctx = onboarding.getContext();
       syncMemberTabs({ view: ctx.view, admin: ctx.admin });
+    });
+    btn?.addEventListener('keydown', ev => {
+      if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+      const visibleKeys = tabOrder.filter(k => tabButtons[k] && !tabButtons[k].hidden);
+      const idx = visibleKeys.indexOf(key);
+      if (idx < 0 || visibleKeys.length < 2) return;
+      ev.preventDefault();
+      const offset = ev.key === 'ArrowRight' ? 1 : -1;
+      const nextKey = visibleKeys[(idx + offset + visibleKeys.length) % visibleKeys.length];
+      activeMemberTab = nextKey;
+      persistActiveTab(nextKey);
+      const ctx = onboarding.getContext();
+      syncMemberTabs({ view: ctx.view, admin: ctx.admin });
+      tabButtons[nextKey]?.focus();
     });
   }
 
@@ -499,12 +538,16 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       if (ev.key === '5' && !ctx.admin?.isAdmin) return;
       ev.preventDefault();
       activeMemberTab = tabOrder[Number(ev.key) - 1];
+      persistActiveTab(activeMemberTab);
       syncMemberTabs({ view: ctx.view, admin: ctx.admin });
     }
   });
 
   lockBtnEl?.addEventListener('click', () => {
     activeMemberTab = 'board';
+    if (tabStorageKey) {
+      try { sessionStorage.removeItem(tabStorageKey); } catch { /* Ignore unavailable sessionStorage. */ }
+    }
     qrScanner.close();
     board.setActive(false);
     messages.setActive(false);
@@ -721,6 +764,8 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   if (v2Runtime.config) {
     // Only mark the origin sticky in localStorage after WASM integrity & v2 config verification succeeded.
     try { storageTarget?.setItem(V2_ORIGIN_BOUND_MARKER_KEY, '1'); } catch { /* Ignore unavailable localStorage. */ }
+    tabStorageKey = 'proxeny-v2-tab:' + v2Runtime.config.deploymentId;
+    restoreActiveTab();
     applyCommunityChrome(v2Runtime.config);
   }
   await onboarding.refresh();
