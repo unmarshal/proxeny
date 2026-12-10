@@ -722,3 +722,34 @@ test('board anonymous attribution, listServerMutedPersonas, and MemberStanding g
     'https://c.example/#invite=a\nhttps://c.example/#invite=b\n',
   );
 });
+
+test('onboarding_ui: refresh() awaits ensureVault and inspects saved passphrase/passkey envelopes on boot', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../../pwa/v2/onboarding_ui.mjs', import.meta.url), 'utf8');
+  const refreshDecls = [...src.matchAll(/^\s+(?:async\s+)?refresh\s*\(/gmu)];
+  assert.equal(refreshDecls.length, 1, 'onboarding_ui controller must expose exactly one async refresh() method');
+  assert.match(refreshDecls[0][0], /async\s+refresh\s*\(/u);
+
+  const { mountOnboardingController } = await import('../../pwa/v2/onboarding_ui.mjs');
+  let inspectedPasskey = 0;
+  let inspectedPassphrase = 0;
+  const ctrl = mountOnboardingController({
+    rootEl: null,
+    membershipRootEl: null,
+    handleEl: null,
+    getRuntime: () => ({
+      config: { deploymentId: DEPLOYMENT, genesisHash: '11'.repeat(32), anchor: { origin: 'https://c.example' } },
+      session: {
+        getState: () => null,
+        readPasskeyEnvelope: async () => { inspectedPasskey += 1; return null; },
+        savePasskeyEnvelope: async () => 'saved',
+        readPassphraseEnvelope: async () => { inspectedPassphrase += 1; return null; },
+        savePassphraseEnvelope: async () => 'saved',
+      },
+    }),
+  });
+  await ctrl.refresh();
+  assert.equal(inspectedPasskey, 1, 'boot refresh() must inspect saved passkey envelope');
+  assert.equal(inspectedPassphrase, 1, 'boot refresh() must inspect saved passphrase envelope');
+  ctrl.dispose();
+});

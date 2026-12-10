@@ -219,6 +219,9 @@ export function mountOnboardingController({
   function tryRestoreTabSession(vault, config) {
     const key = tabSessionKey(config);
     if (!key || !config?.genesisHash || vault.isUnlocked()) return;
+    // Do not bypass saved passkey/passphrase wraps with an empty in-memory record:
+    // unlocking via passkey/passphrase restores cached boardKeys, handle, and live re-wrap keys.
+    if (vault.hasSavedPasskey() || vault.hasSavedPassphrase()) return;
     if (tabSessionRestoredFor === key) return;
     tabSessionRestoredFor = key;
     try {
@@ -2779,9 +2782,6 @@ export function mountOnboardingController({
       const next = mergeSeenObjectIds(prev, replyIds);
       if (next.length === prev.length && next.every((id, i) => id === prev[i])) return;
       await activeVault.save({ ...current, seenJobsReplyIds: next }).catch(() => {});
-    },
-    refresh() {
-      render();
     },
     getBoardKeyBytes: epoch => {
       const rec = activeVault?.getCached?.();
