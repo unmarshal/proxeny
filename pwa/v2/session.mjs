@@ -9,6 +9,7 @@ import {
   joinEpoch,
   postContent,
   publishPersonaName,
+  readContentPage,
   resolveHandles,
   uploadMemberWrapBatch,
   votePoll,
@@ -1545,6 +1546,32 @@ export async function bootV2Session({
     postContent(kind, options) {
       requireReady();
       return withStateLease(liveState => postContent(kind, { transport, state: liveState, artifacts: proverArtifacts, ...options }));
+    },
+
+    readContentPage(options) {
+      requireReady();
+      return withStateLease(liveState => readContentPage({ transport, state: liveState, ...options }));
+    },
+
+    async readAllContent({ epoch, kind, credential, maxPages = 64 }) {
+      requireReady();
+      const allItems = [];
+      let page = 0;
+      while (page < maxPages) {
+        const res = await withStateLease(liveState => readContentPage({
+          transport,
+          state: liveState,
+          epoch,
+          kind,
+          page,
+          credential,
+        }));
+        allItems.push(...(res.items ?? []));
+        const totalPages = Number(res.total_pages ?? 1);
+        if (!Number.isFinite(totalPages) || page + 1 >= totalPages) break;
+        page += 1;
+      }
+      return allItems;
     },
 
     votePoll(options) {

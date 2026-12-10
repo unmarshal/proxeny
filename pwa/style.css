@@ -1299,6 +1299,29 @@ button.outline-toggle:hover:not(:disabled) {
   gap: 4px;
 }
 
+.handle-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.handle-menu {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+
+.outline-author-self {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-2);
+}
+
 .outline-footer button.handle-trigger {
   padding: 0 2px;
   border: 0;

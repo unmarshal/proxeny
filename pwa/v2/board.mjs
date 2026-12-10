@@ -1,0 +1,513 @@
+import { ed25519 } from '@noble/curves/ed25519.js';
+import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { deriveHkdf } from '../../sdk/v2/crypto.mjs';
+import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
+import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
+import { findOwnedHandle } from './onboarding.mjs';
+
+const HEX_32B_RE = /^[0-9a-f]{64}$/u;
+const HEX_64B_RE = /^[0-9a-f]{128}$/u;
+const DECIMAL_RE = /^(?:0|[1-9]\d*)$/u;
+const URL_RE = /\bhttps?:\/\/[^\s<>"']+/iu;
+
+export const MAX_SUBJECT_LEN = 140;
+export const MAX_BODY_LEN = 8000;
+export const MAX_CATEGORY_LEN = 48;
+export const MAX_COMMENT_DEPTH = 6;
+
+export const BoardContentKind = Object.freeze({
+  Board: 'board',
+  Comments: 'comments',
+});
+
+export const BoardOp = Object.freeze({
+  CreatePost: 'create_post',
+  EditPost: 'edit_post',
+  DeletePost: 'delete_post',
+  CreateComment: 'create_comment',
+  EditComment: 'edit_comment',
+  DeleteComment: 'delete_comment',
+});
+
+export const BoardVisibility = Object.freeze({
+  Visible: 'visible',
+  HiddenByMod: 'hidden_by_mod',
+  DeletedByAuthor: 'deleted_by_author',
+  MutedByViewer: 'muted_by_viewer',
+});
+
+export const BoardRejectReason = Object.freeze({
+  MalformedEnvelope: 'malformed_envelope',
+  DecryptFailed: 'decrypt_failed',
+  InvalidPayload: 'invalid_payload',
+  UnknownAuthorClaim: 'unknown_author_claim',
+  InvalidAuthorSig: 'invalid_author_sig',
+});
+
+function defaultRandomBytes(len) {
+  const out = new Uint8Array(len);
+  globalThis.crypto.getRandomValues(out);
+  return out;
+}
+
+export function hasDisallowedLink(text, linkPolicy = 'plain') {
+  if (linkPolicy !== 'disallow') return false;
+  return typeof text === 'string' && URL_RE.test(text);
+}
+
+export function deriveBoardContentKey(boardKey, deploymentId, epoch) {
+  if (!(boardKey instanceof Uint8Array) || boardKey.length !== 32) {
+    throw new Error('Expected 32-byte boardKey');
+  }
+  return deriveHkdf(boardKey, ['proxeny-board-content-key-v2', deploymentId, String(BigInt(epoch))], 32);
+}
+
+function boardAad({ deploymentId, epoch, kind, objectId, targetHash }) {
+  return canonical([
+    'proxeny-board-aead-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+    kind,
+    objectId.toLowerCase(),
+    targetHash ? targetHash.toLowerCase() : '',
+  ]);
+}
+
+function boardAuthorSigPreimage({ deploymentId, epoch, kind, objectId, targetHash, authorClaimSeq, op, fields }) {
+  return canonical([
+    'proxeny-board-author-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+    kind,
+    objectId.toLowerCase(),
+    targetHash ? targetHash.toLowerCase() : '',
+    String(authorClaimSeq),
+    op,
+    fields,
+  ]);
+}
+
+function normalizeAndValidateOpFields(kind, op, rawFields) {
+  if (!rawFields || typeof rawFields !== 'object' || Array.isArray(rawFields)) {
+    throw new Error('Board payload fields must be an object');
+  }
+  if (kind === BoardContentKind.Board) {
+    if (op === BoardOp.CreatePost) {
+      const subject = typeof rawFields.subject === 'string' ? rawFields.subject.trim() : '';
+      const body = typeof rawFields.body === 'string' ? rawFields.body.trim() : '';
+      const category = typeof rawFields.category === 'string' ? rawFields.category.trim() : 'General';
+      if (subject.length < 1 || subject.length > MAX_SUBJECT_LEN) {
+        throw new Error(`Subject must be 1–${MAX_SUBJECT_LEN} characters`);
+      }
+      if (body.length < 1 || body.length > MAX_BODY_LEN) {
+        throw new Error(`Body must be 1–${MAX_BODY_LEN} characters`);
+      }
+      if (category.length < 1 || category.length > MAX_CATEGORY_LEN) {
+        throw new Error(`Category must be 1–${MAX_CATEGORY_LEN} characters`);
+      }
+      return { body, category, subject };
+    }
+    if (op === BoardOp.EditPost) {
+      const targetObjectId = typeof rawFields.targetObjectId === 'string' ? rawFields.targetObjectId.toLowerCase() : '';
+      const subject = typeof rawFields.subject === 'string' ? rawFields.subject.trim() : '';
+      const body = typeof rawFields.body === 'string' ? rawFields.body.trim() : '';
+      const category = typeof rawFields.category === 'string' ? rawFields.category.trim() : 'General';
+      if (!HEX_32B_RE.test(targetObjectId)) {
+        throw new Error('Edit targetObjectId must be 32-byte hex');
+      }
+      if (subject.length < 1 || subject.length > MAX_SUBJECT_LEN) {
+        throw new Error(`Subject must be 1–${MAX_SUBJECT_LEN} characters`);
+      }
+      if (body.length < 1 || body.length > MAX_BODY_LEN) {
+        throw new Error(`Body must be 1–${MAX_BODY_LEN} characters`);
+      }
+      if (category.length < 1 || category.length > MAX_CATEGORY_LEN) {
+        throw new Error(`Category must be 1–${MAX_CATEGORY_LEN} characters`);
+      }
+      return { body, category, subject, targetObjectId };
+    }
+    if (op === BoardOp.DeletePost) {
+      const targetObjectId = typeof rawFields.targetObjectId === 'string' ? rawFields.targetObjectId.toLowerCase() : '';
+      if (!HEX_32B_RE.test(targetObjectId)) {
+        throw new Error('Delete targetObjectId must be 32-byte hex');
+      }
+      return { targetObjectId };
+    }
+    throw new Error(`Unsupported board op: ${String(op)}`);
+  }
+
+  if (kind === BoardContentKind.Comments) {
+    if (op === BoardOp.CreateComment) {
+      const body = typeof rawFields.body === 'string' ? rawFields.body.trim() : '';
+      const parentCommentId = rawFields.parentCommentId == null
+        ? null
+        : (typeof rawFields.parentCommentId === 'string' ? rawFields.parentCommentId.toLowerCase() : '');
+      if (body.length < 1 || body.length > MAX_BODY_LEN) {
+        throw new Error(`Reply body must be 1–${MAX_BODY_LEN} characters`);
+      }
+      if (parentCommentId !== null && !HEX_32B_RE.test(parentCommentId)) {
+        throw new Error('parentCommentId must be null or 32-byte hex');
+      }
+      return { body, parentCommentId };
+    }
+    if (op === BoardOp.EditComment) {
+      const targetObjectId = typeof rawFields.targetObjectId === 'string' ? rawFields.targetObjectId.toLowerCase() : '';
+      const body = typeof rawFields.body === 'string' ? rawFields.body.trim() : '';
+      if (!HEX_32B_RE.test(targetObjectId)) {
+        throw new Error('Edit comment targetObjectId must be 32-byte hex');
+      }
+      if (body.length < 1 || body.length > MAX_BODY_LEN) {
+        throw new Error(`Reply body must be 1–${MAX_BODY_LEN} characters`);
+      }
+      return { body, targetObjectId };
+    }
+    if (op === BoardOp.DeleteComment) {
+      const targetObjectId = typeof rawFields.targetObjectId === 'string' ? rawFields.targetObjectId.toLowerCase() : '';
+      if (!HEX_32B_RE.test(targetObjectId)) {
+        throw new Error('Delete comment targetObjectId must be 32-byte hex');
+      }
+      return { targetObjectId };
+    }
+    throw new Error(`Unsupported comment op: ${String(op)}`);
+  }
+
+  throw new Error(`Unsupported board content kind: ${String(kind)}`);
+}
+
+/**
+ * Signs and AES-256-GCM encrypts a board post, comment, edit, or delete envelope under
+ * the epoch's board key with context-bound AAD and Ed25519 author signature.
+ */
+export async function sealBoardPayload({
+  boardKey,
+  deploymentId,
+  epoch,
+  kind,
+  objectId,
+  targetHash = null,
+  op,
+  fields,
+  authorClaimSeq,
+  personaSeed,
+  nonce = null,
+  subtle = globalThis.crypto?.subtle,
+  randomBytesFn = defaultRandomBytes,
+}) {
+  if (!subtle) throw new Error('WebCrypto AES-GCM is unavailable');
+  if (typeof objectId !== 'string' || !HEX_32B_RE.test(objectId.toLowerCase())) {
+    throw new Error('objectId must be 32-byte lowercase hex');
+  }
+  const normalizedTarget = targetHash == null ? null : String(targetHash).toLowerCase();
+  if (normalizedTarget !== null && !HEX_32B_RE.test(normalizedTarget)) {
+    throw new Error('targetHash must be null or 32-byte lowercase hex');
+  }
+  const claimSeqStr = String(authorClaimSeq);
+  if (!DECIMAL_RE.test(claimSeqStr)) {
+    throw new Error('authorClaimSeq must be a canonical decimal string');
+  }
+  if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
+    throw new Error('Expected 32-byte personaSeed');
+  }
+
+  const normalizedFields = normalizeAndValidateOpFields(kind, op, fields);
+  const sigPreimage = boardAuthorSigPreimage({
+    deploymentId,
+    epoch,
+    kind,
+    objectId,
+    targetHash: normalizedTarget,
+    authorClaimSeq: claimSeqStr,
+    op,
+    fields: normalizedFields,
+  });
+  const sig = ed25519.sign(sigPreimage, personaSeed);
+
+  const envelope = {
+    v: 1,
+    op,
+    fields: normalizedFields,
+    authorClaimSeq: claimSeqStr,
+    authorSig: bytesToHex(sig),
+  };
+
+  const iv = nonce ?? randomBytesFn(12);
+  if (!(iv instanceof Uint8Array) || iv.length !== 12) {
+    throw new Error('Expected 12-byte AES-GCM nonce');
+  }
+  const contentKey = deriveBoardContentKey(boardKey, deploymentId, epoch);
+  const aesKey = await subtle.importKey('raw', contentKey, 'AES-GCM', false, ['encrypt']);
+  const aad = boardAad({ deploymentId, epoch, kind, objectId, targetHash: normalizedTarget });
+  const ciphertext = new Uint8Array(await subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: aad },
+    aesKey,
+    utf8ToBytes(JSON.stringify(envelope)),
+  ));
+  return concatBytes(iv, ciphertext);
+}
+
+/**
+ * Decrypts and strictly verifies a single Coordinator content item (`board` or `comments`).
+ * Fails closed on any AEAD, schema, claim-standing, or Ed25519 author signature violation.
+ */
+export async function openAndVerifyBoardItem({
+  rawItem,
+  kind,
+  boardKey,
+  deploymentId,
+  epoch,
+  protocolState,
+  resolvedHandles = null,
+  subtle = globalThis.crypto?.subtle,
+}) {
+  if (!rawItem || typeof rawItem !== 'object') {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+  const objectId = typeof rawItem.object_id === 'string' ? rawItem.object_id.toLowerCase() : '';
+  const targetHash = rawItem.target_hash == null
+    ? null
+    : (typeof rawItem.target_hash === 'string' ? rawItem.target_hash.toLowerCase() : '');
+  const createdAt = Number(rawItem.created_at ?? 0);
+  const modHidden = rawItem.visibility === 'hidden';
+  if (!HEX_32B_RE.test(objectId)) {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+  if (targetHash !== null && !HEX_32B_RE.test(targetHash)) {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+  if (typeof rawItem.ciphertext !== 'string' || rawItem.ciphertext.length < 56 || rawItem.ciphertext.length % 2 !== 0) {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+
+  let cipherBytes;
+  try {
+    cipherBytes = hexToBytes(rawItem.ciphertext);
+  } catch {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+  if (cipherBytes.length < 28) {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+
+  let envelope;
+  try {
+    const iv = cipherBytes.slice(0, 12);
+    const ct = cipherBytes.slice(12);
+    const contentKey = deriveBoardContentKey(boardKey, deploymentId, epoch);
+    const aesKey = await subtle.importKey('raw', contentKey, 'AES-GCM', false, ['decrypt']);
+    const aad = boardAad({ deploymentId, epoch, kind, objectId, targetHash });
+    const pt = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, aesKey, ct));
+    envelope = JSON.parse(new TextDecoder().decode(pt));
+  } catch {
+    return { ok: false, reason: BoardRejectReason.DecryptFailed };
+  }
+
+  if (
+    !envelope
+    || typeof envelope !== 'object'
+    || envelope.v !== 1
+    || typeof envelope.op !== 'string'
+    || typeof envelope.authorClaimSeq !== 'string'
+    || !DECIMAL_RE.test(envelope.authorClaimSeq)
+    || typeof envelope.authorSig !== 'string'
+    || !HEX_64B_RE.test(envelope.authorSig)
+  ) {
+    return { ok: false, reason: BoardRejectReason.InvalidPayload };
+  }
+
+  let fields;
+  try {
+    fields = normalizeAndValidateOpFields(kind, envelope.op, envelope.fields);
+  } catch {
+    return { ok: false, reason: BoardRejectReason.InvalidPayload };
+  }
+
+  const ep = BigInt(epoch);
+  const claim = protocolState?.claims instanceof Map
+    ? protocolState.claims.get(BigInt(envelope.authorClaimSeq))
+    : null;
+  if (!claim || BigInt(claim.epoch) !== ep || Number(claim.slot) !== PersonaSlot.Primary || typeof claim.pk !== 'string') {
+    return { ok: false, reason: BoardRejectReason.UnknownAuthorClaim };
+  }
+
+  const authorPkHex = claim.pk.toLowerCase();
+  const sigPreimage = boardAuthorSigPreimage({
+    deploymentId,
+    epoch: ep,
+    kind,
+    objectId,
+    targetHash,
+    authorClaimSeq: envelope.authorClaimSeq,
+    op: envelope.op,
+    fields,
+  });
+  let sigOk = false;
+  try {
+    sigOk = verifyEd25519StrictBytes(hexToBytes(authorPkHex), sigPreimage, hexToBytes(envelope.authorSig));
+  } catch {
+    sigOk = false;
+  }
+  if (!sigOk) {
+    return { ok: false, reason: BoardRejectReason.InvalidAuthorSig };
+  }
+
+  const owned = findOwnedHandle({ resolvedHandles, personaPkHex: authorPkHex });
+  return {
+    ok: true,
+    item: {
+      objectId,
+      targetHash,
+      createdAt,
+      modHidden,
+      op: envelope.op,
+      fields,
+      authorClaimSeq: envelope.authorClaimSeq,
+      authorPkHex,
+      authorHandle: owned?.handle ?? null,
+    },
+  };
+}
+
+/**
+ * Pure threaded board projection from verified post and comment operations.
+ * Enforces author-only edit/delete authorization, moderator HideObject visibility,
+ * local mute filtering, depth-bounded reply trees, and category filtering.
+ */
+export function projectBoardThreads({
+  postItems = [],
+  commentItems = [],
+  mutedPks = new Set(),
+  categoryFilter = null,
+}) {
+  const muted = mutedPks instanceof Set ? mutedPks : new Set(mutedPks ?? []);
+  const sortedPosts = [...postItems].sort((a, b) => (a.createdAt - b.createdAt) || a.objectId.localeCompare(b.objectId));
+  const sortedComments = [...commentItems].sort((a, b) => (a.createdAt - b.createdAt) || a.objectId.localeCompare(b.objectId));
+
+  const postsById = new Map();
+  for (const item of sortedPosts) {
+    if (item.op === BoardOp.CreatePost) {
+      if (postsById.has(item.objectId)) continue;
+      postsById.set(item.objectId, {
+        objectId: item.objectId,
+        subject: item.fields.subject,
+        body: item.fields.body,
+        category: item.fields.category,
+        authorClaimSeq: item.authorClaimSeq,
+        authorPkHex: item.authorPkHex,
+        authorHandle: item.authorHandle,
+        createdAt: item.createdAt,
+        editedAt: null,
+        deleted: false,
+        modHidden: item.modHidden,
+        commentsById: new Map(),
+      });
+    } else if (item.op === BoardOp.EditPost) {
+      const target = postsById.get(item.fields.targetObjectId);
+      if (!target || target.deleted) continue;
+      if (target.authorPkHex !== item.authorPkHex) continue;
+      target.subject = item.fields.subject;
+      target.body = item.fields.body;
+      target.category = item.fields.category;
+      target.editedAt = item.createdAt;
+    } else if (item.op === BoardOp.DeletePost) {
+      const target = postsById.get(item.fields.targetObjectId);
+      if (!target) continue;
+      if (target.authorPkHex !== item.authorPkHex) continue;
+      target.deleted = true;
+    }
+  }
+
+  for (const item of sortedComments) {
+    const post = item.targetHash ? postsById.get(item.targetHash) : null;
+    if (!post) continue;
+    if (item.op === BoardOp.CreateComment) {
+      if (post.commentsById.has(item.objectId)) continue;
+      const parentId = item.fields.parentCommentId && post.commentsById.has(item.fields.parentCommentId)
+        ? item.fields.parentCommentId
+        : null;
+      post.commentsById.set(item.objectId, {
+        objectId: item.objectId,
+        postId: post.objectId,
+        parentCommentId: parentId,
+        body: item.fields.body,
+        authorClaimSeq: item.authorClaimSeq,
+        authorPkHex: item.authorPkHex,
+        authorHandle: item.authorHandle,
+        createdAt: item.createdAt,
+        editedAt: null,
+        deleted: false,
+        modHidden: item.modHidden,
+      });
+    } else if (item.op === BoardOp.EditComment) {
+      const target = post.commentsById.get(item.fields.targetObjectId);
+      if (!target || target.deleted) continue;
+      if (target.authorPkHex !== item.authorPkHex) continue;
+      target.body = item.fields.body;
+      target.editedAt = item.createdAt;
+    } else if (item.op === BoardOp.DeleteComment) {
+      const target = post.commentsById.get(item.fields.targetObjectId);
+      if (!target) continue;
+      if (target.authorPkHex !== item.authorPkHex) continue;
+      target.deleted = true;
+    }
+  }
+
+  function resolveVisibility(entry) {
+    if (entry.modHidden) return BoardVisibility.HiddenByMod;
+    if (entry.deleted) return BoardVisibility.DeletedByAuthor;
+    if (muted.has(entry.authorPkHex)) return BoardVisibility.MutedByViewer;
+    return BoardVisibility.Visible;
+  }
+
+  function flattenComments(commentsById) {
+    const childrenByParent = new Map();
+    for (const comment of commentsById.values()) {
+      const key = comment.parentCommentId ?? '__root__';
+      const list = childrenByParent.get(key) ?? [];
+      list.push(comment);
+      childrenByParent.set(key, list);
+    }
+    const flat = [];
+    const visit = (parentKey, depth) => {
+      const kids = childrenByParent.get(parentKey) ?? [];
+      for (const kid of kids) {
+        const visibility = resolveVisibility(kid);
+        const childList = childrenByParent.get(kid.objectId) ?? [];
+        flat.push({
+          ...kid,
+          depth: Math.min(depth, MAX_COMMENT_DEPTH),
+          visibility,
+          hasReplies: childList.length > 0,
+        });
+        visit(kid.objectId, depth + 1);
+      }
+    };
+    visit('__root__', 0);
+    return flat;
+  }
+
+  const threads = [];
+  for (const post of postsById.values()) {
+    const visibility = resolveVisibility(post);
+    const comments = flattenComments(post.commentsById);
+    const visibleReplyCount = comments.filter(c => c.visibility === BoardVisibility.Visible).length;
+    if (categoryFilter && post.category !== categoryFilter) continue;
+    threads.push({
+      objectId: post.objectId,
+      subject: post.subject,
+      body: post.body,
+      category: post.category,
+      authorClaimSeq: post.authorClaimSeq,
+      authorPkHex: post.authorPkHex,
+      authorHandle: post.authorHandle,
+      createdAt: post.createdAt,
+      editedAt: post.editedAt,
+      visibility,
+      comments,
+      visibleReplyCount,
+    });
+  }
+
+  // Newest posts first (ties broken deterministically by objectId).
+  threads.sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
+  return threads;
+}

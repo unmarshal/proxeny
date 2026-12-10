@@ -93,6 +93,7 @@ export function mountOnboardingController({
   handleEl,
   getRuntime,
   onStatusError = () => {},
+  onStateChange = () => {},
 }) {
   let keyringPromise = null;
   let activeVault = null;
@@ -108,6 +109,7 @@ export function mountOnboardingController({
   let resolveHandlesInFlight = null;
   let wrapRecoverAttemptedKey = null;
   let wrapRecoverInFlight = null;
+  let suppressCard = false;
 
   function stopSealPoll() {
     if (sealPollTimer !== null) {
@@ -270,7 +272,16 @@ export function mountOnboardingController({
       handleEl.hidden = !view.handle;
     }
 
+    onStateChange({ view, resolvedHandles, vaultRecord });
+
     if (view.step === OnboardingStep.SessionNotReady) {
+      stopSealPoll();
+      rootEl.hidden = true;
+      rootEl.replaceChildren();
+      return;
+    }
+
+    if (suppressCard && view.step === OnboardingStep.EnrolledReady && Boolean(view.boardKeyHex)) {
       stopSealPoll();
       rootEl.hidden = true;
       rootEl.replaceChildren();
@@ -951,6 +962,42 @@ export function mountOnboardingController({
       render();
     },
     getStep: () => lastView?.step ?? null,
+    getContext: () => {
+      const runtime = getRuntime();
+      return {
+        runtime,
+        session: runtime?.session ?? null,
+        config: runtime?.config ?? null,
+        protocolState: runtime?.session?.getState?.() ?? null,
+        vaultRecord: activeVault?.getCached?.() ?? null,
+        resolvedHandles,
+        view: lastView,
+        targetEpoch: lastView?.targetEpoch ?? null,
+        boardKeyHex: lastView?.boardKeyHex ?? null,
+        identity: lastView?.identity ?? null,
+        standing: lastView?.standing ?? null,
+      };
+    },
+    setSuppressCard(suppressed) {
+      const next = Boolean(suppressed);
+      if (suppressCard !== next) {
+        suppressCard = next;
+        render();
+      }
+    },
+    async setMuted(targetPkHex, shouldMute) {
+      const current = activeVault?.getCached?.();
+      if (!current) throw new Error('Local vault is not loaded');
+      const norm = String(targetPkHex).toLowerCase();
+      const set = new Set(current.mutedPks ?? []);
+      if (shouldMute) set.add(norm);
+      else set.delete(norm);
+      const saved = await activeVault.save({ ...current, mutedPks: [...set] });
+      if (saved.status !== VaultStatus.Saved) {
+        throw new Error(`Could not save mute list (${saved.status})`);
+      }
+      render();
+    },
     getBoardKeyBytes: epoch => {
       const rec = activeVault?.getCached?.();
       const hex = rec?.boardKeys?.[String(epoch)] ?? null;

@@ -214,6 +214,23 @@ export function normalizeVaultRecord(raw) {
   if (handleClaimSeq !== null && !DECIMAL_RE.test(handleClaimSeq)) {
     throw new Error('Invalid vault handleClaimSeq');
   }
+  const mutedPks = [];
+  if (raw.mutedPks != null) {
+    if (!Array.isArray(raw.mutedPks)) {
+      throw new Error('Invalid vault mutedPks');
+    }
+    const seen = new Set();
+    for (const pk of raw.mutedPks) {
+      if (typeof pk !== 'string' || !HEX_32B_RE.test(pk.toLowerCase())) {
+        throw new Error('Invalid vault mutedPks entry');
+      }
+      const norm = pk.toLowerCase();
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        mutedPks.push(norm);
+      }
+    }
+  }
   return {
     version: 1,
     entropyHex: raw.entropyHex,
@@ -221,6 +238,7 @@ export function normalizeVaultRecord(raw) {
     boardKeys,
     handle,
     handleClaimSeq,
+    mutedPks,
   };
 }
 

@@ -273,7 +273,7 @@ async function main() {
       trust_mode: sdk.WitnessTrustMode.UnwitnessedStatic,
       relation: sdk.AnchorGenesisRelation.Initial,
     },
-    categories: ['General'],
+    categories: ['General', 'Announcements', 'Discussion'],
   }));
   await refreshBootstrapJson();
 

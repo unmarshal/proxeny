@@ -30,6 +30,11 @@
         </div>
       </div>
 
+      <nav id="member-tabs" class="member-tabs" role="tablist" aria-label="Member views" hidden>
+        <button id="tab-board" type="button" role="tab" aria-selected="true"><span class="nav-num">01</span> Board</button>
+        <button id="tab-account" type="button" role="tab" aria-selected="false"><span class="nav-num">02</span> Account</button>
+      </nav>
+
       <div class="rail-controls">
         <button id="theme-toggle" type="button" class="ghost compact" aria-label="Toggle color theme">Light</button>
       </div>
@@ -52,6 +57,7 @@
       <button id="take-over-tab" type="button" class="secondary compact">Use here</button>
     </p>
     <section id="onboarding-root" class="onboarding-wizard" aria-live="polite" hidden></section>
+    <section id="board-root" class="board-stack" aria-live="polite" hidden></section>
   </main>
 </body>
 </html>

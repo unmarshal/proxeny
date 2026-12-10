@@ -1789,6 +1789,56 @@ const MUTANTS = [
     description: 'createDefaultBlobCredential solves PoW even when blob is already verified in local cache',
   },
 
+  // --- pwa/v2/board.mjs ---
+  {
+    id: 'BD01',
+    file: 'pwa/v2/board.mjs',
+    suite: 'tests/v2/board.mjs',
+    target: "function boardAad({ deploymentId, epoch, kind, objectId, targetHash }) {\n  return canonical([\n    'proxeny-board-aead-v2',\n    deploymentId,\n    String(BigInt(epoch)),\n    kind,\n    objectId.toLowerCase(),\n    targetHash ? targetHash.toLowerCase() : '',\n  ]);\n}",
+    replacement: "function boardAad({ deploymentId, epoch, kind }) {\n  return canonical(['proxeny-board-aead-v2', deploymentId, String(BigInt(epoch)), kind]);\n}",
+    description: 'board AEAD AAD omits objectId/targetHash allowing cross-object ciphertext transplant',
+  },
+  {
+    id: 'BD02',
+    file: 'pwa/v2/board.mjs',
+    suite: 'tests/v2/board.mjs',
+    target: '  if (!sigOk) {\n    return { ok: false, reason: BoardRejectReason.InvalidAuthorSig };\n  }',
+    replacement: '  if (false) {}',
+    description: 'openAndVerifyBoardItem skips Ed25519 author signature check allowing impersonation',
+  },
+  {
+    id: 'BD03',
+    file: 'pwa/v2/board.mjs',
+    suite: 'tests/v2/board.mjs',
+    target: '  if (!claim || BigInt(claim.epoch) !== ep || Number(claim.slot) !== PersonaSlot.Primary || typeof claim.pk !== \'string\') {\n    return { ok: false, reason: BoardRejectReason.UnknownAuthorClaim };\n  }',
+    replacement: '  if (!claim || typeof claim.pk !== \'string\') {\n    return { ok: false, reason: BoardRejectReason.UnknownAuthorClaim };\n  }',
+    description: 'openAndVerifyBoardItem accepts authorClaimSeq from a different epoch',
+  },
+  {
+    id: 'BD04',
+    file: 'pwa/v2/board.mjs',
+    suite: 'tests/v2/board.mjs',
+    target: '    } else if (item.op === BoardOp.EditPost) {\n      const target = postsById.get(item.fields.targetObjectId);\n      if (!target || target.deleted) continue;\n      if (target.authorPkHex !== item.authorPkHex) continue;',
+    replacement: '    } else if (item.op === BoardOp.EditPost) {\n      const target = postsById.get(item.fields.targetObjectId);\n      if (!target || target.deleted) continue;',
+    description: 'projectBoardThreads allows another member to edit someone else post',
+  },
+  {
+    id: 'BD05',
+    file: 'pwa/v2/board.mjs',
+    suite: 'tests/v2/board.mjs',
+    target: '    } else if (item.op === BoardOp.DeletePost) {\n      const target = postsById.get(item.fields.targetObjectId);\n      if (!target) continue;\n      if (target.authorPkHex !== item.authorPkHex) continue;',
+    replacement: '    } else if (item.op === BoardOp.DeletePost) {\n      const target = postsById.get(item.fields.targetObjectId);\n      if (!target) continue;',
+    description: 'projectBoardThreads allows another member to delete someone else post',
+  },
+  {
+    id: 'BD06',
+    file: 'pwa/v2/board.mjs',
+    suite: 'tests/v2/board.mjs',
+    target: '    } else if (item.op === BoardOp.EditComment) {\n      const target = post.commentsById.get(item.fields.targetObjectId);\n      if (!target || target.deleted) continue;\n      if (target.authorPkHex !== item.authorPkHex) continue;',
+    replacement: '    } else if (item.op === BoardOp.EditComment) {\n      const target = post.commentsById.get(item.fields.targetObjectId);\n      if (!target || target.deleted) continue;',
+    description: 'projectBoardThreads allows another member to edit someone else comment',
+  },
+
   // --- scripts/mutation-check.mjs ---
   {
     id: 'MC01',

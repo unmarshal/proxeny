@@ -13,6 +13,8 @@ import {
   V2_STORAGE_FLAG_KEY,
 } from './v2/runtime.mjs';
 import { hexToBytes } from '@noble/hashes/utils.js';
+import { mountBoardController } from './v2/board_ui.mjs';
+import { OnboardingStep } from './v2/onboarding.mjs';
 import { mountOnboardingController } from './v2/onboarding_ui.mjs';
 import { createIndexedDbV2Store } from './v2/storage.mjs';
 import { createIndexedDbVaultKeyring, openVaultRecord, VAULT_ENTRY_PREFIX } from './v2/vault.mjs';
@@ -311,11 +313,47 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   }
 
   let v2Runtime = null;
+  let activeMemberTab = 'board';
   const onboardingRoot = byId('onboarding-root');
+  const boardRoot = byId('board-root');
+  const memberTabsEl = byId('member-tabs');
+  const tabBoardBtn = byId('tab-board');
+  const tabAccountBtn = byId('tab-account');
+
+  let board = null;
+  const syncMemberTabs = ({ view } = {}) => {
+    const canShowBoard = view?.step === OnboardingStep.EnrolledReady && Boolean(view?.boardKeyHex);
+    if (memberTabsEl) memberTabsEl.hidden = !canShowBoard;
+    const showingBoard = canShowBoard && activeMemberTab === 'board';
+    if (tabBoardBtn) tabBoardBtn.setAttribute('aria-selected', showingBoard ? 'true' : 'false');
+    if (tabAccountBtn) tabAccountBtn.setAttribute('aria-selected', (!showingBoard && canShowBoard) ? 'true' : 'false');
+    onboarding.setSuppressCard(showingBoard);
+    board?.setActive(showingBoard);
+  };
+
   const onboarding = mountOnboardingController({
     rootEl: onboardingRoot,
     handleEl: byId('telemetry-handle'),
     getRuntime: () => v2Runtime,
+    onStateChange: syncMemberTabs,
+  });
+
+  board = mountBoardController({
+    rootEl: boardRoot,
+    getContext: () => onboarding.getContext(),
+    onToggleMute: async (pkHex, shouldMute) => {
+      await onboarding.setMuted(pkHex, shouldMute);
+      board.refresh();
+    },
+  });
+
+  tabBoardBtn?.addEventListener('click', () => {
+    activeMemberTab = 'board';
+    syncMemberTabs({ view: onboarding.getContext().view });
+  });
+  tabAccountBtn?.addEventListener('click', () => {
+    activeMemberTab = 'account';
+    syncMemberTabs({ view: onboarding.getContext().view });
   });
 
   function renderBootVerifyCard(progress = { phase: 'wasm', completed: 0, total: 0 }, heading = 'Verifying community state') {
@@ -572,6 +610,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       return posture;
     },
     dispose: () => {
+      board.dispose();
       onboarding.dispose();
       v2Runtime.dispose();
     },
