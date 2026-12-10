@@ -1,5 +1,6 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import { deriveHkdf } from '../../sdk/v2/crypto.mjs';
 import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
@@ -18,7 +19,11 @@ export const MAX_COMMENT_DEPTH = 6;
 export const BoardContentKind = Object.freeze({
   Board: 'board',
   Comments: 'comments',
+  Responses: 'responses',
 });
+
+export const XWING_CIPHERTEXT_BYTES = 1120;
+export const XWING_PUBKEY_BYTES = 1216;
 
 export const BoardOp = Object.freeze({
   CreatePost: 'create_post',
@@ -510,4 +515,232 @@ export function projectBoardThreads({
   // Newest posts first (ties broken deterministically by objectId).
   threads.sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
   return threads;
+}
+
+/**
+ * Pure outline keyboard cursor index helper matching v1's j/k/gg/G navigation.
+ */
+export function nextOutlineIndex(length, current, move) {
+  if (!Number.isSafeInteger(length) || length <= 0) return -1;
+  switch (move) {
+    case 'first':
+      return 0;
+    case 'last':
+      return length - 1;
+    case 'down':
+      return current < 0 ? 0 : Math.min(length - 1, current + 1);
+    case 'up':
+      return current < 0 ? length - 1 : Math.max(0, current - 1);
+    default:
+      return current;
+  }
+}
+
+function privateReplyAad({ deploymentId, epoch, objectId, postObjectId }) {
+  return canonical([
+    'proxeny-private-reply-aead-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+    objectId.toLowerCase(),
+    postObjectId.toLowerCase(),
+  ]);
+}
+
+function privateReplyAuthorSigPreimage({ deploymentId, epoch, objectId, postObjectId, senderClaimSeq, body }) {
+  return canonical([
+    'proxeny-private-reply-author-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+    objectId.toLowerCase(),
+    postObjectId.toLowerCase(),
+    String(senderClaimSeq),
+    body,
+  ]);
+}
+
+/**
+ * Post-quantum (X-Wing: ML-KEM-768 + X25519) end-to-end encrypted private reply to a post author.
+ * Signed by the sender's Ed25519 persona key and bound to `(deploymentId, epoch, objectId, postObjectId)`.
+ */
+export async function sealPrivateReply({
+  recipientKemPub,
+  deploymentId,
+  epoch,
+  objectId,
+  postObjectId,
+  body,
+  senderClaimSeq,
+  personaSeed,
+  nonce = null,
+  subtle = globalThis.crypto?.subtle,
+  randomBytesFn = defaultRandomBytes,
+}) {
+  if (!subtle) throw new Error('WebCrypto AES-GCM is unavailable');
+  if (!(recipientKemPub instanceof Uint8Array) || recipientKemPub.length !== XWING_PUBKEY_BYTES) {
+    throw new Error('Expected 1216-byte X-Wing recipient KEM public key');
+  }
+  if (typeof objectId !== 'string' || !HEX_32B_RE.test(objectId.toLowerCase())) {
+    throw new Error('objectId must be 32-byte lowercase hex');
+  }
+  if (typeof postObjectId !== 'string' || !HEX_32B_RE.test(postObjectId.toLowerCase())) {
+    throw new Error('postObjectId must be 32-byte lowercase hex');
+  }
+  const trimmedBody = typeof body === 'string' ? body.trim() : '';
+  if (trimmedBody.length < 1 || trimmedBody.length > MAX_BODY_LEN) {
+    throw new Error(`Private reply must be 1–${MAX_BODY_LEN} characters`);
+  }
+  const claimSeqStr = String(senderClaimSeq);
+  if (!DECIMAL_RE.test(claimSeqStr)) {
+    throw new Error('senderClaimSeq must be a canonical decimal string');
+  }
+  if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
+    throw new Error('Expected 32-byte personaSeed');
+  }
+
+  const sigPreimage = privateReplyAuthorSigPreimage({
+    deploymentId,
+    epoch,
+    objectId,
+    postObjectId,
+    senderClaimSeq: claimSeqStr,
+    body: trimmedBody,
+  });
+  const sig = ed25519.sign(sigPreimage, personaSeed);
+
+  const envelope = {
+    v: 1,
+    body: trimmedBody,
+    senderClaimSeq: claimSeqStr,
+    senderSig: bytesToHex(sig),
+  };
+
+  const { cipherText: xwingCt, sharedSecret } = xwing.encapsulate(recipientKemPub);
+  const symKey = deriveHkdf(
+    sharedSecret,
+    ['proxeny-private-reply-key-v2', deploymentId, String(BigInt(epoch)), objectId.toLowerCase(), postObjectId.toLowerCase()],
+    32,
+  );
+  const iv = nonce ?? randomBytesFn(12);
+  if (!(iv instanceof Uint8Array) || iv.length !== 12) {
+    throw new Error('Expected 12-byte AES-GCM nonce');
+  }
+  const aesKey = await subtle.importKey('raw', symKey, 'AES-GCM', false, ['encrypt']);
+  const aad = privateReplyAad({ deploymentId, epoch, objectId, postObjectId });
+  const encrypted = new Uint8Array(await subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: aad },
+    aesKey,
+    utf8ToBytes(JSON.stringify(envelope)),
+  ));
+  return concatBytes(xwingCt, iv, encrypted);
+}
+
+/**
+ * Attempts to decapsulate, decrypt, and verify an X-Wing private reply addressed to the viewer.
+ * Fails closed cleanly on wrong recipient, tampered ciphertext, AAD transplant, or forged sender sig.
+ */
+export async function openAndVerifyPrivateReply({
+  rawItem,
+  recipientSecretKey,
+  deploymentId,
+  epoch,
+  protocolState,
+  resolvedHandles = null,
+  subtle = globalThis.crypto?.subtle,
+}) {
+  if (!rawItem || typeof rawItem !== 'object' || !(recipientSecretKey instanceof Uint8Array)) {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+  const objectId = typeof rawItem.object_id === 'string' ? rawItem.object_id.toLowerCase() : '';
+  const postObjectId = typeof rawItem.target_hash === 'string' ? rawItem.target_hash.toLowerCase() : '';
+  const createdAt = Number(rawItem.created_at ?? 0);
+  if (!HEX_32B_RE.test(objectId) || !HEX_32B_RE.test(postObjectId)) {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+  if (typeof rawItem.ciphertext !== 'string' || rawItem.ciphertext.length % 2 !== 0) {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+  let rawBytes;
+  try {
+    rawBytes = hexToBytes(rawItem.ciphertext);
+  } catch {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+  if (rawBytes.length < XWING_CIPHERTEXT_BYTES + 12 + 16) {
+    return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
+  }
+
+  let envelope;
+  try {
+    const xwingCt = rawBytes.slice(0, XWING_CIPHERTEXT_BYTES);
+    const iv = rawBytes.slice(XWING_CIPHERTEXT_BYTES, XWING_CIPHERTEXT_BYTES + 12);
+    const ct = rawBytes.slice(XWING_CIPHERTEXT_BYTES + 12);
+    const sharedSecret = xwing.decapsulate(xwingCt, recipientSecretKey);
+    const symKey = deriveHkdf(
+      sharedSecret,
+      ['proxeny-private-reply-key-v2', deploymentId, String(BigInt(epoch)), objectId, postObjectId],
+      32,
+    );
+    const aesKey = await subtle.importKey('raw', symKey, 'AES-GCM', false, ['decrypt']);
+    const aad = privateReplyAad({ deploymentId, epoch, objectId, postObjectId });
+    const pt = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, aesKey, ct));
+    envelope = JSON.parse(new TextDecoder().decode(pt));
+  } catch {
+    return { ok: false, reason: BoardRejectReason.DecryptFailed };
+  }
+
+  if (
+    !envelope
+    || typeof envelope !== 'object'
+    || envelope.v !== 1
+    || typeof envelope.body !== 'string'
+    || envelope.body.trim().length < 1
+    || envelope.body.length > MAX_BODY_LEN
+    || typeof envelope.senderClaimSeq !== 'string'
+    || !DECIMAL_RE.test(envelope.senderClaimSeq)
+    || typeof envelope.senderSig !== 'string'
+    || !HEX_64B_RE.test(envelope.senderSig)
+  ) {
+    return { ok: false, reason: BoardRejectReason.InvalidPayload };
+  }
+
+  const ep = BigInt(epoch);
+  const claim = protocolState?.claims instanceof Map
+    ? protocolState.claims.get(BigInt(envelope.senderClaimSeq))
+    : null;
+  if (!claim || BigInt(claim.epoch) !== ep || Number(claim.slot) !== PersonaSlot.Primary || typeof claim.pk !== 'string') {
+    return { ok: false, reason: BoardRejectReason.UnknownAuthorClaim };
+  }
+
+  const senderPkHex = claim.pk.toLowerCase();
+  const sigPreimage = privateReplyAuthorSigPreimage({
+    deploymentId,
+    epoch: ep,
+    objectId,
+    postObjectId,
+    senderClaimSeq: envelope.senderClaimSeq,
+    body: envelope.body,
+  });
+  let sigOk = false;
+  try {
+    sigOk = verifyEd25519StrictBytes(hexToBytes(senderPkHex), sigPreimage, hexToBytes(envelope.senderSig));
+  } catch {
+    sigOk = false;
+  }
+  if (!sigOk) {
+    return { ok: false, reason: BoardRejectReason.InvalidAuthorSig };
+  }
+
+  const owned = findOwnedHandle({ resolvedHandles, personaPkHex: senderPkHex });
+  return {
+    ok: true,
+    reply: {
+      objectId,
+      postObjectId,
+      createdAt,
+      body: envelope.body,
+      senderClaimSeq: envelope.senderClaimSeq,
+      senderPkHex,
+      senderHandle: owned?.handle ?? null,
+    },
+  };
 }

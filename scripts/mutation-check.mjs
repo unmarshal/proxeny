@@ -1873,6 +1873,40 @@ const MUTANTS = [
     description: 'protected vault lock() leaves decrypted record and keys in memory',
   },
 
+  // --- pwa/v2/board.mjs (private replies) & sdk/v2/links.mjs ---
+  {
+    id: 'BD07',
+    file: 'pwa/v2/board.mjs',
+    suite: 'tests/v2/board.mjs',
+    target: "    const symKey = deriveHkdf(\n      sharedSecret,\n      ['proxeny-private-reply-key-v2', deploymentId, String(BigInt(epoch)), objectId, postObjectId],\n      32,\n    );",
+    replacement: "    const symKey = deriveHkdf(\n      sharedSecret,\n      ['proxeny-private-reply-key-v2', deploymentId, String(BigInt(epoch)), objectId],\n      32,\n    );",
+    description: 'openAndVerifyPrivateReply HKDF key derivation omits postObjectId',
+  },
+  {
+    id: 'BD08',
+    file: 'pwa/v2/board.mjs',
+    suite: 'tests/v2/board.mjs',
+    target: '  if (!sigOk) {\n    return { ok: false, reason: BoardRejectReason.InvalidAuthorSig };\n  }\n\n  const owned = findOwnedHandle({ resolvedHandles, personaPkHex: senderPkHex });',
+    replacement: '  if (false) {}\n\n  const owned = findOwnedHandle({ resolvedHandles, personaPkHex: senderPkHex });',
+    description: 'openAndVerifyPrivateReply skips sender Ed25519 signature verification',
+  },
+  {
+    id: 'LG01',
+    file: 'sdk/v2/links.mjs',
+    suite: 'tests/v2/board.mjs',
+    target: "  if (surface === LinkSurface.Board && policy === LinkPolicy.Disallow) {\n    return {\n      status: ComposerLinkStatus.Blocked,",
+    replacement: "  if (false) {\n    return {\n      status: ComposerLinkStatus.Blocked,",
+    description: 'inspectComposerFields ignores LinkPolicy.Disallow on boards',
+  },
+  {
+    id: 'LG02',
+    file: 'sdk/v2/links.mjs',
+    suite: 'tests/v2/board.mjs',
+    target: "  if (lower.startsWith('utm_') || GLOBAL_TRACKING_PARAMS.has(lower)) return true;",
+    replacement: "  if (false) return true;",
+    description: 'isTrackingParam fails to detect utm_* and global tracking params',
+  },
+
   // --- scripts/mutation-check.mjs ---
   {
     id: 'MC01',

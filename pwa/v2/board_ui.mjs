@@ -1,16 +1,21 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
-import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
+import { deriveEpochKemKeypair, deriveReadToken } from '../../sdk/v2/crypto.mjs';
+import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
+import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
 import {
   BoardContentKind,
   BoardOp,
   BoardVisibility,
-  hasDisallowedLink,
   MAX_BODY_LEN,
   MAX_SUBJECT_LEN,
+  nextOutlineIndex,
   openAndVerifyBoardItem,
+  openAndVerifyPrivateReply,
   projectBoardThreads,
   sealBoardPayload,
+  sealPrivateReply,
 } from './board.mjs';
+import { attachLinkGuard } from './link_guard.mjs';
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -54,7 +59,9 @@ function formatTimestamp(unixSecs) {
 
 function formatAuthorLabel(item) {
   if (item.authorHandle) return `@${item.authorHandle}`;
-  return `key:${item.authorPkHex.slice(0, 8)}`;
+  if (item.senderHandle) return `@${item.senderHandle}`;
+  const pk = item.authorPkHex ?? item.senderPkHex ?? '';
+  return `key:${pk.slice(0, 8)}`;
 }
 
 function buildStatusRow(text) {
@@ -64,13 +71,23 @@ function buildStatusRow(text) {
   ]);
 }
 
+function isTypingTarget(target) {
+  if (!(target instanceof Element)) return false;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest('input, textarea, select'));
+}
+
 /**
- * Mounts the v2 Encrypted Board UI (`#board-root`).
- * Strictly separates content actions (`Reply`, `Edit`, `Delete` on content footers)
- * from person actions (`Mute` / `Unmute` inside non-self `@handle` author menus).
+ * Mounts the v1-parity Encrypted Boards UI (`#board-root`):
+ * - Threaded outline with keyboard navigation (`j/k/o/h/r/e/n/gg/G/R/?/Esc`)
+ * - Link privacy guardrail (tracking-param cleaner + identity-host warnings)
+ * - Post-quantum X-Wing Private Replies on posts + "Private replies to your posts"
+ * - Strictly separated content actions (Reply, Private reply, Edit, Delete, Hide/Unhide)
+ *   vs. person actions (Mute/Unmute on non-self `@handle` author menus)
  */
 export function mountBoardController({
   rootEl,
+  badgeEl = null,
   getContext,
   onToggleMute,
 }) {
@@ -78,16 +95,21 @@ export function mountBoardController({
   let loading = false;
   let busyMessage = null;
   let errorMessage = null;
+  let statusMessage = null;
   let showComposer = false;
+  let showShortcuts = false;
   let selectedCategory = null;
+  let cursorKey = null;
+  let pendingG = false;
+  let pendingGTimer = null;
   let expandedPosts = new Set();
   let expandedComments = new Set();
-  // Active inline action: { kind: 'reply_post' | 'reply_comment' | 'edit_post' | 'edit_comment', postId, targetId? }
+  // Active inline action: { kind: 'reply_post' | 'reply_comment' | 'edit_post' | 'edit_comment' | 'private_reply', postId, targetId? }
   let activeInline = null;
-  // Open author menu key: `${objectId}:${authorPkHex}`
   let openHandleMenuKey = null;
   let postItems = [];
   let commentItems = [];
+  let privateReplies = [];
   let loadedEpochKey = null;
 
   function makeReadToken(ctx) {
@@ -95,9 +117,17 @@ export function mountBoardController({
     return { kind: 'read-token', token };
   }
 
+  function updateBoardBadge() {
+    if (!badgeEl) return;
+    const count = privateReplies.length;
+    badgeEl.textContent = count > 0 ? String(count) : '';
+    badgeEl.hidden = count === 0;
+  }
+
   async function runBusy(label, fn) {
     busyMessage = label;
     errorMessage = null;
+    statusMessage = null;
     render();
     try {
       await fn();
@@ -111,10 +141,12 @@ export function mountBoardController({
 
   async function fetchBoardData({ force = false } = {}) {
     const ctx = getContext();
-    if (!ctx?.session || !ctx?.config || !ctx?.boardKeyHex || !ctx?.targetEpoch) {
+    if (!ctx?.session || !ctx?.config || !ctx?.boardKeyHex || !ctx?.targetEpoch || !ctx?.vaultRecord) {
       postItems = [];
       commentItems = [];
+      privateReplies = [];
       loadedEpochKey = null;
+      updateBoardBadge();
       render();
       return;
     }
@@ -130,10 +162,12 @@ export function mountBoardController({
       const ep = BigInt(ctx.targetEpoch);
       const boardKey = hexToBytes(ctx.boardKeyHex);
       const credential = makeReadToken(ctx);
-      const [rawPosts, rawComments] = await Promise.all([
+      const [rawPosts, rawComments, rawResponses] = await Promise.all([
         ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }),
         ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Comments, credential }),
+        ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Responses, credential }).catch(() => []),
       ]);
+
       const verifiedPosts = [];
       for (const rawItem of rawPosts) {
         const opened = await openAndVerifyBoardItem({
@@ -147,6 +181,7 @@ export function mountBoardController({
         });
         if (opened.ok) verifiedPosts.push(opened.item);
       }
+
       const verifiedComments = [];
       for (const rawItem of rawComments) {
         const opened = await openAndVerifyBoardItem({
@@ -160,9 +195,40 @@ export function mountBoardController({
         });
         if (opened.ok) verifiedComments.push(opened.item);
       }
+
+      // Decrypt any X-Wing private replies addressed to our own posts.
+      const ownPostIds = new Set(
+        verifiedPosts
+          .filter(p => p.op === BoardOp.CreatePost && p.authorPkHex === ctx.identity?.personaPk0Hex)
+          .map(p => p.objectId),
+      );
+      const verifiedResponses = [];
+      if (ownPostIds.size > 0 && rawResponses.length > 0) {
+        const kemKeypair = deriveEpochKemKeypair(
+          hexToBytes(ctx.vaultRecord.entropyHex),
+          ctx.config.deploymentId,
+          ep,
+        );
+        for (const rawResp of rawResponses) {
+          const targetId = typeof rawResp?.target_hash === 'string' ? rawResp.target_hash.toLowerCase() : '';
+          if (!ownPostIds.has(targetId)) continue;
+          const opened = await openAndVerifyPrivateReply({
+            rawItem: rawResp,
+            recipientSecretKey: kemKeypair.secretKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: ep,
+            protocolState: ctx.protocolState,
+            resolvedHandles: ctx.resolvedHandles,
+          });
+          if (opened.ok) verifiedResponses.push(opened.reply);
+        }
+      }
+
       postItems = verifiedPosts;
       commentItems = verifiedComments;
+      privateReplies = verifiedResponses.sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
       loadedEpochKey = epochKey;
+      updateBoardBadge();
     } catch (err) {
       errorMessage = err?.message || String(err);
     } finally {
@@ -171,17 +237,12 @@ export function mountBoardController({
     }
   }
 
-  async function publishBoardOp({ kind, op, fields, targetHash = null }) {
+  async function publishBoardOp({ kind, op, fields, targetHash = null, guard = null }) {
     const ctx = getContext();
     if (!ctx?.session || !ctx?.config || !ctx?.boardKeyHex || !ctx?.identity || !ctx?.standing?.confirmedClaimSeq) {
       throw new Error('Board session or verified claim is not ready.');
     }
-    const linkPolicy = ctx.config.links ?? 'plain';
-    for (const val of [fields.subject, fields.body]) {
-      if (val && hasDisallowedLink(val, linkPolicy)) {
-        throw new Error('Links are disallowed by this community policy.');
-      }
-    }
+    guard?.assertAllowed?.();
     const ep = BigInt(ctx.targetEpoch);
     const objectId = randomHex32();
     const boardKey = hexToBytes(ctx.boardKeyHex);
@@ -211,16 +272,70 @@ export function mountBoardController({
     return objectId;
   }
 
+  async function publishPrivateReply({ post, body, guard = null }) {
+    const ctx = getContext();
+    if (!ctx?.session || !ctx?.config || !ctx?.identity || !ctx?.standing?.confirmedClaimSeq) {
+      throw new Error('Board session or verified claim is not ready.');
+    }
+    guard?.assertAllowed?.();
+    const ep = BigInt(ctx.targetEpoch);
+    const recipientClaim = ctx.protocolState?.claims?.get(BigInt(post.authorClaimSeq));
+    if (!recipientClaim?.kemPubE) {
+      throw new Error('Post author encryption key is unavailable.');
+    }
+    const recipientKemPub = decodeBase64(recipientClaim.kemPubE);
+    const objectId = randomHex32();
+    const ciphertext = await sealPrivateReply({
+      recipientKemPub,
+      deploymentId: ctx.config.deploymentId,
+      epoch: ep,
+      objectId,
+      postObjectId: post.objectId,
+      body,
+      senderClaimSeq: ctx.standing.confirmedClaimSeq,
+      personaSeed: ctx.identity.personaSeed0,
+    });
+    await ctx.session.postContent(BoardContentKind.Responses, {
+      epoch: ep,
+      claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
+      personaSeed: ctx.identity.personaSeed0,
+      entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+      ciphertext,
+      objectId,
+      targetHash: post.objectId,
+      credential: makeReadToken(ctx),
+    });
+    statusMessage = 'Private reply sent (end-to-end encrypted to the post author).';
+  }
+
+  async function toggleModerationHide({ objectKind, objectId, shouldHide }) {
+    const ctx = getContext();
+    if (!ctx?.session || !ctx?.identity) throw new Error('Session not ready');
+    const ep = String(ctx.targetEpoch);
+    await ctx.session.submitModeration({
+      action: {
+        kind: shouldHide ? 'HideObject' : 'UnhideObject',
+        epoch: ep,
+        object_kind: objectKind,
+        object_id: objectId,
+      },
+      moderatorSeed: ctx.identity.personaSeed0,
+    });
+    await ctx.runtime.sync();
+    await fetchBoardData({ force: true });
+  }
+
   function buildAuthorControl({ item, viewerPkHex, mutedSet }) {
     const label = formatAuthorLabel(item);
-    const isSelf = item.authorPkHex === viewerPkHex;
-    // Never expose self-targeted moderation/mute actions on the viewer's own handle.
+    const pk = item.authorPkHex ?? item.senderPkHex ?? '';
+    const isSelf = pk === viewerPkHex;
+    // Never expose self-targeted actions on the viewer's own handle.
     if (isSelf) {
       return el('span', { className: 'outline-author-self', textContent: `${label} (you)` });
     }
-    const menuKey = `${item.objectId}:${item.authorPkHex}`;
+    const menuKey = `${item.objectId}:${pk}`;
     const isOpen = openHandleMenuKey === menuKey;
-    const isMuted = mutedSet.has(item.authorPkHex);
+    const isMuted = mutedSet.has(pk);
 
     const wrap = el('span', { className: 'handle-menu-wrap' }, [
       el('button', {
@@ -246,7 +361,7 @@ export function mountBoardController({
             ev.stopPropagation();
             openHandleMenuKey = null;
             void runBusy(isMuted ? `Unmuting ${label}…` : `Muting ${label}…`, async () => {
-              await onToggleMute(item.authorPkHex, !isMuted);
+              await onToggleMute(pk, !isMuted);
             });
           },
         }),
@@ -255,14 +370,15 @@ export function mountBoardController({
     return wrap;
   }
 
-  function buildInlineComposer({ mode, post, comment = null, categories, disabled }) {
+  function buildInlineComposer({ mode, post, comment = null, categories, linkPolicy, disabled }) {
     const isPostEdit = mode === 'edit_post';
     const isCommentEdit = mode === 'edit_comment';
+    const isPrivateReply = mode === 'private_reply';
+
     const subjectInput = isPostEdit
       ? el('input', {
         type: 'text',
         maxlength: String(MAX_SUBJECT_LEN),
-        value: post.subject,
         placeholder: 'Subject',
       })
       : null;
@@ -279,26 +395,29 @@ export function mountBoardController({
     const bodyInput = el('textarea', {
       rows: '3',
       maxlength: String(MAX_BODY_LEN),
-      placeholder: isPostEdit || isCommentEdit ? 'Update text…' : 'Write a reply (plain text, end-to-end encrypted)…',
+      placeholder: isPrivateReply
+        ? `Private reply to ${formatAuthorLabel(post)} (readable only by the post author)…`
+        : (isPostEdit || isCommentEdit ? 'Update text…' : 'Write a reply (plain text, end-to-end encrypted)…'),
     });
     if (isPostEdit) bodyInput.value = post.body;
     else if (isCommentEdit && comment) bodyInput.value = comment.body;
 
     const submitLabel = isPostEdit
       ? 'Save post edit'
-      : (isCommentEdit ? 'Save reply edit' : 'Post reply');
+      : (isCommentEdit ? 'Save reply edit' : (isPrivateReply ? 'Send private reply' : 'Post reply'));
 
-    return el('div', { className: 'inline-composer stack' }, [
-      isPostEdit ? el('div', { className: 'compose-grid' }, [subjectInput, categorySelect]) : null,
-      bodyInput,
-      el('div', { className: 'actions' }, [
-        el('button', {
-          type: 'button',
-          className: 'compact',
-          disabled,
-          textContent: submitLabel,
-          onClick: () => void runBusy('Generating membership proof & encrypting…', async () => {
-            if (isPostEdit) {
+    const actionsRow = el('div', { className: 'actions' }, [
+      el('button', {
+        type: 'button',
+        className: 'compact',
+        disabled,
+        textContent: submitLabel,
+        onClick: () => void runBusy(
+          isPrivateReply ? 'Encrypting private reply (X-Wing) & proving membership…' : 'Generating membership proof & encrypting…',
+          async () => {
+            if (isPrivateReply) {
+              await publishPrivateReply({ post, body: bodyInput.value, guard });
+            } else if (isPostEdit) {
               await publishBoardOp({
                 kind: BoardContentKind.Board,
                 op: BoardOp.EditPost,
@@ -308,6 +427,7 @@ export function mountBoardController({
                   category: categorySelect.value,
                   body: bodyInput.value,
                 },
+                guard,
               });
             } else if (isCommentEdit && comment) {
               await publishBoardOp({
@@ -318,6 +438,7 @@ export function mountBoardController({
                   targetObjectId: comment.objectId,
                   body: bodyInput.value,
                 },
+                guard,
               });
             } else {
               await publishBoardOp({
@@ -328,26 +449,46 @@ export function mountBoardController({
                   body: bodyInput.value,
                   parentCommentId: comment ? comment.objectId : null,
                 },
+                guard,
               });
             }
             activeInline = null;
-          }),
-        }),
-        el('button', {
-          type: 'button',
-          className: 'ghost compact',
-          disabled,
-          textContent: 'Cancel',
-          onClick: () => {
-            activeInline = null;
-            render();
           },
-        }),
-      ]),
+        ),
+      }),
+      el('button', {
+        type: 'button',
+        className: 'ghost compact',
+        disabled,
+        textContent: 'Cancel',
+        onClick: () => {
+          activeInline = null;
+          render();
+        },
+      }),
     ]);
+
+    const container = el('div', { className: 'inline-composer stack' }, [
+      isPostEdit ? el('div', { className: 'compose-grid' }, [subjectInput, categorySelect]) : null,
+      bodyInput,
+      actionsRow,
+    ]);
+
+    const guard = attachLinkGuard({
+      container,
+      fields: [subjectInput, bodyInput],
+      policy: linkPolicy,
+      surface: isPrivateReply ? LinkSurface.Message : LinkSurface.Board,
+      insertBefore: actionsRow,
+    });
+
+    return container;
   }
 
-  function buildCommentNode({ post, comment, viewerPkHex, mutedSet, categories, disabled }) {
+  function buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled }) {
+    const itemCursorKey = `comment:${comment.objectId}`;
+    const isCursor = cursorKey === itemCursorKey;
+
     if (comment.visibility === BoardVisibility.DeletedByAuthor) {
       return el('div', { className: 'comment-item', style: `--depth: ${comment.depth}` }, [
         el('span', { className: 'deleted-comment', textContent: '[deleted by author]' }),
@@ -355,7 +496,21 @@ export function mountBoardController({
     }
     if (comment.visibility === BoardVisibility.HiddenByMod) {
       return el('div', { className: 'comment-item', style: `--depth: ${comment.depth}` }, [
-        el('span', { className: 'deleted-comment', textContent: '[hidden by moderator]' }),
+        el('div', { className: 'outline-footer' }, [
+          el('span', { className: 'outline-meta', textContent: '[hidden by moderator]' }),
+          isModerator
+            ? el('button', {
+              type: 'button',
+              disabled,
+              textContent: 'Unhide',
+              onClick: () => void runBusy('Restoring comment…', () => toggleModerationHide({
+                objectKind: 'Comment',
+                objectId: comment.objectId,
+                shouldHide: false,
+              })),
+            })
+            : null,
+        ]),
       ]);
     }
     if (comment.visibility === BoardVisibility.MutedByViewer) {
@@ -375,14 +530,16 @@ export function mountBoardController({
     const isEditing = activeInline?.kind === 'edit_comment' && activeInline.targetId === comment.objectId;
 
     const itemEl = el('div', {
-      className: `comment-item${isExpanded ? ' is-expanded' : ''}`,
+      className: `comment-item${isExpanded ? ' is-expanded' : ''}${isCursor ? ' is-cursor' : ''}`,
       style: `--depth: ${comment.depth}`,
     }, [
       el('button', {
         type: 'button',
         className: 'outline-toggle comment-toggle',
+        'data-cursor-key': itemCursorKey,
         'aria-expanded': isExpanded ? 'true' : 'false',
         onClick: () => {
+          cursorKey = itemCursorKey;
           if (isExpanded) expandedComments.delete(comment.objectId);
           else expandedComments.add(comment.objectId);
           render();
@@ -437,6 +594,18 @@ export function mountBoardController({
           }),
         );
       }
+      if (isModerator) {
+        footerActions.push(el('button', {
+          type: 'button',
+          disabled,
+          textContent: 'Hide',
+          onClick: () => void runBusy('Hiding reply…', () => toggleModerationHide({
+            objectKind: 'Comment',
+            objectId: comment.objectId,
+            shouldHide: true,
+          })),
+        }));
+      }
       itemEl.appendChild(el('div', { className: 'outline-footer' }, footerActions));
 
       if (isReplying || isEditing) {
@@ -445,6 +614,7 @@ export function mountBoardController({
           post,
           comment,
           categories,
+          linkPolicy,
           disabled,
         }));
       }
@@ -452,7 +622,10 @@ export function mountBoardController({
     return itemEl;
   }
 
-  function buildPostNode({ post, viewerPkHex, mutedSet, categories, disabled }) {
+  function buildPostNode({ post, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled }) {
+    const itemCursorKey = `post:${post.objectId}`;
+    const isCursor = cursorKey === itemCursorKey;
+
     if (post.visibility === BoardVisibility.DeletedByAuthor) {
       return el('article', { className: 'board-item' }, [
         el('span', { className: 'deleted-comment', textContent: '[post deleted by author]' }),
@@ -460,7 +633,21 @@ export function mountBoardController({
     }
     if (post.visibility === BoardVisibility.HiddenByMod) {
       return el('article', { className: 'board-item' }, [
-        el('span', { className: 'deleted-comment', textContent: '[post hidden by moderator]' }),
+        el('div', { className: 'outline-footer', style: 'padding: 10px 16px; margin: 0; border-top: 0;' }, [
+          el('span', { className: 'outline-meta', textContent: '[post hidden by moderator]' }),
+          isModerator
+            ? el('button', {
+              type: 'button',
+              disabled,
+              textContent: 'Unhide',
+              onClick: () => void runBusy('Restoring post…', () => toggleModerationHide({
+                objectKind: 'Post',
+                objectId: post.objectId,
+                shouldHide: false,
+              })),
+            })
+            : null,
+        ]),
       ]);
     }
     if (post.visibility === BoardVisibility.MutedByViewer) {
@@ -478,17 +665,21 @@ export function mountBoardController({
     const isOwn = post.authorPkHex === viewerPkHex;
     const isReplying = activeInline?.kind === 'reply_post' && activeInline.postId === post.objectId;
     const isEditing = activeInline?.kind === 'edit_post' && activeInline.postId === post.objectId;
+    const isPrivateReplying = activeInline?.kind === 'private_reply' && activeInline.postId === post.objectId;
 
-    const article = el('article', { className: `board-item${isExpanded ? ' is-expanded' : ''}` }, [
+    const article = el('article', {
+      className: `board-item${isExpanded ? ' is-expanded' : ''}${isCursor ? ' is-cursor' : ''}`,
+    }, [
       el('button', {
         type: 'button',
         className: 'outline-toggle post-toggle',
+        'data-cursor-key': itemCursorKey,
         'aria-expanded': isExpanded ? 'true' : 'false',
         onClick: () => {
+          cursorKey = itemCursorKey;
           if (isExpanded) expandedPosts.delete(post.objectId);
           else {
             expandedPosts.add(post.objectId);
-            // Expand comments by default so conversation is readable immediately.
             for (const c of post.comments) expandedComments.add(c.objectId);
           }
           render();
@@ -526,6 +717,17 @@ export function mountBoardController({
           },
         }),
       ];
+      if (!isOwn) {
+        footerActions.push(el('button', {
+          type: 'button',
+          disabled,
+          textContent: 'Private reply',
+          onClick: () => {
+            activeInline = { kind: 'private_reply', postId: post.objectId };
+            render();
+          },
+        }));
+      }
       if (isOwn) {
         footerActions.push(
           el('button', {
@@ -551,26 +753,184 @@ export function mountBoardController({
           }),
         );
       }
+      if (isModerator) {
+        footerActions.push(el('button', {
+          type: 'button',
+          disabled,
+          textContent: 'Hide',
+          onClick: () => void runBusy('Hiding post…', () => toggleModerationHide({
+            objectKind: 'Post',
+            objectId: post.objectId,
+            shouldHide: true,
+          })),
+        }));
+      }
       article.appendChild(el('div', { className: 'outline-footer' }, footerActions));
 
-      if (isReplying || isEditing) {
+      if (isReplying || isEditing || isPrivateReplying) {
         article.appendChild(buildInlineComposer({
-          mode: isEditing ? 'edit_post' : 'reply_post',
+          mode: isEditing ? 'edit_post' : (isPrivateReplying ? 'private_reply' : 'reply_post'),
           post,
           categories,
+          linkPolicy,
           disabled,
         }));
       }
 
       if (post.comments.length > 0) {
         article.appendChild(el('div', { className: 'thread-rail' }, post.comments.map(comment => (
-          buildCommentNode({ post, comment, viewerPkHex, mutedSet, categories, disabled })
+          buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled })
         ))));
       }
     }
 
     return article;
   }
+
+  function syncCursorHighlight(scroll = false) {
+    if (!rootEl) return [];
+    const toggles = [...rootEl.querySelectorAll('.outline-toggle[data-cursor-key]')];
+    for (const toggle of toggles) {
+      const isActive = toggle.dataset.cursorKey === cursorKey;
+      toggle.parentElement?.classList.toggle('is-cursor', isActive);
+      if (isActive && scroll) toggle.parentElement?.scrollIntoView({ block: 'nearest' });
+    }
+    return toggles;
+  }
+
+  function moveCursor(move) {
+    if (!rootEl) return;
+    const toggles = [...rootEl.querySelectorAll('.outline-toggle[data-cursor-key]')];
+    const current = toggles.findIndex(t => t.dataset.cursorKey === cursorKey);
+    const next = nextOutlineIndex(toggles.length, current, move);
+    if (next < 0) return;
+    cursorKey = toggles[next].dataset.cursorKey;
+    syncCursorHighlight(true);
+  }
+
+  function activeCursorToggle() {
+    if (!rootEl) return null;
+    const toggles = [...rootEl.querySelectorAll('.outline-toggle[data-cursor-key]')];
+    if (!toggles.length) return null;
+    const found = toggles.find(t => t.dataset.cursorKey === cursorKey);
+    if (found) return found;
+    cursorKey = toggles[0].dataset.cursorKey;
+    syncCursorHighlight(true);
+    return toggles[0];
+  }
+
+  function clickCursorFooterAction(label) {
+    const toggle = activeCursorToggle();
+    const container = toggle?.parentElement;
+    if (!container) return;
+    const match = [...container.querySelectorAll(':scope > .outline-footer button')]
+      .find(btn => btn.textContent === label);
+    match?.click();
+  }
+
+  function onKeyDown(ev) {
+    if (!active || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.key === 'Escape') {
+      pendingG = false;
+      clearTimeout(pendingGTimer);
+      if (openHandleMenuKey || activeInline || showComposer || showShortcuts) {
+        openHandleMenuKey = null;
+        activeInline = null;
+        showComposer = false;
+        showShortcuts = false;
+        render();
+      }
+      return;
+    }
+    if (isTypingTarget(ev.target)) return;
+
+    if (ev.key === 'g') {
+      ev.preventDefault();
+      if (pendingG) {
+        pendingG = false;
+        clearTimeout(pendingGTimer);
+        moveCursor('first');
+      } else {
+        pendingG = true;
+        clearTimeout(pendingGTimer);
+        pendingGTimer = window.setTimeout(() => { pendingG = false; }, 800);
+      }
+      return;
+    }
+    pendingG = false;
+    clearTimeout(pendingGTimer);
+
+    switch (ev.key) {
+      case '?':
+        ev.preventDefault();
+        showShortcuts = !showShortcuts;
+        render();
+        break;
+      case 'j':
+      case 'ArrowDown':
+        ev.preventDefault();
+        moveCursor('down');
+        break;
+      case 'k':
+      case 'ArrowUp':
+        ev.preventDefault();
+        moveCursor('up');
+        break;
+      case 'G':
+        ev.preventDefault();
+        moveCursor('last');
+        break;
+      case 'o':
+      case 'l':
+      case 'Enter': {
+        if (ev.key === 'Enter' && ev.target instanceof Element && ev.target.closest('button, a')) return;
+        const toggle = activeCursorToggle();
+        if (!toggle) return;
+        if (ev.key === 'l' && toggle.getAttribute('aria-expanded') === 'true') return;
+        ev.preventDefault();
+        toggle.click();
+        break;
+      }
+      case 'h': {
+        const toggle = activeCursorToggle();
+        if (toggle && toggle.getAttribute('aria-expanded') === 'true') {
+          ev.preventDefault();
+          toggle.click();
+        }
+        break;
+      }
+      case 'r': {
+        ev.preventDefault();
+        const toggle = activeCursorToggle();
+        if (!toggle) return;
+        if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+        clickCursorFooterAction('Reply');
+        break;
+      }
+      case 'e': {
+        ev.preventDefault();
+        const toggle = activeCursorToggle();
+        if (!toggle) return;
+        if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+        clickCursorFooterAction('Edit');
+        break;
+      }
+      case 'n':
+        ev.preventDefault();
+        showComposer = !showComposer;
+        render();
+        if (showComposer) rootEl?.querySelector('#composer-subject')?.focus?.();
+        break;
+      case 'R':
+        ev.preventDefault();
+        void fetchBoardData({ force: true });
+        break;
+      default:
+        break;
+    }
+  }
+
+  document.addEventListener('keydown', onKeyDown);
 
   function render() {
     if (!rootEl) return;
@@ -586,7 +946,9 @@ export function mountBoardController({
     const categories = Array.isArray(ctx.config.categories) && ctx.config.categories.length > 0
       ? ctx.config.categories
       : ['General'];
+    const linkPolicy = ctx.config.links === LinkPolicy.Disallow ? LinkPolicy.Disallow : LinkPolicy.Plain;
     const viewerPkHex = ctx.identity?.personaPk0Hex ?? '';
+    const isModerator = Boolean(ctx.protocolState?.activeModerators?.has?.(viewerPkHex));
     const mutedSet = new Set(ctx.vaultRecord?.mutedPks ?? []);
     const threads = projectBoardThreads({
       postItems,
@@ -594,29 +956,43 @@ export function mountBoardController({
       mutedPks: mutedSet,
       categoryFilter: selectedCategory,
     });
+    const postSubjectById = new Map(threads.map(t => [t.objectId, t.subject]));
 
     const children = [
       el('div', { className: 'view-head' }, [
         el('div', {}, [
-          el('span', { className: 'eyebrow', textContent: `Epoch ${ctx.targetEpoch} · End-to-end encrypted` }),
-          el('h2', { textContent: 'Community Board' }),
+          el('span', { className: 'eyebrow', textContent: `01 / Among members · Term ${ctx.targetEpoch}` }),
+          el('h2', { textContent: 'Boards' }),
         ]),
-        el('div', { className: 'actions' }, [
+        el('div', { className: 'view-actions' }, [
           el('button', {
             id: 'btn-new-post',
             type: 'button',
-            className: 'compact',
+            'aria-expanded': showComposer ? 'true' : 'false',
             disabled,
-            textContent: showComposer ? 'Close composer' : 'New post',
+            textContent: showComposer ? 'Close composer' : '+ New post',
             onClick: () => {
               showComposer = !showComposer;
+              render();
+              if (showComposer) rootEl?.querySelector('#composer-subject')?.focus?.();
+            },
+          }),
+          el('button', {
+            id: 'btn-toggle-shortcuts',
+            type: 'button',
+            className: 'ghost compact',
+            'aria-expanded': showShortcuts ? 'true' : 'false',
+            title: 'Keyboard shortcuts (?)',
+            textContent: '? Keys',
+            onClick: () => {
+              showShortcuts = !showShortcuts;
               render();
             },
           }),
           el('button', {
             id: 'btn-refresh-board',
             type: 'button',
-            className: 'secondary compact',
+            className: 'ghost compact',
             disabled,
             textContent: 'Refresh',
             onClick: () => void fetchBoardData({ force: true }),
@@ -625,6 +1001,24 @@ export function mountBoardController({
       ]),
     ];
 
+    if (showShortcuts) {
+      children.push(el('div', { className: 'shortcuts-drawer', role: 'note' }, [
+        el('code', { textContent: 'j' }), '/', el('code', { textContent: 'k' }), ' move · ',
+        el('code', { textContent: 'o' }), '/', el('code', { textContent: 'Enter' }), ' toggle · ',
+        el('code', { textContent: 'h' }), ' collapse · ',
+        el('code', { textContent: 'r' }), ' reply · ',
+        el('code', { textContent: 'e' }), ' edit · ',
+        el('code', { textContent: 'n' }), ' new post · ',
+        el('code', { textContent: 'gg' }), '/', el('code', { textContent: 'G' }), ' top/bottom · ',
+        el('code', { textContent: 'R' }), ' refresh · ',
+        el('code', { textContent: '1' }), '–', el('code', { textContent: '4' }), ' tabs · ',
+        el('code', { textContent: 'Esc' }), ' close',
+      ]));
+    }
+
+    if (statusMessage) {
+      children.push(el('p', { className: 'notice', role: 'status', textContent: statusMessage }));
+    }
     if (errorMessage) {
       children.push(el('p', { className: 'notice error', role: 'alert', textContent: errorMessage }));
     }
@@ -639,7 +1033,7 @@ export function mountBoardController({
         id: 'composer-subject',
         type: 'text',
         maxlength: String(MAX_SUBJECT_LEN),
-        placeholder: 'Subject (plain text)',
+        placeholder: 'Clear, scannable subject line',
       });
       const categorySelect = el('select', { id: 'composer-category' }, categories.map(cat => (
         el('option', { value: cat, textContent: cat })
@@ -651,34 +1045,65 @@ export function mountBoardController({
         id: 'composer-body',
         rows: '5',
         maxlength: String(MAX_BODY_LEN),
-        placeholder: 'Write your message (plain text, encrypted with the community board key)…',
+        placeholder: 'Write your post (plain text, end-to-end encrypted)',
       });
-      children.push(el('div', { className: 'compose-panel' }, [
-        el('div', { className: 'panel-body stack' }, [
-          el('div', { className: 'compose-grid' }, [subjectInput, categorySelect]),
-          bodyInput,
-          el('div', { className: 'actions' }, [
-            el('button', {
-              id: 'btn-submit-post',
-              type: 'button',
-              disabled,
-              textContent: 'Publish encrypted post',
-              onClick: () => void runBusy('Generating membership proof & encrypting post…', async () => {
-                const newId = await publishBoardOp({
-                  kind: BoardContentKind.Board,
-                  op: BoardOp.CreatePost,
-                  fields: {
-                    subject: subjectInput.value,
-                    category: categorySelect.value,
-                    body: bodyInput.value,
-                  },
-                });
-                expandedPosts.add(newId);
-                showComposer = false;
-              }),
-            }),
-          ]),
+      const actionsRow = el('div', { className: 'actions' }, [
+        el('button', {
+          id: 'btn-submit-post',
+          type: 'button',
+          disabled,
+          textContent: 'Publish post',
+          onClick: () => void runBusy('Generating membership proof & encrypting post…', async () => {
+            const newId = await publishBoardOp({
+              kind: BoardContentKind.Board,
+              op: BoardOp.CreatePost,
+              fields: {
+                subject: subjectInput.value,
+                category: categorySelect.value,
+                body: bodyInput.value,
+              },
+              guard: composeGuard,
+            });
+            expandedPosts.add(newId);
+            cursorKey = `post:${newId}`;
+            showComposer = false;
+          }),
+        }),
+      ]);
+      const bodyContainer = el('div', { className: 'panel-body stack' }, [
+        el('div', { className: 'compose-grid' }, [
+          el('label', {}, ['Title', subjectInput]),
+          el('label', {}, ['Category', categorySelect]),
         ]),
+        el('label', {}, ['Post', bodyInput]),
+        actionsRow,
+        el('p', {
+          className: 'hint audience',
+          textContent: 'Readable by every member of this term. The server stores only ciphertext and verifies zero-knowledge membership proofs.',
+        }),
+      ]);
+      const composeGuard = attachLinkGuard({
+        container: bodyContainer,
+        fields: [subjectInput, bodyInput],
+        policy: linkPolicy,
+        surface: LinkSurface.Board,
+        insertBefore: actionsRow,
+      });
+
+      children.push(el('section', { className: 'compose-panel' }, [
+        el('div', { className: 'panel-head' }, [
+          el('h3', { textContent: 'New post' }),
+          el('button', {
+            type: 'button',
+            className: 'ghost compact',
+            textContent: 'Close',
+            onClick: () => {
+              showComposer = false;
+              render();
+            },
+          }),
+        ]),
+        bodyContainer,
       ]));
     }
 
@@ -708,20 +1133,45 @@ export function mountBoardController({
 
     // Board outline frame
     const outlineChildren = threads.length > 0
-      ? threads.map(post => buildPostNode({ post, viewerPkHex, mutedSet, categories, disabled }))
+      ? threads.map(post => buildPostNode({ post, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled }))
       : [el('p', {
         className: 'hint',
         textContent: loading
           ? 'Loading encrypted threads…'
-          : (selectedCategory ? `No posts in ${selectedCategory} yet.` : 'No posts yet. Click "New post" to start the first encrypted thread.'),
+          : (selectedCategory ? `No posts in ${selectedCategory} yet.` : 'No posts yet. Click "+ New post" (or press n) to start the first thread.'),
       })];
 
-    children.push(el('div', { className: 'board-frame' }, [
-      el('div', { className: 'board-head eyebrow' }, [
-        el('span', { textContent: 'Thread' }),
-        el('span', { textContent: 'Author & time' }),
+    children.push(el('section', { className: 'board-frame' }, [
+      el('div', { className: 'board-head', 'aria-hidden': 'true' }, [
+        el('span', { className: 'eyebrow', textContent: 'Subject' }),
+        el('span', { className: 'eyebrow', textContent: 'Category · Author' }),
       ]),
       el('div', { className: 'board-outline' }, outlineChildren),
+    ]));
+
+    // Private replies to your posts (v1 parity card)
+    const responseNodes = privateReplies.length > 0
+      ? privateReplies.map(reply => el('div', { className: 'feed-item' }, [
+        el('h3', { textContent: `Re: ${postSubjectById.get(reply.postObjectId) ?? 'Your post'}` }),
+        el('p', { className: 'outline-body', style: 'margin: 6px 0;', textContent: reply.body }),
+        el('div', { className: 'outline-footer', style: 'margin: 0;' }, [
+          el('span', { className: 'outline-meta' }, [
+            'From ',
+            buildAuthorControl({ item: reply, viewerPkHex, mutedSet }),
+            ` · ${formatTimestamp(reply.createdAt)}`,
+          ]),
+        ]),
+      ]))
+      : [el('p', { className: 'hint', textContent: 'No private replies yet.' })];
+
+    children.push(el('section', { className: 'card' }, [
+      el('div', { className: 'panel-head' }, [
+        el('h3', { textContent: 'Private replies to your posts' }),
+        el('span', { className: 'eyebrow', textContent: 'Readable by you alone' }),
+      ]),
+      el('div', { className: 'panel-body' }, [
+        el('div', { className: 'feed' }, responseNodes),
+      ]),
     ]));
 
     rootEl.replaceChildren(...children);
@@ -744,10 +1194,14 @@ export function mountBoardController({
       }
     },
     dispose() {
+      document.removeEventListener('keydown', onKeyDown);
+      clearTimeout(pendingGTimer);
       active = false;
       postItems = [];
       commentItems = [];
+      privateReplies = [];
       loadedEpochKey = null;
+      updateBoardBadge();
       if (rootEl) {
         rootEl.hidden = true;
         rootEl.replaceChildren();

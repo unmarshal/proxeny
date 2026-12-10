@@ -2,15 +2,29 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
+import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
+import {
+  assertLinksAllowed,
+  cleanTrackingParamsInText,
+  ComposerLinkStatus,
+  findLinks,
+  inspectComposerFields,
+  LinkFlag,
+  LinkPolicy,
+  LinkSurface,
+} from '../../sdk/v2/links.mjs';
 import {
   BoardContentKind,
   BoardOp,
   BoardRejectReason,
   BoardVisibility,
   hasDisallowedLink,
+  nextOutlineIndex,
   openAndVerifyBoardItem,
+  openAndVerifyPrivateReply,
   projectBoardThreads,
   sealBoardPayload,
+  sealPrivateReply,
 } from '../../pwa/v2/board.mjs';
 import { normalizeVaultRecord } from '../../pwa/v2/vault.mjs';
 import { boardKey, d, e, fill, inputs } from './fixtures.mjs';
@@ -377,4 +391,144 @@ test('projectBoardThreads enforces author-only edit/delete, nested replies, mod 
   });
   const deletedP1 = deletedThreads.find(t => t.objectId === p1);
   assert.equal(deletedP1.visibility, BoardVisibility.DeletedByAuthor);
+});
+
+test('X-Wing private replies, outline cursor navigation, and link privacy guardrail fail closed', async () => {
+  const alice = makeActor(11, 10, 'alice');
+  const bob = makeActor(22, 11, 'bob');
+  const aliceKem = xwing.keygen(fill(32, 31));
+  const bobKem = xwing.keygen(fill(32, 32));
+  const postId = 'cc'.repeat(32);
+  const replyId = 'dd'.repeat(32);
+
+  const protocolState = {
+    claims: new Map([
+      [10n, { epoch: e, slot: 0, pk: alice.pkHex }],
+      [11n, { epoch: e, slot: 0, pk: bob.pkHex }],
+    ]),
+  };
+  const resolvedHandles = {
+    owners: new Map([
+      ['alice', { status: 'active', ownerNameSeq: 20n, ownerClaimSeq: 10n, personaPk: alice.pk }],
+      ['bob', { status: 'active', ownerNameSeq: 21n, ownerClaimSeq: 11n, personaPk: bob.pk }],
+    ]),
+  };
+
+  // Bob sends an X-Wing post-quantum encrypted private reply to Alice's post.
+  const ct = await sealPrivateReply({
+    recipientKemPub: aliceKem.publicKey,
+    deploymentId: d,
+    epoch: e,
+    objectId: replyId,
+    postObjectId: postId,
+    body: 'Reach me at the community meetup',
+    senderClaimSeq: bob.claimSeq,
+    personaSeed: bob.seed,
+  });
+  const rawItem = {
+    object_id: replyId,
+    target_hash: postId,
+    created_at: 1700000500,
+    ciphertext: bytesToHex(ct),
+  };
+
+  // Alice decapsulates and verifies Bob's signature + handle.
+  const opened = await openAndVerifyPrivateReply({
+    rawItem,
+    recipientSecretKey: aliceKem.secretKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(opened.ok, true);
+  assert.equal(opened.reply.senderHandle, 'bob');
+  assert.equal(opened.reply.body, 'Reach me at the community meetup');
+
+  // Negative 1: Wrong recipient KEM key MUST fail closed with DecryptFailed.
+  const wrongRecipient = await openAndVerifyPrivateReply({
+    rawItem,
+    recipientSecretKey: bobKem.secretKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(wrongRecipient.ok, false);
+  assert.equal(wrongRecipient.reason, BoardRejectReason.DecryptFailed);
+
+  // Negative 2: Cross-post target_hash AAD transplant MUST fail closed with DecryptFailed.
+  const wrongPost = await openAndVerifyPrivateReply({
+    rawItem: { ...rawItem, target_hash: 'ee'.repeat(32) },
+    recipientSecretKey: aliceKem.secretKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(wrongPost.ok, false);
+  assert.equal(wrongPost.reason, BoardRejectReason.DecryptFailed);
+
+  // Negative 3: Forged sender signature (Bob claims to be Alice's claimSeq 10) MUST fail closed!
+  const forgedCt = await sealPrivateReply({
+    recipientKemPub: aliceKem.publicKey,
+    deploymentId: d,
+    epoch: e,
+    objectId: replyId,
+    postObjectId: postId,
+    body: 'Spoofed sender',
+    senderClaimSeq: alice.claimSeq,
+    personaSeed: bob.seed,
+  });
+  const forged = await openAndVerifyPrivateReply({
+    rawItem: { ...rawItem, ciphertext: bytesToHex(forgedCt) },
+    recipientSecretKey: aliceKem.secretKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(forged.ok, false);
+  assert.equal(forged.reason, BoardRejectReason.InvalidAuthorSig);
+
+  // Outline keyboard navigation index helper.
+  assert.equal(nextOutlineIndex(0, -1, 'down'), -1);
+  assert.equal(nextOutlineIndex(4, -1, 'down'), 0);
+  assert.equal(nextOutlineIndex(4, 1, 'down'), 2);
+  assert.equal(nextOutlineIndex(4, 3, 'down'), 3);
+  assert.equal(nextOutlineIndex(4, -1, 'up'), 3);
+  assert.equal(nextOutlineIndex(4, 0, 'up'), 0);
+  assert.equal(nextOutlineIndex(4, 2, 'first'), 0);
+  assert.equal(nextOutlineIndex(4, 0, 'last'), 3);
+
+  // Link privacy guardrail: tracking params, identity hosts, shorteners, disallow, and ambiguous bare filenames.
+  assert.equal(findLinks('Check README.md and main.rs').length, 0);
+  const yt = 'Watch https://youtu.be/abc123?si=sharer_token&t=42&utm_source=ig';
+  const inspected = inspectComposerFields({ fields: [yt], policy: LinkPolicy.Plain, surface: LinkSurface.Board });
+  assert.equal(inspected.status, ComposerLinkStatus.Warn);
+  assert.equal(inspected.removableParamCount, 2);
+  assert.ok(inspected.flags.includes(LinkFlag.TrackingParams));
+  const cleaned = cleanTrackingParamsInText(yt);
+  assert.equal(cleaned.removedCount, 2);
+  assert.equal(cleaned.text, 'Watch https://youtu.be/abc123?t=42');
+
+  const gdoc = inspectComposerFields({
+    fields: ['See https://docs.google.com/document/d/123?usp=sharing and bit.ly/xyz'],
+    policy: LinkPolicy.Plain,
+    surface: LinkSurface.Board,
+  });
+  assert.ok(gdoc.flags.includes(LinkFlag.IdentityLeakingHost));
+  assert.ok(gdoc.flags.includes(LinkFlag.UrlShortener));
+
+  const blocked = inspectComposerFields({
+    fields: ['https://example.org/hello'],
+    policy: LinkPolicy.Disallow,
+    surface: LinkSurface.Board,
+  });
+  assert.equal(blocked.status, ComposerLinkStatus.Blocked);
+  assert.throws(() => assertLinksAllowed({
+    fields: ['https://example.org/hello'],
+    policy: LinkPolicy.Disallow,
+    surface: LinkSurface.Board,
+  }), /Links are disabled/);
 });

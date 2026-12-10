@@ -11,6 +11,7 @@ import {
   publishPersonaName,
   readContentPage,
   resolveHandles,
+  submitModeration,
   uploadMemberWrapBatch,
   votePoll,
 } from '../../sdk/v2/client.mjs';
@@ -1617,6 +1618,11 @@ export async function bootV2Session({
     votePoll(options) {
       requireReady();
       return withStateLease(liveState => votePoll({ transport, state: liveState, artifacts: proverArtifacts, ...options }));
+    },
+
+    submitModeration(options) {
+      requireReady();
+      return withStateLease(liveState => submitModeration({ transport, state: liveState, ...options }));
     },
   };
 }

@@ -421,6 +421,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
 
   board = mountBoardController({
     rootEl: boardRoot,
+    badgeEl: byId('badge-board'),
     getContext: () => onboarding.getContext(),
     onToggleMute: async (pkHex, shouldMute) => {
       await onboarding.setMuted(pkHex, shouldMute);
@@ -428,12 +429,28 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     },
   });
 
+  const tabOrder = ['board', 'messages', 'polls', 'membership'];
   for (const [key, btn] of Object.entries(tabButtons)) {
     btn?.addEventListener('click', () => {
       activeMemberTab = key;
       syncMemberTabs({ view: onboarding.getContext().view });
     });
   }
+
+  document.addEventListener('keydown', ev => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.target instanceof Element && (ev.target.isContentEditable || ev.target.closest('input, textarea, select'))) {
+      return;
+    }
+    const ctx = onboarding.getContext();
+    const canShowTabs = ctx?.view?.step === OnboardingStep.EnrolledReady && Boolean(ctx?.view?.boardKeyHex);
+    if (!canShowTabs) return;
+    if (/^[1-4]$/u.test(ev.key)) {
+      ev.preventDefault();
+      activeMemberTab = tabOrder[Number(ev.key) - 1];
+      syncMemberTabs({ view: ctx.view });
+    }
+  });
 
   lockBtnEl?.addEventListener('click', () => {
     activeMemberTab = 'board';
