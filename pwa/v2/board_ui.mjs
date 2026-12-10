@@ -8,6 +8,7 @@ import {
   resolvePersonaModeratorStatus,
 } from './admin.mjs';
 import {
+  AttributionMode,
   BoardContentKind,
   BoardOp,
   BoardVisibility,
@@ -20,6 +21,12 @@ import {
   sealBoardPayload,
   sealPrivateReply,
 } from './board.mjs';
+import {
+  defaultCommunitySettings,
+  openAndVerifyCommunitySetting,
+  PostingPolicy,
+  projectCommunitySettings,
+} from './community_settings.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import { motdDismissalKey } from './guide.mjs';
 import { attachLinkGuard } from './link_guard.mjs';
@@ -103,9 +110,12 @@ export function mountBoardController({
   rootEl,
   badgeEl = null,
   getContext,
+  getCommunitySettings = () => null,
   onToggleMute,
   onDirectMessage = null,
   onMarkRepliesSeen = null,
+  onCommunitySettings = null,
+  onOpenMembership = null,
 }) {
   let active = false;
   let loading = false;
@@ -201,6 +211,7 @@ export function mountBoardController({
       const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
       const nextBatches = [];
       const allResponses = [];
+      const allSettingsItems = [];
 
       for (const [ep, boardKey] of epochKeyPairs) {
         const [rawPosts, rawComments, rawResponses] = await Promise.all([
@@ -220,7 +231,20 @@ export function mountBoardController({
             protocolState: ctx.protocolState,
             resolvedHandles: ctx.resolvedHandles,
           });
-          if (opened.ok) verifiedPosts.push(opened.item);
+          if (opened.ok) {
+            verifiedPosts.push(opened.item);
+            continue;
+          }
+          const openedSetting = await openAndVerifyCommunitySetting({
+            rawItem,
+            boardKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: ep,
+            protocolState: ctx.protocolState,
+          });
+          if (openedSetting.ok) {
+            allSettingsItems.push(openedSetting.item);
+          }
         }
 
         const verifiedComments = [];
@@ -273,6 +297,8 @@ export function mountBoardController({
       epochBatches = nextBatches;
       privateReplies = allResponses.sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
       loadedEpochKey = epochKey;
+      const projectedSettings = projectCommunitySettings({ items: allSettingsItems, config: ctx.config });
+      onCommunitySettings?.(projectedSettings);
       updateBoardBadge();
     } catch (err) {
       errorMessage = err?.message || String(err);
@@ -317,7 +343,7 @@ export function mountBoardController({
     return objectId;
   }
 
-  async function publishPrivateReply({ post, body, guard = null }) {
+  async function publishPrivateReply({ post, body, attribution = AttributionMode.Handle, guard = null }) {
     const ctx = getContext();
     if (!ctx?.session || !ctx?.config || !ctx?.identity || !ctx?.standing?.confirmedClaimSeq) {
       throw new Error('Board session or verified claim is not ready.');
@@ -337,6 +363,7 @@ export function mountBoardController({
       objectId,
       postObjectId: post.objectId,
       body,
+      attribution,
       senderClaimSeq: ctx.standing.confirmedClaimSeq,
       personaSeed: ctx.identity.personaSeed0,
     });
@@ -419,14 +446,23 @@ export function mountBoardController({
   }
 
   function buildAuthorControl({ item, viewerPkHex, mutedSet, ctx }) {
-    const label = formatAuthorLabel(item);
+    const effectiveSettings = getCommunitySettings() ?? defaultCommunitySettings(ctx?.config);
+    const allowAnon = effectiveSettings.postingPolicy === PostingPolicy.AllowAnonymous;
+    const isAnon = item?.attribution === AttributionMode.Anonymous && allowAnon;
     const pk = item.authorPkHex ?? item.senderPkHex ?? '';
+    const isSelf = pk === viewerPkHex;
+    if (isAnon) {
+      return el('span', {
+        className: 'outline-author-self',
+        textContent: isSelf ? 'Anonymous (you)' : 'Anonymous',
+      });
+    }
+    const label = formatAuthorLabel(item);
     const claimSeq = item.authorClaimSeq ?? item.senderClaimSeq ?? null;
     const protocolState = ctx?.protocolState ?? null;
     const targetModStatus = resolvePersonaModeratorStatus({ protocolState, personaPkHex: pk });
     const targetServerMuted = isServerMutedPersona({ protocolState, personaPkHex: pk });
     const displaySuffix = `${targetModStatus.isActive ? ' · mod' : ''}${targetServerMuted ? ' · muted' : ''}`;
-    const isSelf = pk === viewerPkHex;
     // Never expose self-targeted actions on the viewer's own handle.
     if (isSelf) {
       return el('span', { className: 'outline-author-self', textContent: `${label}${displaySuffix} (you)` });
@@ -613,6 +649,19 @@ export function mountBoardController({
     if (isPostEdit) bodyInput.value = post.body;
     else if (isCommentEdit && comment) bodyInput.value = comment.body;
 
+    const ctxForReply = getContext();
+    const replySettings = getCommunitySettings() ?? defaultCommunitySettings(ctxForReply?.config);
+    const replyAllowAnon = isPrivateReply && replySettings.postingPolicy === PostingPolicy.AllowAnonymous;
+    const replyAttrSelect = replyAllowAnon
+      ? el('select', { id: 'private-reply-attribution', disabled }, [
+        el('option', {
+          value: AttributionMode.Handle,
+          textContent: ctxForReply?.vaultRecord?.handle ? `@${ctxForReply.vaultRecord.handle}` : 'Your handle',
+        }),
+        el('option', { value: AttributionMode.Anonymous, textContent: 'No handle (anonymous)' }),
+      ])
+      : null;
+
     const submitLabel = isPostEdit
       ? 'Save post edit'
       : (isCommentEdit ? 'Save reply edit' : (isPrivateReply ? 'Send private reply' : 'Post reply'));
@@ -627,7 +676,12 @@ export function mountBoardController({
           isPrivateReply ? 'Encrypting private reply (X-Wing) & proving membership…' : 'Generating membership proof & encrypting…',
           async () => {
             if (isPrivateReply) {
-              await publishPrivateReply({ post, body: bodyInput.value, guard });
+              await publishPrivateReply({
+                post,
+                body: bodyInput.value,
+                attribution: replyAttrSelect ? replyAttrSelect.value : AttributionMode.Handle,
+                guard,
+              });
             } else if (isPostEdit) {
               await publishBoardOp({
                 kind: BoardContentKind.Board,
@@ -681,6 +735,7 @@ export function mountBoardController({
 
     const container = el('div', { className: 'inline-composer stack' }, [
       isPostEdit ? el('div', { className: 'compose-grid' }, [subjectInput, categorySelect]) : null,
+      replyAttrSelect ? el('label', {}, ['Reply as', replyAttrSelect]) : null,
       bodyInput,
       actionsRow,
     ]);
@@ -1322,6 +1377,12 @@ export function mountBoardController({
       ]),
     ];
 
+    const effectiveSettings = getCommunitySettings() ?? defaultCommunitySettings(ctx.config);
+    const allowAnon = effectiveSettings.postingPolicy === PostingPolicy.AllowAnonymous;
+    const hasHandle = Boolean(ctx.vaultRecord?.handle);
+    const canPublishPosts = allowAnon || hasHandle;
+    const maxTabNum = ctx.config.features?.jobs ? '6' : (ctx.admin?.isAdmin ? '5' : '4');
+
     if (showShortcuts) {
       children.push(el('div', { className: 'shortcuts-drawer', role: 'note' }, [
         el('code', { textContent: 'j' }), '/', el('code', { textContent: 'k' }), ' move · ',
@@ -1332,13 +1393,13 @@ export function mountBoardController({
         el('code', { textContent: 'n' }), ' new post · ',
         el('code', { textContent: 'gg' }), '/', el('code', { textContent: 'G' }), ' top/bottom · ',
         el('code', { textContent: 'R' }), ' refresh · ',
-        el('code', { textContent: '1' }), '–', el('code', { textContent: ctx.admin?.isAdmin ? '5' : '4' }), ' tabs · ',
+        el('code', { textContent: '1' }), '–', el('code', { textContent: maxTabNum }), ' tabs · ',
         el('code', { textContent: 'Esc' }), ' close',
       ]));
     }
 
-    // Dismissible community notice (MOTD) from config.motd
-    const motdText = typeof ctx.config.motd === 'string' ? ctx.config.motd.trim() : '';
+    // Dismissible community notice (MOTD) from live encrypted settings or config.motd
+    const motdText = typeof effectiveSettings.motd === 'string' ? effectiveSettings.motd.trim() : '';
     if (motdText) {
       let dismissed = false;
       let dismissKey = null;
@@ -1368,6 +1429,29 @@ export function mountBoardController({
           el('p', { id: 'board-motd-body', className: 'motd-body', textContent: motdText }),
         ]));
       }
+    }
+
+    // Handle onboarding nudge when viewer has not claimed a @handle yet
+    if (!hasHandle) {
+      children.push(el('section', { id: 'handle-onboarding-banner', className: 'card handle-onboarding', 'aria-live': 'polite' }, [
+        el('div', { className: 'panel-body field-row' }, [
+          el('p', {
+            className: 'hint',
+            textContent: allowAnon
+              ? 'You have not chosen a @handle yet. Claim one in Membership to post under a handle, or post as “No handle”.'
+              : 'Choose a @handle in Membership before posting on Boards.',
+          }),
+          onOpenMembership
+            ? el('button', {
+              id: 'board-claim-handle-cta',
+              type: 'button',
+              className: 'secondary compact',
+              textContent: 'Choose @handle',
+              onClick: () => onOpenMembership(),
+            })
+            : null,
+        ]),
+      ]));
     }
 
     if (pendingConfirm?.key === 'global') {
@@ -1410,11 +1494,19 @@ export function mountBoardController({
         maxlength: String(MAX_BODY_LEN),
         placeholder: 'Write your post (plain text, end-to-end encrypted)',
       });
+      const attrSelect = allowAnon
+        ? el('select', { id: 'post-attribution', disabled }, [
+          ...(hasHandle
+            ? [el('option', { value: AttributionMode.Handle, textContent: `@${ctx.vaultRecord.handle}` })]
+            : []),
+          el('option', { value: AttributionMode.Anonymous, textContent: 'No handle (anonymous)' }),
+        ])
+        : null;
       const actionsRow = el('div', { className: 'actions' }, [
         el('button', {
           id: 'btn-submit-post',
           type: 'button',
-          disabled,
+          disabled: disabled || !canPublishPosts,
           textContent: 'Publish post',
           onClick: () => void runBusy('Generating membership proof & encrypting post…', async () => {
             const newId = await publishBoardOp({
@@ -1424,6 +1516,7 @@ export function mountBoardController({
                 subject: subjectInput.value,
                 category: categorySelect.value,
                 body: bodyInput.value,
+                ...(attrSelect?.value === AttributionMode.Anonymous ? { attribution: AttributionMode.Anonymous } : {}),
               },
               guard: composeGuard,
             });
@@ -1438,6 +1531,10 @@ export function mountBoardController({
           el('label', {}, ['Title', subjectInput]),
           el('label', {}, ['Category', categorySelect]),
         ]),
+        attrSelect ? el('label', {}, ['Post as', attrSelect]) : null,
+        !canPublishPosts
+          ? el('p', { id: 'post-policy-note', className: 'hint', textContent: 'A @handle is required to post in this community. Claim one in Membership first.' })
+          : null,
         el('label', {}, ['Post', bodyInput]),
         actionsRow,
         el('p', {
@@ -1568,9 +1665,9 @@ export function mountBoardController({
         render();
       }
     },
-    refresh({ force = false } = {}) {
-      if (active) {
-        void fetchBoardData({ force });
+    async refresh({ force = false } = {}) {
+      if (active || force) {
+        await fetchBoardData({ force });
       } else {
         render();
       }

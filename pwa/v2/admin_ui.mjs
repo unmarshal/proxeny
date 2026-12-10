@@ -4,16 +4,32 @@ import { generateAdminNonce } from '../../sdk/v2/client.mjs';
 import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { PersonaSlot } from '../../sdk/v2/types.mjs';
 import {
+  buildMemberStandingGovernancePayload,
   buildNextModeratorRoster,
   computeDirectAdmitSas,
   encodeDirectAdmitChallenge,
   encodeDirectAdmitConfirm,
   formatV2InviteCsv,
+  formatV2InviteUrlsTxt,
+  MemberStandingOp,
   ModeratorRosterOp,
   parseScannedQrPayload,
   resolvePersonaModeratorStatus,
   ScannedQrKind,
 } from './admin.mjs';
+import { BoardContentKind } from './board.mjs';
+import {
+  CommunitySettingsOp,
+  defaultCommunitySettings,
+  MAX_GUIDE_BODY_LEN,
+  MAX_GUIDE_TITLE_LEN,
+  MAX_MOTD_LEN,
+  PostingPolicy,
+  sealCommunitySetting,
+} from './community_settings.mjs';
+import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
+import { parseGuideBlocks, renderGuideBlocks } from './guide.mjs';
+import { buildServerMuteAction, listServerMutedPersonas, ServerMuteOp } from './unread.mjs';
 import { encodeInviteBundleFragment } from './vault.mjs';
 
 function el(tag, attrs = {}, children = []) {
@@ -89,6 +105,12 @@ function downloadTextFile(filename, text, mime = 'text/plain;charset=utf-8') {
   URL.revokeObjectURL(url);
 }
 
+function randomHex32() {
+  const bytes = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
 /**
  * Mounts the v1-parity `5 Administration` panel (`#admin-root`), visible only when the
  * unlocked 12-word phrase matches an active hybrid (Ed25519 + ML-DSA-65) v2 Admin.
@@ -96,8 +118,10 @@ function downloadTextFile(filename, text, mime = 'text/plain;charset=utf-8') {
 export function mountAdminController({
   rootEl,
   getContext,
+  getCommunitySettings = () => null,
   openQrScanner,
   onBoardKeyOpened,
+  onSettingsUpdated = () => {},
 }) {
   let active = false;
   let busyMessage = null;
@@ -111,6 +135,43 @@ export function mountAdminController({
   // Minted invites kept in memory for printing / CSV download until cleared.
   let mintedInvites = [];
   let confirmOpenNextEpoch = false;
+  // Pending inline confirmation for unmuting or directory revocation: { key, title, does, affects, final, confirmLabel, tone, run }
+  let pendingConfirm = null;
+  // Draft state for live encrypted MOTD / Member Guide editor
+  let copyDirty = false;
+  let draftMotd = '';
+  let draftGuideTitle = 'Community guide';
+  let draftGuideBody = '';
+  let draftPostingPolicy = null;
+
+  async function publishCommunitySetting(ctx, op, fields) {
+    if (!ctx?.standing?.confirmedClaimSeq || !ctx?.identity?.personaSeed0 || !ctx?.vaultRecord?.entropyHex) {
+      throw new Error('Claim your handle or persona in Membership before publishing encrypted community settings.');
+    }
+    const ep = BigInt(ctx.targetEpoch);
+    const objectId = randomHex32();
+    const ciphertext = await sealCommunitySetting({
+      boardKey: hexToBytes(ctx.boardKeyHex),
+      deploymentId: ctx.config.deploymentId,
+      epoch: ep,
+      objectId,
+      op,
+      fields,
+      adminActor: ctx.admin.actor,
+      updatedAtMs: Date.now(),
+    });
+    await ctx.session.postContent(BoardContentKind.Board, {
+      epoch: ep,
+      claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
+      personaSeed: ctx.identity.personaSeed0,
+      entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+      ciphertext,
+      objectId,
+      targetHash: null,
+      credential: makeReadToken(ctx),
+    });
+    await onSettingsUpdated();
+  }
 
   function makeReadToken(ctx) {
     const token = deriveReadToken(hexToBytes(ctx.boardKeyHex), ctx.config.deploymentId, BigInt(ctx.targetEpoch));
@@ -203,6 +264,16 @@ export function mountAdminController({
           isMod: modStatus.isActive,
         });
       }
+    }
+
+    const effectiveSettings = getCommunitySettings() ?? defaultCommunitySettings(ctx.config);
+    if (!copyDirty) {
+      draftMotd = effectiveSettings.motd ?? '';
+      draftGuideTitle = effectiveSettings.guideTitle || 'Community guide';
+      draftGuideBody = effectiveSettings.guideBody ?? '';
+    }
+    if (!draftPostingPolicy) {
+      draftPostingPolicy = effectiveSettings.postingPolicy ?? PostingPolicy.HandleRequired;
     }
 
     const head = el('div', { className: 'view-head wide' }, [
@@ -627,7 +698,7 @@ export function mountAdminController({
                 textContent: 'Download URLs (.txt)',
                 onClick: () => downloadTextFile(
                   `${ctx.config.deploymentId}-invites.txt`,
-                  mintedInvites.map(i => i.url).join('\n') + '\n',
+                  formatV2InviteUrlsTxt(mintedInvites),
                 ),
               }),
               el('button', {
@@ -742,13 +813,84 @@ export function mountAdminController({
       })
       : [el('p', { className: 'hint', textContent: 'No active claims in this term yet.' })];
 
+    const serverMutedList = listServerMutedPersonas({
+      protocolState: state,
+      resolvedHandles: ctx.resolvedHandles,
+      epoch: ep,
+    });
+    const mutedRows = serverMutedList.length > 0
+      ? serverMutedList.map(entry => {
+        const label = entry.handle ? `@${entry.handle}` : (entry.claimSeq ? `claim #${entry.claimSeq}` : `${entry.personaPkHex.slice(0, 12)}…`);
+        const isSelf = entry.personaPkHex === ctx.identity?.personaPk0Hex;
+        const confirmKey = `unmute:${entry.personaPkHex}`;
+        const unmuteBtn = (!isSelf && entry.claimSeq)
+          ? el('button', {
+            type: 'button',
+            className: 'secondary compact',
+            disabled,
+            textContent: 'Unmute',
+            onClick: () => {
+              pendingConfirm = {
+                key: confirmKey,
+                title: `Unmute ${label}`,
+                does: `Restores ${label}’s posting privileges for Term ${ep}.`,
+                tone: ConfirmTone.Standard,
+                confirmLabel: 'Unmute',
+                run: () => runBusy(`Unmuting ${label}…`, async () => {
+                  const action = buildServerMuteAction({
+                    epoch: ep,
+                    targetPersonaPkHex: entry.personaPkHex,
+                    targetClaimSeq: entry.claimSeq,
+                    op: ServerMuteOp.Unmute,
+                    reason: 'unmuted by administrator',
+                  });
+                  await ctx.session.submitModeration({ action, admin: ctx.admin.actor });
+                  await ctx.runtime.sync();
+                  statusMessage = `Unmuted ${label}.`;
+                }),
+              };
+              render();
+            },
+          })
+          : null;
+        return el('div', { className: 'stack' }, [
+          el('div', { className: 'field-row' }, [
+            el('span', { className: 'mono', textContent: `${label}${entry.reason ? ` — ${entry.reason}` : ''}` }),
+            unmuteBtn,
+          ]),
+          pendingConfirm?.key === confirmKey
+            ? buildInlineConfirmCard({
+              title: pendingConfirm.title,
+              does: pendingConfirm.does,
+              confirmLabel: pendingConfirm.confirmLabel,
+              tone: pendingConfirm.tone,
+              disabled,
+              onConfirm: () => {
+                const runFn = pendingConfirm.run;
+                pendingConfirm = null;
+                void runFn();
+              },
+              onCancel: () => {
+                pendingConfirm = null;
+                render();
+              },
+            })
+            : null,
+        ]);
+      })
+      : [el('p', { className: 'hint', textContent: 'No muted handles.' })];
+
     const modsCard = el('section', { className: 'card' }, [
       el('div', { className: 'panel-head' }, [
-        el('h3', { textContent: 'Moderators & content moderation' }),
-        el('span', { className: 'badge neutral', textContent: `${activeMods.size} active` }),
+        el('h3', { textContent: 'Moderators & Muted Handles' }),
+        el('span', { className: 'badge neutral', textContent: `${activeMods.size} active · ${serverMutedList.length} muted` }),
       ]),
       el('div', { className: 'panel-body stack' }, [
         ...modRows,
+        el('div', { className: 'divider stack' }, [
+          el('span', { className: 'eyebrow', textContent: 'Muted handles' }),
+          ...mutedRows,
+        ]),
         el('details', { className: 'divider' }, [
           el('summary', { textContent: 'Hide object by ID' }),
           el('form', {
@@ -787,19 +929,286 @@ export function mountAdminController({
       ]),
     ]);
 
-    // Card 5 (wide): Verified Directory
-    const dirRows = directory.map((dirId, idx) => el('tr', {}, [
-      el('td', { className: 'mono', textContent: String(idx + 1) }),
-      el('td', { className: 'mono wrap', textContent: String(dirId) }),
-      el('td', {}, [el('span', { className: 'badge standing', textContent: 'Admitted' })]),
-    ]));
+    // Card 5: Administrators & Posting Policy
+    const policySelect = el('select', {
+      id: 'admin-posting-policy',
+      disabled,
+      onChange: ev => {
+        draftPostingPolicy = ev.target.value;
+      },
+    }, [
+      el('option', {
+        value: PostingPolicy.HandleRequired,
+        textContent: 'Handle required (@handle shown on posts)',
+        selected: draftPostingPolicy === PostingPolicy.HandleRequired,
+      }),
+      el('option', {
+        value: PostingPolicy.AllowAnonymous,
+        textContent: 'Allow anonymous ("No handle" option)',
+        selected: draftPostingPolicy === PostingPolicy.AllowAnonymous,
+      }),
+    ]);
 
-    const directoryCard = el('section', { className: 'card wide' }, [
+    const adminMembers = Array.isArray(adminSet.members) ? adminSet.members : [];
+    const rosterRows = adminMembers.map((member, idx) => {
+      const edHex = String(member?.signing?.ed25519 ?? '').toLowerCase();
+      const pqHex = String(member?.signing?.mldsa65 ?? '').toLowerCase();
+      const isSelfSeat = idx === ctx.admin.index;
+      return el('div', { className: 'field-row' }, [
+        el('span', { className: 'mono', textContent: `Admin #${idx + 1}${isSelfSeat ? ' (you)' : ''}` }),
+        el('code', {
+          className: 'muted',
+          title: `Ed25519: ${edHex}\nML-DSA-65: ${pqHex.slice(0, 32)}…`,
+          textContent: `Ed ${edHex.slice(0, 10)}… · PQ ${pqHex.slice(0, 10)}…`,
+        }),
+      ]);
+    });
+
+    const adminsAndPolicyCard = el('section', { className: 'card', id: 'admin-roster-card' }, [
+      el('div', { className: 'panel-head' }, [
+        el('h3', { textContent: 'Administrators & posting policy' }),
+        el('span', { className: 'badge neutral', textContent: `${thresholdM}-of-${totalAdmins}` }),
+      ]),
+      el('div', { className: 'panel-body stack' }, [
+        ...rosterRows,
+        el('form', {
+          id: 'admin-policy-form',
+          className: 'stack divider',
+          onSubmit: ev => {
+            ev.preventDefault();
+            if (disabled) return;
+            const nextPolicy = policySelect.value === PostingPolicy.AllowAnonymous
+              ? PostingPolicy.AllowAnonymous
+              : PostingPolicy.HandleRequired;
+            void runBusy('Publishing encrypted posting policy…', async () => {
+              await publishCommunitySetting(ctx, CommunitySettingsOp.SetPostingPolicy, {
+                postingPolicy: nextPolicy,
+              });
+              draftPostingPolicy = nextPolicy;
+              statusMessage = nextPolicy === PostingPolicy.AllowAnonymous
+                ? 'Posting policy updated: members may now post as “No handle”.'
+                : 'Posting policy updated: a @handle is required to post.';
+            });
+          },
+        }, [
+          el('label', {}, ['Posting attribution policy', policySelect]),
+          el('p', {
+            className: 'hint',
+            textContent: 'Signed with your hybrid admin key and end-to-end encrypted for members. Controls whether members can choose “No handle” on posts and private replies.',
+          }),
+          el('div', { className: 'actions' }, [
+            el('button', {
+              id: 'admin-policy-save',
+              type: 'submit',
+              className: 'secondary compact',
+              disabled,
+              textContent: 'Save posting policy',
+            }),
+          ]),
+        ]),
+      ]),
+    ]);
+
+    // Card 6 (wide): Community copy, guide & notice (live encrypted MOTD & Member Guide)
+    const motdInput = el('textarea', {
+      id: 'admin-motd',
+      rows: '2',
+      maxlength: String(MAX_MOTD_LEN),
+      placeholder: 'Shown quietly at the top of Boards until updated or dismissed.',
+      disabled,
+      onInput: ev => {
+        copyDirty = true;
+        draftMotd = ev.target.value;
+      },
+    });
+    motdInput.value = draftMotd;
+
+    const guideTitleInput = el('input', {
+      id: 'admin-guide-title',
+      type: 'text',
+      maxlength: String(MAX_GUIDE_TITLE_LEN),
+      placeholder: 'Community guide',
+      disabled,
+      onInput: ev => {
+        copyDirty = true;
+        draftGuideTitle = ev.target.value;
+      },
+    });
+    guideTitleInput.value = draftGuideTitle;
+
+    const guidePreviewEl = el('div', { id: 'admin-guide-preview', className: 'community-prose details-body' });
+    renderGuideBlocks(guidePreviewEl, parseGuideBlocks(draftGuideBody), 'No member guide published yet.');
+
+    const guideBodyInput = el('textarea', {
+      id: 'admin-guide-body',
+      rows: '7',
+      maxlength: String(MAX_GUIDE_BODY_LEN),
+      placeholder: '## Purpose\n\nExplain what this community is for, its norms, and how to use categories and private replies.',
+      disabled,
+      onInput: ev => {
+        copyDirty = true;
+        draftGuideBody = ev.target.value;
+        renderGuideBlocks(guidePreviewEl, parseGuideBlocks(draftGuideBody), 'No member guide published yet.');
+      },
+    });
+    guideBodyInput.value = draftGuideBody;
+
+    const copyCard = el('section', { className: 'card wide', id: 'admin-copy-card' }, [
+      el('div', { className: 'panel-head' }, [
+        el('h3', { textContent: 'Community copy, guide & notice' }),
+        el('span', { className: 'badge neutral', textContent: 'Encrypted · Admin-signed' }),
+      ]),
+      el('div', { className: 'panel-body stack' }, [
+        el('form', {
+          id: 'admin-copy-form',
+          className: 'stack',
+          onSubmit: ev => {
+            ev.preventDefault();
+            if (disabled) return;
+            void runBusy('Publishing encrypted notice & guide…', async () => {
+              await publishCommunitySetting(ctx, CommunitySettingsOp.SetCopy, {
+                motd: motdInput.value,
+                guideTitle: guideTitleInput.value || 'Community guide',
+                guideBody: guideBodyInput.value,
+              });
+              copyDirty = false;
+              statusMessage = 'Community notice and member guide published.';
+            });
+          },
+        }, [
+          el('label', {}, ['Notice (MOTD)', motdInput]),
+          el('div', { className: 'actions' }, [
+            el('button', {
+              id: 'admin-motd-clear',
+              type: 'button',
+              className: 'ghost compact',
+              disabled,
+              textContent: 'Clear notice',
+              onClick: () => {
+                copyDirty = true;
+                draftMotd = '';
+                motdInput.value = '';
+              },
+            }),
+          ]),
+          el('label', {}, ['Member guide title', guideTitleInput]),
+          el('label', {}, ['Member guide body (supports ## headings and - bullet lists)', guideBodyInput]),
+          el('details', { className: 'divider' }, [
+            el('summary', { textContent: 'Preview member guide' }),
+            guidePreviewEl,
+          ]),
+          el('p', {
+            className: 'hint',
+            textContent: 'Encrypted with this term’s community key and signed with your hybrid admin key so the coordinator cannot read it. Pre-unlock welcome copy lives in community.json.',
+          }),
+          el('div', { className: 'actions' }, [
+            el('button', {
+              id: 'admin-copy-save',
+              type: 'submit',
+              disabled,
+              textContent: 'Publish notice & guide',
+            }),
+          ]),
+        ]),
+      ]),
+    ]);
+
+    // Card 7 (wide): Verified Directory & Standing Revocation
+    let nextRosterSet = null;
+    try {
+      nextRosterSet = new Set(state.admissionRoster(ep + 1n).map(String));
+    } catch {
+      nextRosterSet = null;
+    }
+    const ownDirId = ctx.identity?.directoryId != null ? String(ctx.identity.directoryId) : null;
+
+    const dirRows = directory.map((dirId, idx) => {
+      const dirStr = String(dirId);
+      const isSelfDir = ownDirId !== null && dirStr === ownDirId;
+      const isRevokedNext = nextRosterSet !== null && !nextRosterSet.has(dirStr);
+      const confirmKey = `dir:${dirStr}`;
+
+      let actionCellContent = el('span', { className: 'muted', textContent: isSelfDir ? 'You' : (canSoloOpen ? '—' : `${thresholdM}-of-${totalAdmins} quorum`) });
+      if (!isSelfDir && canSoloOpen) {
+        actionCellContent = el('button', {
+          type: 'button',
+          className: isRevokedNext ? 'secondary compact' : 'danger compact',
+          disabled,
+          textContent: isRevokedNext ? 'Restore' : 'Revoke',
+          onClick: () => {
+            pendingConfirm = {
+              key: confirmKey,
+              title: isRevokedNext ? 'Restore member standing' : 'Withdraw member standing',
+              does: isRevokedNext
+                ? `Schedules Directory ID ${dirStr.slice(0, 14)}… to be included again starting Term ${ep + 1n}.`
+                : `Excludes Directory ID ${dirStr.slice(0, 14)}… from Term ${ep + 1n} onward.`,
+              affects: 'Takes effect when the next term opens; does not alter already-enrolled members in the current term.',
+              tone: isRevokedNext ? ConfirmTone.Standard : ConfirmTone.Danger,
+              confirmLabel: isRevokedNext ? 'Restore standing' : 'Revoke for next term',
+              run: () => runBusy(
+                isRevokedNext ? 'Submitting UnrevokeMember governance leaf…' : 'Submitting RevokeMember governance leaf…',
+                async () => {
+                  const payload = buildMemberStandingGovernancePayload({
+                    directoryId: dirStr,
+                    effectiveEpoch: ep + 1n,
+                    op: isRevokedNext ? MemberStandingOp.Restore : MemberStandingOp.Revoke,
+                  });
+                  await ctx.session.submitGovernance({
+                    payload,
+                    admins: [ctx.admin.actor],
+                  });
+                  await ctx.runtime.sync();
+                  statusMessage = isRevokedNext
+                    ? `Restored Directory ID ${dirStr.slice(0, 12)}… for Term ${ep + 1n}.`
+                    : `Scheduled revocation of Directory ID ${dirStr.slice(0, 12)}… for Term ${ep + 1n}.`;
+                },
+              ),
+            };
+            render();
+          },
+        });
+      }
+
+      return el('tr', {}, [
+        el('td', { className: 'mono', textContent: String(idx + 1) }),
+        el('td', { className: 'mono wrap', textContent: `${dirStr}${isSelfDir ? ' (you)' : ''}` }),
+        el('td', {}, [
+          el('span', {
+            className: isRevokedNext ? 'badge warn' : 'badge standing',
+            textContent: isRevokedNext ? `Revoked (Term ${ep + 1n})` : 'In good standing',
+          }),
+        ]),
+        el('td', {}, [actionCellContent]),
+      ]);
+    });
+
+    const directoryConfirmNode = pendingConfirm?.key?.startsWith('dir:')
+      ? buildInlineConfirmCard({
+        title: pendingConfirm.title,
+        does: pendingConfirm.does,
+        affects: pendingConfirm.affects,
+        confirmLabel: pendingConfirm.confirmLabel,
+        tone: pendingConfirm.tone,
+        disabled,
+        onConfirm: () => {
+          const runFn = pendingConfirm.run;
+          pendingConfirm = null;
+          void runFn();
+        },
+        onCancel: () => {
+          pendingConfirm = null;
+          render();
+        },
+      })
+      : null;
+
+    const directoryCard = el('section', { className: 'card wide', id: 'admin-directory-card' }, [
       el('div', { className: 'panel-head' }, [
         el('h3', { textContent: 'Verified Directory' }),
         el('span', { className: 'badge neutral', textContent: `${directory.length} members` }),
       ]),
-      el('div', { className: 'panel-body' }, [
+      el('div', { className: 'panel-body stack' }, [
+        directoryConfirmNode,
         directory.length > 0
           ? el('div', { className: 'table-scroll' }, [
             el('table', {}, [
@@ -808,6 +1217,7 @@ export function mountAdminController({
                   el('th', { scope: 'col', textContent: '#' }),
                   el('th', { scope: 'col', textContent: 'Directory ID' }),
                   el('th', { scope: 'col', textContent: 'Standing' }),
+                  el('th', { scope: 'col', textContent: 'Action' }),
                 ]),
               ]),
               el('tbody', {}, dirRows),
@@ -824,6 +1234,8 @@ export function mountAdminController({
       admitCard,
       mintedCard,
       modsCard,
+      adminsAndPolicyCard,
+      copyCard,
       directoryCard,
     );
   }
@@ -842,6 +1254,9 @@ export function mountAdminController({
       completedDirectAdmit = null;
       mintedInvites = [];
       confirmOpenNextEpoch = false;
+      pendingConfirm = null;
+      copyDirty = false;
+      draftPostingPolicy = null;
       if (rootEl) {
         rootEl.hidden = true;
         rootEl.replaceChildren();

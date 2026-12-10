@@ -14,7 +14,9 @@ import {
 } from './v2/runtime.mjs';
 import { mountAdminController } from './v2/admin_ui.mjs';
 import { mountBoardController } from './v2/board_ui.mjs';
+import { defaultCommunitySettings } from './v2/community_settings.mjs';
 import { parseGuideBlocks, renderGuideBlocks } from './v2/guide.mjs';
+import { mountJobsController } from './v2/jobs_ui.mjs';
 import { mountMessagesController } from './v2/messages_ui.mjs';
 import { OnboardingStep } from './v2/onboarding.mjs';
 import { mountOnboardingController } from './v2/onboarding_ui.mjs';
@@ -316,6 +318,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   }
 
   let v2Runtime = null;
+  let communitySettings = null;
   let activeMemberTab = 'board';
   const onboardingRoot = byId('onboarding-root');
   const boardRoot = byId('board-root');
@@ -323,11 +326,13 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   const pollsRoot = byId('polls-root');
   const membershipRoot = byId('membership-root');
   const adminRoot = byId('admin-root');
+  const jobsRoot = byId('jobs-root');
   const memberTabsEl = byId('member-tabs');
   const lockBtnEl = byId('lock-btn');
   const howItWorksDialog = byId('how-it-works-dialog');
   const openGuideBtn = byId('open-guide-btn');
   const memberGuideDialog = byId('member-guide-dialog');
+  const memberGuideTitleEl = byId('member-guide-dialog-title');
   const memberGuideBody = byId('member-guide-dialog-body');
   let tabStorageKey = null;
 
@@ -339,6 +344,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     polls: byId('tab-polls'),
     membership: byId('tab-membership'),
     admin: byId('tab-admin'),
+    jobs: byId('tab-jobs'),
   };
 
   let qrScanCallback = null;
@@ -395,13 +401,22 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   let messages = null;
   let polls = null;
   let admin = null;
+  let jobs = null;
   let onboarding = null;
+  const getEffectiveCommunitySettings = () => communitySettings ?? defaultCommunitySettings(v2Runtime?.config);
   const syncMemberTabs = ({ view, admin: adminInfo } = {}) => {
     const canShowTabs = view?.step === OnboardingStep.EnrolledReady && Boolean(view?.boardKeyHex);
     const isAdmin = Boolean(adminInfo?.isAdmin ?? onboarding?.getContext?.()?.admin?.isAdmin);
-    const guideText = v2Runtime?.config?.member_guide ?? '';
+    const jobsEnabled = Boolean(v2Runtime?.config?.features?.jobs);
+    const effectiveSettings = getEffectiveCommunitySettings();
+    const guideText = effectiveSettings?.guideBody ?? '';
+    const guideTitle = effectiveSettings?.guideTitle || 'Community guide';
     const hasGuide = canShowTabs && Boolean(guideText.trim());
-    if (openGuideBtn) openGuideBtn.hidden = !hasGuide;
+    if (openGuideBtn) {
+      openGuideBtn.textContent = guideTitle;
+      openGuideBtn.hidden = !hasGuide;
+    }
+    if (memberGuideTitleEl) memberGuideTitleEl.textContent = guideTitle;
     if (memberGuideBody) {
       if (hasGuide) {
         renderGuideBlocks(memberGuideBody, parseGuideBlocks(guideText));
@@ -412,7 +427,9 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     }
     if (memberTabsEl) memberTabsEl.hidden = !canShowTabs;
     if (tabButtons.admin) tabButtons.admin.hidden = !(canShowTabs && isAdmin);
+    if (tabButtons.jobs) tabButtons.jobs.hidden = !(canShowTabs && jobsEnabled);
     if (activeMemberTab === 'admin' && !isAdmin) activeMemberTab = 'board';
+    if (activeMemberTab === 'jobs' && !jobsEnabled) activeMemberTab = 'board';
     for (const [key, btn] of Object.entries(tabButtons)) {
       if (!btn) continue;
       const selected = canShowTabs && activeMemberTab === key;
@@ -424,6 +441,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     const showingPolls = canShowTabs && activeMemberTab === 'polls';
     const showingMembership = canShowTabs && activeMemberTab === 'membership';
     const showingAdmin = canShowTabs && isAdmin && activeMemberTab === 'admin';
+    const showingJobs = canShowTabs && jobsEnabled && activeMemberTab === 'jobs';
 
     onboarding?.setActivePanels({
       suppressOnboardingCard: canShowTabs,
@@ -433,6 +451,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     messages?.setActive(showingMessages);
     polls?.setActive(showingPolls);
     admin?.setActive(showingAdmin);
+    jobs?.setActive(showingJobs);
   };
 
   onboarding = mountOnboardingController({
@@ -441,6 +460,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     handleEl: byId('telemetry-handle'),
     lockBtnEl,
     getRuntime: () => v2Runtime,
+    getCommunitySettings: getEffectiveCommunitySettings,
     openQrScanner: cb => {
       qrScanCallback = cb;
       void qrScanner.open();
@@ -468,6 +488,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     rootEl: boardRoot,
     badgeEl: byId('badge-board'),
     getContext: () => onboarding.getContext(),
+    getCommunitySettings: getEffectiveCommunitySettings,
     onToggleMute: async (pkHex, shouldMute) => {
       await onboarding.setMuted(pkHex, shouldMute);
       board.refresh();
@@ -479,6 +500,20 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       syncMemberTabs({ view: onboarding.getContext().view });
     },
     onMarkRepliesSeen: replyIds => onboarding.markRepliesSeen(replyIds),
+    onCommunitySettings: nextSettings => {
+      communitySettings = nextSettings;
+      const ctx = onboarding.getContext();
+      syncMemberTabs({ view: ctx.view, admin: ctx.admin });
+      onboarding.refresh();
+      admin?.refresh();
+      jobs?.refresh();
+    },
+    onOpenMembership: () => {
+      activeMemberTab = 'membership';
+      persistActiveTab('membership');
+      const ctx = onboarding.getContext();
+      syncMemberTabs({ view: ctx.view, admin: ctx.admin });
+    },
   });
 
   polls = mountPollsController({
@@ -493,6 +528,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   admin = mountAdminController({
     rootEl: adminRoot,
     getContext: () => onboarding.getContext(),
+    getCommunitySettings: getEffectiveCommunitySettings,
     openQrScanner: cb => {
       qrScanCallback = cb;
       void qrScanner.open();
@@ -500,9 +536,26 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     onBoardKeyOpened: async (epStr, bkHex) => {
       await onboarding.saveBoardKeyForEpoch(epStr, bkHex);
     },
+    onSettingsUpdated: async () => {
+      await board.refresh({ force: true });
+    },
   });
 
-  const tabOrder = ['board', 'messages', 'polls', 'membership', 'admin'];
+  jobs = mountJobsController({
+    rootEl: jobsRoot,
+    badgeEl: byId('badge-jobs'),
+    getContext: () => onboarding.getContext(),
+    getCommunitySettings: getEffectiveCommunitySettings,
+    onDirectMessage: peerPkHex => {
+      activeMemberTab = 'messages';
+      persistActiveTab('messages');
+      messages.openConversationWithPeer(peerPkHex);
+      syncMemberTabs({ view: onboarding.getContext().view });
+    },
+    onMarkJobsRepliesSeen: replyIds => onboarding.markJobsRepliesSeen(replyIds),
+  });
+
+  const tabOrder = ['board', 'messages', 'polls', 'membership', 'admin', 'jobs'];
   for (const [key, btn] of Object.entries(tabButtons)) {
     btn?.addEventListener('click', () => {
       activeMemberTab = key;
@@ -534,8 +587,9 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     const ctx = onboarding.getContext();
     const canShowTabs = ctx?.view?.step === OnboardingStep.EnrolledReady && Boolean(ctx?.view?.boardKeyHex);
     if (!canShowTabs) return;
-    if (/^[1-5]$/u.test(ev.key)) {
+    if (/^[1-6]$/u.test(ev.key)) {
       if (ev.key === '5' && !ctx.admin?.isAdmin) return;
+      if (ev.key === '6' && !v2Runtime?.config?.features?.jobs) return;
       ev.preventDefault();
       activeMemberTab = tabOrder[Number(ev.key) - 1];
       persistActiveTab(activeMemberTab);
@@ -545,6 +599,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
 
   lockBtnEl?.addEventListener('click', () => {
     activeMemberTab = 'board';
+    communitySettings = null;
     if (tabStorageKey) {
       try { sessionStorage.removeItem(tabStorageKey); } catch { /* Ignore unavailable sessionStorage. */ }
     }
@@ -553,6 +608,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     messages.setActive(false);
     polls.setActive(false);
     admin.setActive(false);
+    jobs.setActive(false);
     onboarding.lock();
   });
 
@@ -795,6 +851,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     },
     dispose: () => {
       qrScanner.close();
+      jobs.dispose();
       admin.dispose();
       polls.dispose();
       messages.dispose();

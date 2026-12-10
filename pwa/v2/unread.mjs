@@ -143,6 +143,63 @@ export function isServerMutedPersona({ protocolState, personaPkHex }) {
   return muted;
 }
 
+/**
+ * Replays `protocolState.moderationLog` in ascending `log_seq` order and returns all personas
+ * currently muted by server-side moderation (`MutePersona` not followed by `UnmutePersona`),
+ * enriched with their latest claim sequence and resolved `@handle` when available.
+ */
+export function listServerMutedPersonas({ protocolState, resolvedHandles = null, epoch = null } = {}) {
+  if (!(protocolState?.moderationLog instanceof Map)) return [];
+  const entries = [...protocolState.moderationLog.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+  const active = new Map();
+  for (const [, payload] of entries) {
+    if (!payload || typeof payload !== 'object') continue;
+    const pk = typeof payload.target_persona_pk === 'string' ? payload.target_persona_pk.toLowerCase() : '';
+    if (!HEX_32B_RE.test(pk)) continue;
+    if (payload.kind === 'MutePersona') {
+      active.set(pk, {
+        personaPkHex: pk,
+        epoch: payload.epoch != null ? String(payload.epoch) : (epoch != null ? String(epoch) : ''),
+        claimSeq: payload.target_claim_log_seq != null ? String(payload.target_claim_log_seq) : null,
+        reason: typeof payload.reason === 'string' ? payload.reason : '',
+      });
+    } else if (payload.kind === 'UnmutePersona') {
+      active.delete(pk);
+    }
+  }
+  const owners = resolvedHandles?.owners instanceof Map ? resolvedHandles.owners : null;
+  const out = [];
+  for (const entry of active.values()) {
+    let handle = null;
+    if (owners) {
+      for (const [h, owner] of owners.entries()) {
+        if (!owner?.personaPk) continue;
+        const pkHex = bytesToHex(owner.personaPk).toLowerCase();
+        if (pkHex === entry.personaPkHex) {
+          handle = h;
+          break;
+        }
+      }
+    }
+    let claimSeq = entry.claimSeq;
+    if (!claimSeq && protocolState?.claims instanceof Map) {
+      for (const [seq, claim] of protocolState.claims.entries()) {
+        if (typeof claim?.pk === 'string' && claim.pk.toLowerCase() === entry.personaPkHex) {
+          claimSeq = String(seq);
+          break;
+        }
+      }
+    }
+    out.push({
+      ...entry,
+      claimSeq,
+      handle,
+    });
+  }
+  return out.sort((a, b) => (a.handle ?? a.personaPkHex).localeCompare(b.handle ?? b.personaPkHex));
+}
+
 function cleanModReason(reason, fallback = 'moderated') {
   const text = typeof reason === 'string' && reason.trim() ? reason.trim() : fallback;
   if (text.length > MAX_MOD_REASON_LEN || /[\x00-\x1f\x7f]/u.test(text)) {

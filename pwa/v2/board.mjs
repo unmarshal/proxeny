@@ -34,6 +34,11 @@ export const BoardOp = Object.freeze({
   DeleteComment: 'delete_comment',
 });
 
+export const AttributionMode = Object.freeze({
+  Handle: 'handle',
+  Anonymous: 'anonymous',
+});
+
 export const BoardVisibility = Object.freeze({
   Visible: 'visible',
   HiddenByMod: 'hidden_by_mod',
@@ -109,6 +114,9 @@ function normalizeAndValidateOpFields(kind, op, rawFields) {
       }
       if (category.length < 1 || category.length > MAX_CATEGORY_LEN) {
         throw new Error(`Category must be 1–${MAX_CATEGORY_LEN} characters`);
+      }
+      if (rawFields.attribution === AttributionMode.Anonymous) {
+        return { attribution: AttributionMode.Anonymous, body, category, subject };
       }
       return { body, category, subject };
     }
@@ -396,6 +404,9 @@ export function projectBoardThreads({
         subject: item.fields.subject,
         body: item.fields.body,
         category: item.fields.category,
+        attribution: item.fields.attribution === AttributionMode.Anonymous
+          ? AttributionMode.Anonymous
+          : AttributionMode.Handle,
         authorClaimSeq: item.authorClaimSeq,
         authorPkHex: item.authorPkHex,
         authorHandle: item.authorHandle,
@@ -501,6 +512,7 @@ export function projectBoardThreads({
       subject: post.subject,
       body: post.body,
       category: post.category,
+      attribution: post.attribution,
       authorClaimSeq: post.authorClaimSeq,
       authorPkHex: post.authorPkHex,
       authorHandle: post.authorHandle,
@@ -546,8 +558,16 @@ function privateReplyAad({ deploymentId, epoch, objectId, postObjectId }) {
   ]);
 }
 
-function privateReplyAuthorSigPreimage({ deploymentId, epoch, objectId, postObjectId, senderClaimSeq, body }) {
-  return canonical([
+function privateReplyAuthorSigPreimage({
+  deploymentId,
+  epoch,
+  objectId,
+  postObjectId,
+  senderClaimSeq,
+  body,
+  attribution = AttributionMode.Handle,
+}) {
+  const parts = [
     'proxeny-private-reply-author-v2',
     deploymentId,
     String(BigInt(epoch)),
@@ -555,7 +575,11 @@ function privateReplyAuthorSigPreimage({ deploymentId, epoch, objectId, postObje
     postObjectId.toLowerCase(),
     String(senderClaimSeq),
     body,
-  ]);
+  ];
+  if (attribution === AttributionMode.Anonymous) {
+    parts.push(AttributionMode.Anonymous);
+  }
+  return canonical(parts);
 }
 
 /**
@@ -569,6 +593,7 @@ export async function sealPrivateReply({
   objectId,
   postObjectId,
   body,
+  attribution = AttributionMode.Handle,
   senderClaimSeq,
   personaSeed,
   nonce = null,
@@ -596,6 +621,9 @@ export async function sealPrivateReply({
   if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
     throw new Error('Expected 32-byte personaSeed');
   }
+  const normAttr = attribution === AttributionMode.Anonymous
+    ? AttributionMode.Anonymous
+    : AttributionMode.Handle;
 
   const sigPreimage = privateReplyAuthorSigPreimage({
     deploymentId,
@@ -604,12 +632,14 @@ export async function sealPrivateReply({
     postObjectId,
     senderClaimSeq: claimSeqStr,
     body: trimmedBody,
+    attribution: normAttr,
   });
   const sig = ed25519.sign(sigPreimage, personaSeed);
 
   const envelope = {
     v: 1,
     body: trimmedBody,
+    ...(normAttr === AttributionMode.Anonymous ? { attribution: AttributionMode.Anonymous } : {}),
     senderClaimSeq: claimSeqStr,
     senderSig: bytesToHex(sig),
   };
@@ -712,6 +742,9 @@ export async function openAndVerifyPrivateReply({
   }
 
   const senderPkHex = claim.pk.toLowerCase();
+  const replyAttr = envelope.attribution === AttributionMode.Anonymous
+    ? AttributionMode.Anonymous
+    : AttributionMode.Handle;
   const sigPreimage = privateReplyAuthorSigPreimage({
     deploymentId,
     epoch: ep,
@@ -719,6 +752,7 @@ export async function openAndVerifyPrivateReply({
     postObjectId,
     senderClaimSeq: envelope.senderClaimSeq,
     body: envelope.body,
+    attribution: replyAttr,
   });
   let sigOk = false;
   try {
@@ -738,6 +772,7 @@ export async function openAndVerifyPrivateReply({
       postObjectId,
       createdAt,
       body: envelope.body,
+      attribution: replyAttr,
       senderClaimSeq: envelope.senderClaimSeq,
       senderPkHex,
       senderHandle: owned?.handle ?? null,

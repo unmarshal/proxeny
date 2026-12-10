@@ -15,6 +15,11 @@ export const ModeratorRosterOp = Object.freeze({
   Revoke: 'revoke',
 });
 
+export const MemberStandingOp = Object.freeze({
+  Revoke: 'revoke',
+  Restore: 'restore',
+});
+
 export const ScannedQrKind = Object.freeze({
   DirectAdmit: 'direct_admit',
   DirectoryId: 'directory_id',
@@ -414,4 +419,51 @@ export function formatV2InviteCsv(invites) {
     ].map(csvEscape).join(','));
   }
   return rows.join('\n') + '\n';
+}
+
+/**
+ * Formats minted v2 invite records as plain-text URLs (one per line) for easy sharing.
+ */
+export function formatV2InviteUrlsTxt(invites) {
+  if (!Array.isArray(invites)) {
+    throw new Error('Expected array of invite records');
+  }
+  return invites
+    .map(inv => String(inv?.url ?? '').trim())
+    .filter(Boolean)
+    .join('\n') + '\n';
+}
+
+/**
+ * Builds a validated `AuthorityGovPayload::RevokeMember` or `UnrevokeMember` wire payload.
+ * Fails closed on invalid Directory ID, non-positive effective epoch, or disallowed control chars.
+ */
+export function buildMemberStandingGovernancePayload({
+  directoryId,
+  effectiveEpoch,
+  op,
+  reason = '',
+}) {
+  if (op !== MemberStandingOp.Revoke && op !== MemberStandingOp.Restore) {
+    throw new Error(`Unknown MemberStandingOp: ${String(op)}`);
+  }
+  const dirStr = String(directoryId ?? '').trim();
+  if (!DECIMAL_RE.test(dirStr) || BigInt(dirStr) === 0n) {
+    throw new Error('directoryId must be a positive canonical decimal');
+  }
+  const epStr = String(BigInt(effectiveEpoch));
+  if (!DECIMAL_RE.test(epStr) || BigInt(epStr) === 0n) {
+    throw new Error('effectiveEpoch must be a positive integer');
+  }
+  const fallback = op === MemberStandingOp.Revoke ? 'revoked by administrator' : 'restored by administrator';
+  const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : fallback;
+  if (cleanReason.length > 200 || /[\x00-\x1f\x7f]/u.test(cleanReason)) {
+    throw new Error('Invalid governance reason');
+  }
+  return {
+    kind: op === MemberStandingOp.Revoke ? 'RevokeMember' : 'UnrevokeMember',
+    target_directory_id_hash: dirStr,
+    effective_epoch: epStr,
+    reason: cleanReason,
+  };
 }

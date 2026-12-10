@@ -159,6 +159,7 @@ export function mountOnboardingController({
   handleEl,
   lockBtnEl = null,
   getRuntime,
+  getCommunitySettings = () => null,
   openQrScanner = null,
   onOpenHowItWorks = () => {},
   onStatusError = () => {},
@@ -580,13 +581,15 @@ export function mountOnboardingController({
     const onboardingMode = config?.onboardingMode ?? 'InviteAndQr';
     const allowInPerson = canUseInPersonDirectAdmit({ onboardingMode });
     const allowInvite = canUseInviteCode({ onboardingMode });
-    const guideBlocks = parseGuideBlocks(config?.member_guide ?? '');
+    const liveSettings = getCommunitySettings();
+    const guideTitle = liveSettings?.guideTitle || 'Community guide';
+    const guideBlocks = parseGuideBlocks(liveSettings?.guideBody ?? config?.member_guide ?? '');
     const guideCard = guideBlocks.length > 0
       ? (() => {
         const prose = el('div', { className: 'community-prose' });
         renderGuideBlocks(prose, guideBlocks);
         return el('section', { className: 'card', id: 'membership-guide-card' }, [
-          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Community guide' })]),
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: guideTitle })]),
           el('div', { className: 'panel-body' }, [prose]),
         ]);
       })()
@@ -768,6 +771,10 @@ export function mountOnboardingController({
                   }),
                 ]),
               ]),
+              el('p', {
+                className: 'hint',
+                textContent: 'Useful if an invitation link opened in Safari instead of your installed Home Screen app.',
+              }),
             ])
             : null,
 
@@ -834,6 +841,10 @@ export function mountOnboardingController({
                   }),
                 ]),
               ]),
+              el('p', {
+                className: 'hint',
+                textContent: 'Useful if an invitation link opened in Safari instead of your installed Home Screen app.',
+              }),
             ])
             : null,
         ]),
@@ -1612,6 +1623,10 @@ export function mountOnboardingController({
                   }),
                 ]),
               ]),
+              el('p', {
+                className: 'hint',
+                textContent: 'Useful if an invitation link opened in Safari instead of your installed Home Screen app.',
+              }),
             ])
             : null,
           allowInPerson
@@ -1644,6 +1659,10 @@ export function mountOnboardingController({
                   }),
                 ]),
               ]),
+              el('p', {
+                className: 'hint',
+                textContent: 'Useful if an invitation link opened in Safari instead of your installed Home Screen app.',
+              }),
             ])
             : null,
         );
@@ -2752,6 +2771,17 @@ export function mountOnboardingController({
       const next = mergeSeenObjectIds(prev, dmIds);
       if (next.length === prev.length && next.every((id, i) => id === prev[i])) return;
       await activeVault.save({ ...current, seenDmIds: next }).catch(() => {});
+    },
+    async markJobsRepliesSeen(replyIds) {
+      const current = activeVault?.getCached?.();
+      if (!current || !Array.isArray(replyIds) || replyIds.length === 0) return;
+      const prev = current.seenJobsReplyIds ?? [];
+      const next = mergeSeenObjectIds(prev, replyIds);
+      if (next.length === prev.length && next.every((id, i) => id === prev[i])) return;
+      await activeVault.save({ ...current, seenJobsReplyIds: next }).catch(() => {});
+    },
+    refresh() {
+      render();
     },
     getBoardKeyBytes: epoch => {
       const rec = activeVault?.getCached?.();

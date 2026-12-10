@@ -2115,6 +2115,64 @@ const MUTANTS = [
     description: 'bootstrap-v2 init silently overwrites existing genesis.json without --force',
   },
 
+  // --- pwa/v2/community_settings.mjs & pwa/v2/jobs.mjs ---
+  {
+    id: 'CS01',
+    file: 'pwa/v2/community_settings.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '  const sigOk = verifyHybridValue(signer.signing, sigValue, envelope.adminSig);\n  if (!sigOk) {\n    return { ok: false, reason: SettingsRejectReason.InvalidAdminSig };\n  }',
+    replacement: '  const sigOk = true;',
+    description: 'openAndVerifyCommunitySetting skips hybrid Ed25519+ML-DSA-65 admin signature verification',
+  },
+  {
+    id: 'CS02',
+    file: 'pwa/v2/community_settings.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '  return canonical([\n    \'proxeny-settings-aead-v2\',\n    deploymentId,\n    String(BigInt(epoch)),\n    objectId.toLowerCase(),\n  ]);',
+    replacement: '  return canonical([\n    \'proxeny-settings-aead-v2\',\n    deploymentId,\n    String(BigInt(epoch)),\n  ]);',
+    description: 'settingsAad omits objectId allowing cross-object settings ciphertext transplant',
+  },
+  {
+    id: 'CS03',
+    file: 'pwa/v2/community_settings.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '    String(signerIndex),\n    fields,\n  ];',
+    replacement: '    String(signerIndex),\n  ];',
+    description: 'settingsSigValue omits fields allowing a member to tamper with MOTD/policy under a valid admin signature',
+  },
+  {
+    id: 'JB01',
+    file: 'pwa/v2/jobs.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '    sigOk = verifyEd25519StrictBytes(hexToBytes(authorPkHex), sigPreimage, hexToBytes(envelope.authorSig));\n  } catch {\n    sigOk = false;\n  }\n  if (!sigOk) {\n    return { ok: false, reason: JobsRejectReason.InvalidAuthorSig };\n  }',
+    replacement: '    sigOk = true;\n  } catch {\n    sigOk = true;\n  }',
+    description: 'openAndVerifyJobListing skips Ed25519 author signature check allowing listing impersonation',
+  },
+  {
+    id: 'JB02',
+    file: 'pwa/v2/jobs.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '    } else if (item.op === JobsOp.EditListing) {\n      const target = byId.get(item.fields.targetObjectId);\n      if (!target || target.deleted || target.authorPkHex !== item.authorPkHex) continue;',
+    replacement: '    } else if (item.op === JobsOp.EditListing) {\n      const target = byId.get(item.fields.targetObjectId);\n      if (!target || target.deleted) continue;',
+    description: 'projectJobListings allows another member to edit someone else listing',
+  },
+  {
+    id: 'JB03',
+    file: 'pwa/v2/jobs.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '    } else if (item.op === JobsOp.DeleteListing) {\n      const target = byId.get(item.fields.targetObjectId);\n      if (!target || target.authorPkHex !== item.authorPkHex) continue;',
+    replacement: '    } else if (item.op === JobsOp.DeleteListing) {\n      const target = byId.get(item.fields.targetObjectId);\n      if (!target) continue;',
+    description: 'projectJobListings allows another member to delete someone else listing',
+  },
+  {
+    id: 'JB04',
+    file: 'pwa/v2/jobs.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '    if (raw.availability !== undefined) {\n      throw new Error(\'Roles cannot specify candidate availability\');\n    }',
+    replacement: '    if (false) {}',
+    description: 'parseJobPayload accepts candidate availability on Role listings',
+  },
+
   // --- scripts/mutation-check.mjs ---
   {
     id: 'MC01',

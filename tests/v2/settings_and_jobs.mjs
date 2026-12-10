@@ -1,0 +1,724 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ed25519 } from '@noble/curves/ed25519.js';
+import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
+import {
+  buildMemberStandingGovernancePayload,
+  deriveAdminSigningKeypairs,
+  formatV2InviteUrlsTxt,
+  MemberStandingOp,
+} from '../../pwa/v2/admin.mjs';
+import {
+  AttributionMode,
+  BoardContentKind,
+  BoardOp,
+  BoardRejectReason,
+  deriveBoardContentKey,
+  openAndVerifyBoardItem,
+  openAndVerifyPrivateReply,
+  projectBoardThreads,
+  sealBoardPayload,
+  sealPrivateReply,
+} from '../../pwa/v2/board.mjs';
+import {
+  CommunitySettingsOp,
+  openAndVerifyCommunitySetting,
+  PostingPolicy,
+  projectCommunitySettings,
+  sealCommunitySetting,
+  SettingsRejectReason,
+} from '../../pwa/v2/community_settings.mjs';
+import {
+  Availability,
+  ExperienceBand,
+  filterJobCards,
+  formatRevealPacket,
+  JobCardKind,
+  JobsOp,
+  JobsRejectReason,
+  JobStatus,
+  JobVisibility,
+  openAndVerifyJobListing,
+  openAndVerifyJobReply,
+  parseJobPayload,
+  parseRevealPacket,
+  projectJobListings,
+  sealJobListing,
+  sealJobReply,
+  WorkType,
+} from '../../pwa/v2/jobs.mjs';
+import { listServerMutedPersonas } from '../../pwa/v2/unread.mjs';
+import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
+
+const DEPLOYMENT = 'settings-jobs-test-v2';
+const BOARD_KEY = new Uint8Array(32).fill(0x5a);
+const WRONG_BOARD_KEY = new Uint8Array(32).fill(0x9b);
+
+function makeAdminSetup() {
+  const adminEntropy = new Uint8Array(16).fill(0x11);
+  const adminKeys = deriveAdminSigningKeypairs(adminEntropy, DEPLOYMENT);
+  const adminActor = {
+    index: 0,
+    ed25519: adminKeys.ed25519Seed,
+    mldsa65: adminKeys.mldsa65SecretKey,
+  };
+  const adminSet = {
+    threshold_m: '1',
+    members: [{
+      signing: {
+        ed25519: adminKeys.ed25519PkHex,
+        mldsa65: adminKeys.mldsa65PkHex,
+      },
+    }],
+  };
+  return { adminActor, adminSet, adminKeys };
+}
+
+function makePersonaSetup(seedByte, claimSeq, epoch = 1n, handle = 'alice') {
+  const seed = new Uint8Array(32).fill(seedByte);
+  const pk = ed25519.getPublicKey(seed);
+  const pkHex = bytesToHex(pk).toLowerCase();
+  const kem = xwing.keygen(new Uint8Array(32).fill(seedByte + 0x20));
+  const claims = new Map([
+    [BigInt(claimSeq), { epoch: BigInt(epoch), slot: PersonaSlot.Primary, pk: pkHex }],
+  ]);
+  const resolvedHandles = {
+    owners: new Map([[handle, { personaPk: pk }]]),
+  };
+  return { seed, pk, pkHex, kem, claims, resolvedHandles };
+}
+
+test('community_settings: hybrid Ed25519 + ML-DSA-65 encryption, projection, clear MOTD, and negative guards', async () => {
+  const { adminActor, adminSet } = makeAdminSetup();
+  const protocolState = { adminSet };
+  const objectId1 = '11'.repeat(32);
+  const objectId2 = '22'.repeat(32);
+  const objectId3 = '33'.repeat(32);
+
+  // 1. Seal & open SetCopy
+  const ct1 = await sealCommunitySetting({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: objectId1,
+    op: CommunitySettingsOp.SetCopy,
+    fields: {
+      motd: 'Town hall Thursday 7pm.',
+      guideTitle: 'House rules',
+      guideBody: '## Norms\n\n- Be kind\n- Keep discussions private',
+    },
+    adminActor,
+    updatedAtMs: 1_700_000_000_000,
+    nonce: new Uint8Array(12).fill(1),
+    coins: new Uint8Array(32).fill(2),
+  });
+  const opened1 = await openAndVerifyCommunitySetting({
+    rawItem: { object_id: objectId1, created_at: 100, ciphertext: bytesToHex(ct1) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+  });
+  assert.equal(opened1.ok, true);
+  assert.equal(opened1.item.fields.motd, 'Town hall Thursday 7pm.');
+  assert.equal(opened1.item.fields.guideTitle, 'House rules');
+
+  // 2. Domain separation: cannot decrypt as a board post or job listing
+  const asBoard = await openAndVerifyBoardItem({
+    rawItem: { object_id: objectId1, created_at: 100, ciphertext: bytesToHex(ct1) },
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: { claims: new Map() },
+  });
+  assert.equal(asBoard.ok, false);
+  assert.equal(asBoard.reason, BoardRejectReason.DecryptFailed);
+
+  const asJob = await openAndVerifyJobListing({
+    rawItem: { object_id: objectId1, created_at: 100, ciphertext: bytesToHex(ct1) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: { claims: new Map() },
+  });
+  assert.equal(asJob.ok, false);
+  assert.equal(asJob.reason, JobsRejectReason.DecryptFailed);
+
+  // 3. Cross-objectId AAD transplant MUST fail closed
+  const transplanted = await openAndVerifyCommunitySetting({
+    rawItem: { object_id: 'ff'.repeat(32), created_at: 100, ciphertext: bytesToHex(ct1) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+  });
+  assert.equal(transplanted.ok, false);
+  assert.equal(transplanted.reason, SettingsRejectReason.DecryptFailed);
+
+  // 4. Wrong boardKey MUST fail closed
+  const wrongKey = await openAndVerifyCommunitySetting({
+    rawItem: { object_id: objectId1, created_at: 100, ciphertext: bytesToHex(ct1) },
+    boardKey: WRONG_BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+  });
+  assert.equal(wrongKey.ok, false);
+  assert.equal(wrongKey.reason, SettingsRejectReason.DecryptFailed);
+
+  // 5. Corrupt ONLY Ed25519 half OR ONLY ML-DSA-65 half inside ciphertext -> InvalidAdminSig
+  const contentKey = deriveBoardContentKey(BOARD_KEY, DEPLOYMENT, 1n);
+  const aesKey = await crypto.subtle.importKey('raw', contentKey, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const aad = canonical(['proxeny-settings-aead-v2', DEPLOYMENT, '1', objectId1]);
+  const ptJson = JSON.parse(new TextDecoder().decode(new Uint8Array(
+    await crypto.subtle.decrypt({ name: 'AES-GCM', iv: ct1.slice(0, 12), additionalData: aad }, aesKey, ct1.slice(12)),
+  )));
+
+  // Corrupt Ed25519 half only
+  const badEdEnv = structuredClone(ptJson);
+  badEdEnv.adminSig.ed25519 = (badEdEnv.adminSig.ed25519.startsWith('00') ? 'ff' : '00') + badEdEnv.adminSig.ed25519.slice(2);
+  const badEdCt = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: ct1.slice(0, 12), additionalData: aad },
+    aesKey,
+    utf8ToBytes(JSON.stringify(badEdEnv)),
+  ));
+  const resBadEd = await openAndVerifyCommunitySetting({
+    rawItem: { object_id: objectId1, created_at: 100, ciphertext: bytesToHex(new Uint8Array([...ct1.slice(0, 12), ...badEdCt])) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+  });
+  assert.equal(resBadEd.ok, false);
+  assert.equal(resBadEd.reason, SettingsRejectReason.InvalidAdminSig);
+
+  // Corrupt ML-DSA-65 half only
+  const badPqEnv = structuredClone(ptJson);
+  badPqEnv.adminSig.mldsa65 = (badPqEnv.adminSig.mldsa65.startsWith('00') ? 'ff' : '00') + badPqEnv.adminSig.mldsa65.slice(2);
+  const badPqCt = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: ct1.slice(0, 12), additionalData: aad },
+    aesKey,
+    utf8ToBytes(JSON.stringify(badPqEnv)),
+  ));
+  const resBadPq = await openAndVerifyCommunitySetting({
+    rawItem: { object_id: objectId1, created_at: 100, ciphertext: bytesToHex(new Uint8Array([...ct1.slice(0, 12), ...badPqCt])) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+  });
+  assert.equal(resBadPq.ok, false);
+  assert.equal(resBadPq.reason, SettingsRejectReason.InvalidAdminSig);
+
+  // Tamper with signed fields while preserving original adminSig -> InvalidAdminSig
+  const tamperedFieldsEnv = structuredClone(ptJson);
+  tamperedFieldsEnv.fields.motd = 'Forged MOTD by non-admin member!';
+  const tamperedFieldsCt = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: ct1.slice(0, 12), additionalData: aad },
+    aesKey,
+    utf8ToBytes(JSON.stringify(tamperedFieldsEnv)),
+  ));
+  const resTamperedFields = await openAndVerifyCommunitySetting({
+    rawItem: { object_id: objectId1, created_at: 100, ciphertext: bytesToHex(new Uint8Array([...ct1.slice(0, 12), ...tamperedFieldsCt])) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+  });
+  assert.equal(resTamperedFields.ok, false);
+  assert.equal(resTamperedFields.reason, SettingsRejectReason.InvalidAdminSig);
+
+  // 6. Unknown admin signerIndex -> UnknownAdminSigner
+  const resUnknownAdmin = await openAndVerifyCommunitySetting({
+    rawItem: { object_id: objectId1, created_at: 100, ciphertext: bytesToHex(ct1) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: { adminSet: { threshold_m: '1', members: [] } },
+  });
+  assert.equal(resUnknownAdmin.ok, false);
+  assert.equal(resUnknownAdmin.reason, SettingsRejectReason.UnknownAdminSigner);
+
+  // 7. Seal SetPostingPolicy + explicit clear-MOTD in epoch 2 -> projects cleanly across epochs
+  const ct2 = await sealCommunitySetting({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: objectId2,
+    op: CommunitySettingsOp.SetPostingPolicy,
+    fields: { postingPolicy: PostingPolicy.AllowAnonymous },
+    adminActor,
+    updatedAtMs: 1_700_000_001_000,
+    nonce: new Uint8Array(12).fill(3),
+    coins: new Uint8Array(32).fill(4),
+  });
+  const opened2 = await openAndVerifyCommunitySetting({
+    rawItem: { object_id: objectId2, created_at: 105, ciphertext: bytesToHex(ct2) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+  });
+  assert.equal(opened2.ok, true);
+
+  const ct3 = await sealCommunitySetting({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 2n,
+    objectId: objectId3,
+    op: CommunitySettingsOp.SetCopy,
+    fields: { motd: '', guideTitle: 'Updated Guide', guideBody: 'New body' },
+    adminActor,
+    updatedAtMs: 1_700_000_002_000,
+    nonce: new Uint8Array(12).fill(5),
+    coins: new Uint8Array(32).fill(6),
+  });
+  const opened3 = await openAndVerifyCommunitySetting({
+    rawItem: { object_id: objectId3, created_at: 50, ciphertext: bytesToHex(ct3) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 2n,
+    protocolState,
+  });
+  assert.equal(opened3.ok, true);
+
+  const projected = projectCommunitySettings({
+    items: [opened3.item, opened1.item, opened2.item],
+    config: { motd: 'Static fallback MOTD', member_guide: 'Static fallback guide' },
+  });
+  assert.equal(projected.motd, '', 'Dynamic empty MOTD in epoch 2 clears static config.motd');
+  assert.equal(projected.guideTitle, 'Updated Guide');
+  assert.equal(projected.guideBody, 'New body');
+  assert.equal(projected.postingPolicy, PostingPolicy.AllowAnonymous);
+
+  // 8. Input validation guards
+  await assert.rejects(
+    () => sealCommunitySetting({
+      boardKey: BOARD_KEY,
+      deploymentId: DEPLOYMENT,
+      epoch: 1n,
+      objectId: objectId1,
+      op: CommunitySettingsOp.SetCopy,
+      fields: { motd: 'bad\x00motd', guideTitle: 'ok', guideBody: '' },
+      adminActor,
+      updatedAtMs: 1_700_000_000_000,
+    }),
+    /control characters/u,
+  );
+  await assert.rejects(
+    () => sealCommunitySetting({
+      boardKey: BOARD_KEY,
+      deploymentId: DEPLOYMENT,
+      epoch: 1n,
+      objectId: objectId1,
+      op: CommunitySettingsOp.SetPostingPolicy,
+      fields: { postingPolicy: 'wide_open' },
+      adminActor,
+      updatedAtMs: 1_700_000_000_000,
+    }),
+    /Invalid posting policy/u,
+  );
+});
+
+test('jobs: schema guards, listing auth, X-Wing replies, reveal packets, filters, and domain separation', async () => {
+  const alice = makePersonaSetup(0x31, 10n, 1n, 'alice');
+  const bob = makePersonaSetup(0x41, 11n, 1n, 'bob');
+  const claims = new Map([...alice.claims, ...bob.claims]);
+  const protocolState = { claims };
+  const resolvedHandles = {
+    owners: new Map([...alice.resolvedHandles.owners, ...bob.resolvedHandles.owners]),
+  };
+
+  // Schema negative guards
+  assert.throws(() => parseJobPayload({
+    v: 1,
+    kind: JobCardKind.Role,
+    track: 'Policy',
+    experience: ExperienceBand.Senior,
+    work_type: WorkType.FullTime,
+    location: 'DC',
+    skills: 'policy',
+    availability: Availability.Active,
+  }), /Roles cannot specify candidate availability/u);
+
+  assert.throws(() => parseJobPayload({
+    v: 1,
+    kind: JobCardKind.Talent,
+    track: 'Legal',
+    experience: ExperienceBand.Mid,
+    work_type: WorkType.Contract,
+    location: 'Remote',
+    skills: 'litigation',
+    availability: Availability.Open,
+    compensation: '$200k',
+  }), /Talent cards cannot set compensation/u);
+
+  assert.throws(() => parseJobPayload({
+    v: 1,
+    kind: JobCardKind.Role,
+    track: 'Policy',
+    experience: ExperienceBand.Mid,
+    work_type: WorkType.FullTime,
+    location: 'DC',
+    skills: 'policy',
+    status: JobStatus.Paused,
+  }), /Invalid role status/u);
+
+  // Reveal packet round-trip
+  const packet = formatRevealPacket({ name: 'Bob Builder', contact: 'bob@example.org', resume: '10 yrs data' });
+  const parsedPacket = parseRevealPacket(packet);
+  assert.equal(parsedPacket.structured, true);
+  assert.equal(parsedPacket.name, 'Bob Builder');
+  assert.equal(parsedPacket.contact, 'bob@example.org');
+  assert.equal(parsedPacket.resume, '10 yrs data');
+
+  // Create Role listing by Alice
+  const roleId = 'aa'.repeat(32);
+  const roleCt = await sealJobListing({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: roleId,
+    op: JobsOp.CreateListing,
+    fields: {
+      title: 'Senior Counsel',
+      body: 'Lead policy counsel role.',
+      job: {
+        v: 1,
+        kind: JobCardKind.Role,
+        track: 'Legal',
+        experience: ExperienceBand.Senior,
+        work_type: WorkType.FullTime,
+        location: 'Washington, DC',
+        skills: 'legal, oversight, drafting',
+        status: JobStatus.Open,
+        compensation: '$150k',
+      },
+    },
+    authorClaimSeq: '10',
+    personaSeed: alice.seed,
+    nonce: new Uint8Array(12).fill(7),
+  });
+
+  const openedRole = await openAndVerifyJobListing({
+    rawItem: { object_id: roleId, created_at: 200, ciphertext: bytesToHex(roleCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedRole.ok, true);
+  assert.equal(openedRole.item.authorHandle, 'alice');
+
+  // Cross-objectId transplant MUST fail closed
+  const badRoleAad = await openAndVerifyJobListing({
+    rawItem: { object_id: 'bb'.repeat(32), created_at: 200, ciphertext: bytesToHex(roleCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(badRoleAad.ok, false);
+  assert.equal(badRoleAad.reason, JobsRejectReason.DecryptFailed);
+
+  // Wrong-epoch claim MUST fail closed
+  const wrongEpochRole = await openAndVerifyJobListing({
+    rawItem: { object_id: roleId, created_at: 200, ciphertext: bytesToHex(roleCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 2n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(wrongEpochRole.ok, false);
+
+  // Forged signature MUST fail closed -> InvalidAuthorSig
+  const forgedRoleCt = await sealJobListing({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: roleId,
+    op: JobsOp.CreateListing,
+    fields: openedRole.item.fields,
+    authorClaimSeq: '10',
+    personaSeed: bob.seed, // Bob tries to impersonate Alice's claimSeq 10!
+    nonce: new Uint8Array(12).fill(8),
+  });
+  const forgedRes = await openAndVerifyJobListing({
+    rawItem: { object_id: roleId, created_at: 201, ciphertext: bytesToHex(forgedRoleCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(forgedRes.ok, false);
+  assert.equal(forgedRes.reason, JobsRejectReason.InvalidAuthorSig);
+
+  // Bob attempts to edit & delete Alice's listing -> MUST be ignored by projection
+  const bobEditId = 'cc'.repeat(32);
+  const bobEditCt = await sealJobListing({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: bobEditId,
+    op: JobsOp.EditListing,
+    fields: {
+      targetObjectId: roleId,
+      title: 'Hijacked Title',
+      body: 'Hijacked',
+      job: { ...openedRole.item.fields.job, status: JobStatus.Filled },
+    },
+    authorClaimSeq: '11',
+    personaSeed: bob.seed,
+  });
+  const bobEdit = await openAndVerifyJobListing({
+    rawItem: { object_id: bobEditId, created_at: 210, ciphertext: bytesToHex(bobEditCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(bobEdit.ok, true);
+
+  const bobDelId = 'dd'.repeat(32);
+  const bobDelCt = await sealJobListing({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: bobDelId,
+    op: JobsOp.DeleteListing,
+    fields: { targetObjectId: roleId },
+    authorClaimSeq: '11',
+    personaSeed: bob.seed,
+  });
+  const bobDel = await openAndVerifyJobListing({
+    rawItem: { object_id: bobDelId, created_at: 215, ciphertext: bytesToHex(bobDelCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(bobDel.ok, true);
+
+  const projected = projectJobListings({ items: [openedRole.item, bobEdit.item, bobDel.item] });
+  assert.equal(projected.length, 1);
+  assert.equal(projected[0].title, 'Senior Counsel', 'Non-author edit/delete must be rejected');
+
+  // Filtering
+  assert.equal(filterJobCards(projected, { kind: JobCardKind.Role, track: 'Legal', query: 'oversight' }).length, 1);
+  assert.equal(filterJobCards(projected, { kind: JobCardKind.Role, track: 'Comms' }).length, 0);
+  assert.equal(filterJobCards(projected, { kind: JobCardKind.Talent }).length, 0);
+
+  // Alice marks role filled -> excluded by ActiveOnly, shown by IncludeClosed
+  const aliceEditId = 'ee'.repeat(32);
+  const aliceEditCt = await sealJobListing({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: aliceEditId,
+    op: JobsOp.EditListing,
+    fields: {
+      targetObjectId: roleId,
+      title: 'Senior Counsel (Filled)',
+      body: 'Role filled.',
+      job: { ...openedRole.item.fields.job, status: JobStatus.Filled },
+    },
+    authorClaimSeq: '10',
+    personaSeed: alice.seed,
+  });
+  const aliceEdit = await openAndVerifyJobListing({
+    rawItem: { object_id: aliceEditId, created_at: 220, ciphertext: bytesToHex(aliceEditCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  const projectedFilled = projectJobListings({ items: [openedRole.item, aliceEdit.item] });
+  assert.equal(filterJobCards(projectedFilled, { kind: JobCardKind.Role, visibility: JobVisibility.ActiveOnly }).length, 0);
+  assert.equal(filterJobCards(projectedFilled, { kind: JobCardKind.Role, visibility: JobVisibility.IncludeClosed }).length, 1);
+
+  // X-Wing Job Reply from Bob to Alice + negative guards + domain separation from Board private reply
+  const replyId = 'ab'.repeat(32);
+  const replyCt = await sealJobReply({
+    recipientKemPub: alice.kem.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: replyId,
+    listingObjectId: roleId,
+    body: 'Very interested in this counsel role!',
+    reveal: packet,
+    attribution: 'anonymous',
+    senderClaimSeq: '11',
+    personaSeed: bob.seed,
+    nonce: new Uint8Array(12).fill(9),
+  });
+  const openedReply = await openAndVerifyJobReply({
+    rawItem: { object_id: replyId, target_hash: roleId, created_at: 230, ciphertext: bytesToHex(replyCt) },
+    recipientSecretKey: alice.kem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedReply.ok, true);
+  assert.equal(openedReply.reply.attribution, 'anonymous');
+  assert.equal(openedReply.reply.parsedReveal.contact, 'bob@example.org');
+
+  // Wrong recipient key -> DecryptFailed
+  const wrongRecipient = await openAndVerifyJobReply({
+    rawItem: { object_id: replyId, target_hash: roleId, created_at: 230, ciphertext: bytesToHex(replyCt) },
+    recipientSecretKey: bob.kem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(wrongRecipient.ok, false);
+  assert.equal(wrongRecipient.reason, JobsRejectReason.DecryptFailed);
+
+  // Domain separation: job reply MUST NOT open as board private reply
+  const asBoardReply = await openAndVerifyPrivateReply({
+    rawItem: { object_id: replyId, target_hash: roleId, created_at: 230, ciphertext: bytesToHex(replyCt) },
+    recipientSecretKey: alice.kem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(asBoardReply.ok, false);
+  assert.equal(asBoardReply.reason, BoardRejectReason.DecryptFailed);
+});
+
+test('board anonymous attribution, listServerMutedPersonas, and MemberStanding governance payload guards', async () => {
+  const alice = makePersonaSetup(0x51, 20n, 1n, 'alice');
+  const bob = makePersonaSetup(0x61, 21n, 1n, 'bob');
+  const claims = new Map([...alice.claims, ...bob.claims]);
+  const protocolState = { claims };
+  const resolvedHandles = {
+    owners: new Map([...alice.resolvedHandles.owners, ...bob.resolvedHandles.owners]),
+  };
+
+  // Anonymous board post round-trip
+  const postId = '44'.repeat(32);
+  const postCt = await sealBoardPayload({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    kind: BoardContentKind.Board,
+    objectId: postId,
+    op: BoardOp.CreatePost,
+    fields: { subject: 'Quiet feedback', category: 'General', body: 'Anonymous body', attribution: AttributionMode.Anonymous },
+    authorClaimSeq: '20',
+    personaSeed: alice.seed,
+  });
+  const openedPost = await openAndVerifyBoardItem({
+    rawItem: { object_id: postId, created_at: 300, ciphertext: bytesToHex(postCt) },
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedPost.ok, true);
+  const threads = projectBoardThreads({ postItems: [openedPost.item], commentItems: [] });
+  assert.equal(threads[0].attribution, AttributionMode.Anonymous);
+
+  // Anonymous private reply round-trip
+  const prId = '55'.repeat(32);
+  const prCt = await sealPrivateReply({
+    recipientKemPub: alice.kem.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: prId,
+    postObjectId: postId,
+    body: 'Quiet reply',
+    attribution: AttributionMode.Anonymous,
+    senderClaimSeq: '21',
+    personaSeed: bob.seed,
+  });
+  const openedPr = await openAndVerifyPrivateReply({
+    rawItem: { object_id: prId, target_hash: postId, created_at: 310, ciphertext: bytesToHex(prCt) },
+    recipientSecretKey: alice.kem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedPr.ok, true);
+  assert.equal(openedPr.reply.attribution, AttributionMode.Anonymous);
+
+  // listServerMutedPersonas replays MutePersona / UnmutePersona in ascending log_seq order
+  const mutedList = listServerMutedPersonas({
+    protocolState: {
+      claims,
+      moderationLog: new Map([
+        [3n, { kind: 'UnmutePersona', epoch: '1', target_persona_pk: alice.pkHex, target_claim_log_seq: '20', reason: 'ok' }],
+        [1n, { kind: 'MutePersona', epoch: '1', target_persona_pk: alice.pkHex, target_claim_log_seq: '20', reason: 'spam' }],
+        [2n, { kind: 'MutePersona', epoch: '1', target_persona_pk: bob.pkHex, target_claim_log_seq: '21', reason: 'off-topic' }],
+      ]),
+    },
+    resolvedHandles,
+    epoch: 1n,
+  });
+  assert.equal(mutedList.length, 1);
+  assert.equal(mutedList[0].personaPkHex, bob.pkHex);
+  assert.equal(mutedList[0].handle, 'bob');
+  assert.equal(mutedList[0].reason, 'off-topic');
+
+  // MemberStanding governance payload builder + negative guards
+  const revoke = buildMemberStandingGovernancePayload({
+    directoryId: '123456789',
+    effectiveEpoch: 2n,
+    op: MemberStandingOp.Revoke,
+    reason: 'left community',
+  });
+  assert.deepEqual(revoke, {
+    kind: 'RevokeMember',
+    target_directory_id_hash: '123456789',
+    effective_epoch: '2',
+    reason: 'left community',
+  });
+  const restore = buildMemberStandingGovernancePayload({
+    directoryId: '123456789',
+    effectiveEpoch: 2n,
+    op: MemberStandingOp.Restore,
+  });
+  assert.equal(restore.kind, 'UnrevokeMember');
+
+  assert.throws(() => buildMemberStandingGovernancePayload({
+    directoryId: '0',
+    effectiveEpoch: 2n,
+    op: MemberStandingOp.Revoke,
+  }), /positive canonical decimal/u);
+  assert.throws(() => buildMemberStandingGovernancePayload({
+    directoryId: '123',
+    effectiveEpoch: 0n,
+    op: MemberStandingOp.Revoke,
+  }), /positive integer/u);
+  assert.throws(() => buildMemberStandingGovernancePayload({
+    directoryId: '123',
+    effectiveEpoch: 2n,
+    op: 'invalid_op',
+  }), /Unknown MemberStandingOp/u);
+  assert.throws(() => buildMemberStandingGovernancePayload({
+    directoryId: '123',
+    effectiveEpoch: 2n,
+    op: MemberStandingOp.Revoke,
+    reason: 'bad\nreason',
+  }), /Invalid governance reason/u);
+
+  // formatV2InviteUrlsTxt
+  assert.equal(
+    formatV2InviteUrlsTxt([{ url: 'https://c.example/#invite=a' }, { url: 'https://c.example/#invite=b' }]),
+    'https://c.example/#invite=a\nhttps://c.example/#invite=b\n',
+  );
+});
