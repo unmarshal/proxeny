@@ -104,36 +104,56 @@ export function mountPollsController({
     errorMessage = null;
     render();
     try {
-      const ep = BigInt(ctx.targetEpoch);
-      const boardKey = hexToBytes(ctx.boardKeyHex);
+      const liveEp = BigInt(ctx.targetEpoch);
+      const liveKey = hexToBytes(ctx.boardKeyHex);
       const credential = makeReadToken(ctx);
-      const rawPolls = await ctx.session.readAllContent({ epoch: ep, kind: 'polls', credential });
+      let epochKeyPairs = [[liveEp, liveKey]];
+      try {
+        if (typeof ctx.protocolState?.unwrapBackchainKeys === 'function') {
+          const unwrapped = ctx.protocolState.unwrapBackchainKeys(liveEp, liveKey);
+          if (unwrapped instanceof Map && unwrapped.size > 0) {
+            epochKeyPairs = [...unwrapped.entries()].sort((a, b) => (b[0] > a[0] ? 1 : (b[0] < a[0] ? -1 : 0)));
+          }
+        }
+      } catch {
+        // Fall back to current term key only.
+      }
+
       const sealedMap = ctx.protocolState?.sealedPolls instanceof Map ? ctx.protocolState.sealedPolls : new Map();
       const verified = [];
-      for (const rawItem of rawPolls) {
-        const opened = await openAndVerifyPollItem({
-          rawItem,
-          boardKey,
-          deploymentId: ctx.config.deploymentId,
-          epoch: ep,
-          protocolState: ctx.protocolState,
-          resolvedHandles: ctx.resolvedHandles,
-        });
-        if (!opened.ok) continue;
-        const poll = opened.poll;
-        const sealedEntry = sealedMap.get(poll.pollId) ?? null;
-        let tally = null;
-        if (sealedEntry) {
-          const votes = Array.isArray(sealedEntry) ? sealedEntry : (sealedEntry.votes ?? []);
-          tally = await tallySealedPoll({
-            poll,
-            sealedVotes: votes,
+      for (const [ep, boardKey] of epochKeyPairs) {
+        const rawPolls = await ctx.session.readAllContent({ epoch: ep, kind: 'polls', credential }).catch(() => []);
+        for (const rawItem of rawPolls) {
+          const opened = await openAndVerifyPollItem({
+            rawItem,
             boardKey,
             deploymentId: ctx.config.deploymentId,
             epoch: ep,
+            protocolState: ctx.protocolState,
+            resolvedHandles: ctx.resolvedHandles,
+          });
+          if (!opened.ok) continue;
+          const poll = opened.poll;
+          const sealedEntry = sealedMap.get(poll.pollId) ?? null;
+          let tally = null;
+          if (sealedEntry) {
+            const votes = Array.isArray(sealedEntry) ? sealedEntry : (sealedEntry.votes ?? []);
+            tally = await tallySealedPoll({
+              poll,
+              sealedVotes: votes,
+              boardKey,
+              deploymentId: ctx.config.deploymentId,
+              epoch: ep,
+            });
+          }
+          verified.push({
+            ...poll,
+            epoch: String(ep),
+            isArchivedTerm: ep !== liveEp,
+            sealed: Boolean(sealedEntry),
+            tally,
           });
         }
-        verified.push({ ...poll, sealed: Boolean(sealedEntry), tally });
       }
       polls = verified.sort((a, b) => (b.createdAt - a.createdAt) || b.pollId.localeCompare(a.pollId));
       loadedKey = cacheKey;
@@ -185,7 +205,7 @@ export function mountPollsController({
       el('h3', { textContent: poll.question }),
       el('p', {
         className: 'hint',
-        textContent: `By ${formatAuthorLabel(poll)} · ${poll.sealed ? `Closed · ${poll.tally?.totalValid ?? 0} verified votes` : 'Open for anonymous voting'}`,
+        textContent: `Term ${poll.epoch} · By ${formatAuthorLabel(poll)} · ${poll.sealed ? `Closed · ${poll.tally?.totalValid ?? 0} verified votes` : (poll.isArchivedTerm ? 'Closed (archive)' : 'Open for anonymous voting')}`,
       }),
     ];
 
@@ -206,6 +226,11 @@ export function mountPollsController({
         ]);
       }));
       bodyNodes.push(list);
+    } else if (poll.isArchivedTerm) {
+      bodyNodes.push(el('p', {
+        className: 'hint',
+        textContent: 'Voting closed when this term ended.',
+      }));
     } else if (votedChoice !== null) {
       bodyNodes.push(el('div', { className: 'stack' }, [
         el('p', {

@@ -65,17 +65,25 @@ function listActivePeers({ resolvedHandles, protocolState, targetEpoch, viewerPk
     return peers;
   }
   const ep = BigInt(targetEpoch);
+  // Map active slot-0 claims in targetEpoch by persona_pk so handles registered in earlier terms
+  // resolve to the member's live targetEpoch claimSeq and fresh epoch KEM public key.
+  const liveClaimByPk = new Map();
+  for (const [seq, claim] of protocolState.claims.entries()) {
+    if (BigInt(claim.epoch) === ep && Number(claim.slot) === 0 && typeof claim.pk === 'string' && claim.kemPubE) {
+      liveClaimByPk.set(claim.pk.toLowerCase(), { claimSeq: String(seq), kemPubE: claim.kemPubE });
+    }
+  }
   for (const [handle, owner] of resolvedHandles.owners.entries()) {
     if (owner.status !== 'active') continue;
     const pkHex = owner?.personaPk instanceof Uint8Array ? bytesToHex(owner.personaPk).toLowerCase() : '';
     if (!pkHex || pkHex === viewerPkHex) continue;
-    const claim = protocolState.claims.get(BigInt(owner.ownerClaimSeq));
-    if (!claim || BigInt(claim.epoch) !== ep || !claim.kemPubE) continue;
+    const liveClaim = liveClaimByPk.get(pkHex);
+    if (!liveClaim) continue;
     peers.push({
       handle,
       pkHex,
-      claimSeq: String(owner.ownerClaimSeq),
-      kemPubE: claim.kemPubE,
+      claimSeq: liveClaim.claimSeq,
+      kemPubE: liveClaim.kemPubE,
     });
   }
   peers.sort((a, b) => a.handle.localeCompare(b.handle));
@@ -183,25 +191,37 @@ export function mountMessagesController({
     errorMessage = null;
     render();
     try {
-      const ep = BigInt(ctx.targetEpoch);
+      const liveEp = BigInt(ctx.targetEpoch);
+      const liveKey = hexToBytes(ctx.boardKeyHex);
       const credential = makeReadToken(ctx);
-      const rawItems = await ctx.session.readAllContent({ epoch: ep, kind: 'mailbox', credential });
-      const viewerKem = deriveEpochKemKeypair(
-        hexToBytes(ctx.vaultRecord.entropyHex),
-        ctx.config.deploymentId,
-        ep,
-      );
+      let epochList = [liveEp];
+      try {
+        if (typeof ctx.protocolState?.unwrapBackchainKeys === 'function') {
+          const unwrapped = ctx.protocolState.unwrapBackchainKeys(liveEp, liveKey);
+          if (unwrapped instanceof Map && unwrapped.size > 0) {
+            epochList = [...unwrapped.keys()].sort((a, b) => (a > b ? 1 : (a < b ? -1 : 0)));
+          }
+        }
+      } catch {
+        // Fall back to current term only.
+      }
+      const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
       const openedItems = [];
-      for (const rawItem of rawItems) {
-        const opened = await openAndVerifyDirectMessage({
-          rawItem,
-          viewerKemSecretKey: viewerKem.secretKey,
-          deploymentId: ctx.config.deploymentId,
-          epoch: ep,
-          protocolState: ctx.protocolState,
-          resolvedHandles: ctx.resolvedHandles,
-        });
-        if (opened.ok) openedItems.push(opened.item);
+      for (const ep of epochList) {
+        const rawItems = await ctx.session.readAllContent({ epoch: ep, kind: 'mailbox', credential }).catch(() => []);
+        if (rawItems.length === 0) continue;
+        const viewerKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep);
+        for (const rawItem of rawItems) {
+          const opened = await openAndVerifyDirectMessage({
+            rawItem,
+            viewerKemSecretKey: viewerKem.secretKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: ep,
+            protocolState: ctx.protocolState,
+            resolvedHandles: ctx.resolvedHandles,
+          });
+          if (opened.ok) openedItems.push(opened.item);
+        }
       }
       verifiedItems = openedItems;
       loadedKey = cacheKey;

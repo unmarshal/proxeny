@@ -67,12 +67,12 @@ test('vault mnemonic generation, strict parsing, deterministic member identity, 
     /Invalid 12-word BIP-39/,
   );
 
-  const id1 = deriveMemberIdentity({ entropy: fixedEntropy, deploymentId: d, epoch: e });
-  const id2 = deriveMemberIdentity({ entropy: fixedEntropy, deploymentId: d, epoch: e });
+  const id1 = deriveMemberIdentity({ entropy: fixedEntropy, deploymentId: d, epoch: e, initialEpoch: 1n });
+  const id2 = deriveMemberIdentity({ entropy: fixedEntropy, deploymentId: d, epoch: e + 1n, initialEpoch: 1n });
   assert.equal(id1.directoryId, id2.directoryId);
-  assert.equal(id1.epochCommitment, id2.epochCommitment);
-  assert.equal(id1.personaPk0Hex, id2.personaPk0Hex);
-  assert.deepEqual(id1.personaSeed0, v.derivePersonaSeed(fixedEntropy, d, e, 0));
+  assert.notEqual(id1.epochCommitment, id2.epochCommitment, 'Epoch commitment rotates every term');
+  assert.equal(id1.personaPk0Hex, id2.personaPk0Hex, 'Persistent slot-0 persona_pk stays stable across terms');
+  assert.deepEqual(id1.personaSeed0, v.derivePersonaSeed(fixedEntropy, d, 1n, 0));
 
   const validBundle = {
     code: 'ab'.repeat(16),
@@ -496,6 +496,38 @@ test('deriveOnboardingView projects all 10 onboarding and restore steps purely f
   });
   assert.equal(joinBlockedView.step, OnboardingStep.ReadyToJoinEpoch);
   assert.equal(joinBlockedView.rolloverSeparationBlocked, true);
+
+  // 12. Persistent handle across Term 1 -> Term 2 rollover: PersonaName published in Term 1
+  // automatically satisfies standing in Term 2 with the same persistent personaPk0Hex!
+  const term2Epoch = e + 1n;
+  const term2Id = deriveMemberIdentity({ entropy, deploymentId: d, epoch: term2Epoch, initialEpoch: 1n });
+  assert.equal(term2Id.personaPk0Hex, identity.personaPk0Hex);
+  const term2Claims = new Map([
+    [10n, { epoch: e, slot: 0, pk: identity.personaPk0Hex }],
+    [90n, { epoch: term2Epoch, slot: 0, pk: identity.personaPk0Hex }],
+  ]);
+  const term2Names = new Map([
+    [11n, { claimSeq: 10n, epoch: e, digest: 'bb'.repeat(32) }],
+  ]);
+  const term2State = {
+    liveEpoch: term2Epoch,
+    latestEpoch: term2Epoch,
+    admissionRoster: () => [term2Id.directoryId],
+    epochRecord: () => ({ enrollmentMembers: [term2Id.epochCommitment] }),
+    claims: term2Claims,
+    names: term2Names,
+  };
+  const term2Ready = deriveOnboardingView({
+    deploymentId: d,
+    initialEpoch: 1n,
+    vault: { ...baseVault, boardKeys: { [String(term2Epoch)]: '55'.repeat(32) }, handle: null },
+    protocolState: term2State,
+    progress: emptyRolloverProgress(),
+    sessionPosture: readyPosture,
+    resolvedHandles: resolvedOwned,
+  });
+  assert.equal(term2Ready.step, OnboardingStep.EnrolledReady, 'Re-enrolled member must keep original handle without re-naming');
+  assert.equal(term2Ready.handle, 'alice');
 });
 
 test('verified blob cache rejects tampered cached bytes and createDefaultBlobCredential skips PoW for cached blobs or boardKey read-tokens', async () => {

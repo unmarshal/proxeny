@@ -682,6 +682,7 @@ export function mountOnboardingController({
 
     const view = deriveOnboardingView({
       deploymentId: config?.deploymentId ?? '',
+      initialEpoch: BigInt(config?.genesis?.initial_epoch ?? 1),
       vault: vaultRecord,
       protocolState,
       progress,
@@ -1551,6 +1552,7 @@ export function mountOnboardingController({
                   epoch: BigInt(view.targetEpoch),
                   slot: 0,
                   entropy,
+                  personaSeed: view.identity.personaSeed0,
                 });
                 await runtime.sync();
               }),
@@ -1652,7 +1654,10 @@ export function mountOnboardingController({
                       epoch: BigInt(view.targetEpoch),
                       slot: 0,
                       entropy,
-                      modeOverride: RolloverMode.Day1Onboarding,
+                      personaSeed: view.identity.personaSeed0,
+                      ...(view.targetEpoch === String(config?.genesis?.initial_epoch ?? 1)
+                        ? { modeOverride: RolloverMode.Day1Onboarding }
+                        : {}),
                     });
                     await runtime.sync();
                   }),
@@ -1796,6 +1801,7 @@ export function mountOnboardingController({
                     epoch: ep,
                     slot: 0,
                     entropy,
+                    personaSeed: view.identity.personaSeed0,
                     ...(isInitialEpoch ? { modeOverride: RolloverMode.Day1Onboarding } : {}),
                   });
                   claimSeq = claimed.claimSeq;

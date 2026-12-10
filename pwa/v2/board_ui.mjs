@@ -108,10 +108,25 @@ export function mountBoardController({
   // Active inline action: { kind: 'reply_post' | 'reply_comment' | 'edit_post' | 'edit_comment' | 'private_reply', postId, targetId? }
   let activeInline = null;
   let openHandleMenuKey = null;
-  let postItems = [];
-  let commentItems = [];
+  let epochBatches = [];
   let privateReplies = [];
   let loadedEpochKey = null;
+
+  function resolveEpochBoardKeys(ctx) {
+    const ep = BigInt(ctx.targetEpoch);
+    const liveKey = hexToBytes(ctx.boardKeyHex);
+    try {
+      if (typeof ctx.protocolState?.unwrapBackchainKeys === 'function') {
+        const unwrapped = ctx.protocolState.unwrapBackchainKeys(ep, liveKey);
+        if (unwrapped instanceof Map && unwrapped.size > 0) {
+          return [...unwrapped.entries()].sort((a, b) => (b[0] > a[0] ? 1 : (b[0] < a[0] ? -1 : 0)));
+        }
+      }
+    } catch {
+      // Fall back to current term key only.
+    }
+    return [[ep, liveKey]];
+  }
 
   function makeReadToken(ctx) {
     const token = deriveReadToken(hexToBytes(ctx.boardKeyHex), ctx.config.deploymentId, BigInt(ctx.targetEpoch));
@@ -143,8 +158,7 @@ export function mountBoardController({
   async function fetchBoardData({ force = false } = {}) {
     const ctx = getContext();
     if (!ctx?.session || !ctx?.config || !ctx?.boardKeyHex || !ctx?.targetEpoch || !ctx?.vaultRecord) {
-      postItems = [];
-      commentItems = [];
+      epochBatches = [];
       privateReplies = [];
       loadedEpochKey = null;
       updateBoardBadge();
@@ -160,74 +174,80 @@ export function mountBoardController({
     errorMessage = null;
     render();
     try {
-      const ep = BigInt(ctx.targetEpoch);
-      const boardKey = hexToBytes(ctx.boardKeyHex);
+      const liveEp = BigInt(ctx.targetEpoch);
       const credential = makeReadToken(ctx);
-      const [rawPosts, rawComments, rawResponses] = await Promise.all([
-        ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }),
-        ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Comments, credential }),
-        ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Responses, credential }).catch(() => []),
-      ]);
+      const epochKeyPairs = resolveEpochBoardKeys(ctx);
+      const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
+      const nextBatches = [];
+      const allResponses = [];
 
-      const verifiedPosts = [];
-      for (const rawItem of rawPosts) {
-        const opened = await openAndVerifyBoardItem({
-          rawItem,
-          kind: BoardContentKind.Board,
-          boardKey,
-          deploymentId: ctx.config.deploymentId,
-          epoch: ep,
-          protocolState: ctx.protocolState,
-          resolvedHandles: ctx.resolvedHandles,
-        });
-        if (opened.ok) verifiedPosts.push(opened.item);
-      }
+      for (const [ep, boardKey] of epochKeyPairs) {
+        const [rawPosts, rawComments, rawResponses] = await Promise.all([
+          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }).catch(() => []),
+          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Comments, credential }).catch(() => []),
+          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Responses, credential }).catch(() => []),
+        ]);
 
-      const verifiedComments = [];
-      for (const rawItem of rawComments) {
-        const opened = await openAndVerifyBoardItem({
-          rawItem,
-          kind: BoardContentKind.Comments,
-          boardKey,
-          deploymentId: ctx.config.deploymentId,
-          epoch: ep,
-          protocolState: ctx.protocolState,
-          resolvedHandles: ctx.resolvedHandles,
-        });
-        if (opened.ok) verifiedComments.push(opened.item);
-      }
-
-      // Decrypt any X-Wing private replies addressed to our own posts.
-      const ownPostIds = new Set(
-        verifiedPosts
-          .filter(p => p.op === BoardOp.CreatePost && p.authorPkHex === ctx.identity?.personaPk0Hex)
-          .map(p => p.objectId),
-      );
-      const verifiedResponses = [];
-      if (ownPostIds.size > 0 && rawResponses.length > 0) {
-        const kemKeypair = deriveEpochKemKeypair(
-          hexToBytes(ctx.vaultRecord.entropyHex),
-          ctx.config.deploymentId,
-          ep,
-        );
-        for (const rawResp of rawResponses) {
-          const targetId = typeof rawResp?.target_hash === 'string' ? rawResp.target_hash.toLowerCase() : '';
-          if (!ownPostIds.has(targetId)) continue;
-          const opened = await openAndVerifyPrivateReply({
-            rawItem: rawResp,
-            recipientSecretKey: kemKeypair.secretKey,
+        const verifiedPosts = [];
+        for (const rawItem of rawPosts) {
+          const opened = await openAndVerifyBoardItem({
+            rawItem,
+            kind: BoardContentKind.Board,
+            boardKey,
             deploymentId: ctx.config.deploymentId,
             epoch: ep,
             protocolState: ctx.protocolState,
             resolvedHandles: ctx.resolvedHandles,
           });
-          if (opened.ok) verifiedResponses.push(opened.reply);
+          if (opened.ok) verifiedPosts.push(opened.item);
+        }
+
+        const verifiedComments = [];
+        for (const rawItem of rawComments) {
+          const opened = await openAndVerifyBoardItem({
+            rawItem,
+            kind: BoardContentKind.Comments,
+            boardKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: ep,
+            protocolState: ctx.protocolState,
+            resolvedHandles: ctx.resolvedHandles,
+          });
+          if (opened.ok) verifiedComments.push(opened.item);
+        }
+
+        nextBatches.push({
+          epoch: String(ep),
+          isArchivedTerm: ep !== liveEp,
+          postItems: verifiedPosts,
+          commentItems: verifiedComments,
+        });
+
+        const ownPostIds = new Set(
+          verifiedPosts
+            .filter(p => p.op === BoardOp.CreatePost && p.authorPkHex === ctx.identity?.personaPk0Hex)
+            .map(p => p.objectId),
+        );
+        if (ownPostIds.size > 0 && rawResponses.length > 0) {
+          const kemKeypair = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep);
+          for (const rawResp of rawResponses) {
+            const targetId = typeof rawResp?.target_hash === 'string' ? rawResp.target_hash.toLowerCase() : '';
+            if (!ownPostIds.has(targetId)) continue;
+            const opened = await openAndVerifyPrivateReply({
+              rawItem: rawResp,
+              recipientSecretKey: kemKeypair.secretKey,
+              deploymentId: ctx.config.deploymentId,
+              epoch: ep,
+              protocolState: ctx.protocolState,
+              resolvedHandles: ctx.resolvedHandles,
+            });
+            if (opened.ok) allResponses.push({ ...opened.reply, epoch: String(ep) });
+          }
         }
       }
 
-      postItems = verifiedPosts;
-      commentItems = verifiedComments;
-      privateReplies = verifiedResponses.sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
+      epochBatches = nextBatches;
+      privateReplies = allResponses.sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
       loadedEpochKey = epochKey;
       updateBoardBadge();
     } catch (err) {
@@ -567,6 +587,7 @@ export function mountBoardController({
       ]),
     ]);
 
+    const isArchivedTerm = Boolean(post.isArchivedTerm);
     if (isExpanded) {
       itemEl.appendChild(el('p', { className: 'outline-body', textContent: comment.body }));
       const footerActions = [
@@ -574,7 +595,9 @@ export function mountBoardController({
           buildAuthorControl({ item: comment, viewerPkHex, mutedSet }),
           comment.editedAt ? ' · edited' : '',
         ]),
-        el('button', {
+      ];
+      if (!isArchivedTerm) {
+        footerActions.push(el('button', {
           type: 'button',
           disabled,
           textContent: 'Reply',
@@ -582,9 +605,9 @@ export function mountBoardController({
             activeInline = { kind: 'reply_comment', postId: post.objectId, targetId: comment.objectId };
             render();
           },
-        }),
-      ];
-      if (isOwn) {
+        }));
+      }
+      if (isOwn && !isArchivedTerm) {
         footerActions.push(
           el('button', {
             type: 'button',
@@ -610,7 +633,7 @@ export function mountBoardController({
           }),
         );
       }
-      if (isModerator) {
+      if (isModerator && !isArchivedTerm) {
         footerActions.push(el('button', {
           type: 'button',
           disabled,
@@ -679,6 +702,7 @@ export function mountBoardController({
 
     const isExpanded = expandedPosts.has(post.objectId);
     const isOwn = post.authorPkHex === viewerPkHex;
+    const isArchivedTerm = Boolean(post.isArchivedTerm);
     const isReplying = activeInline?.kind === 'reply_post' && activeInline.postId === post.objectId;
     const isEditing = activeInline?.kind === 'edit_post' && activeInline.postId === post.objectId;
     const isPrivateReplying = activeInline?.kind === 'private_reply' && activeInline.postId === post.objectId;
@@ -710,7 +734,7 @@ export function mountBoardController({
         ]),
         el('span', {
           className: 'post-meta',
-          textContent: `${post.category} · ${formatAuthorLabel(post)} · ${formatTimestamp(post.createdAt)}`,
+          textContent: `${isArchivedTerm ? `Term ${post.epoch} · ` : ''}${post.category} · ${formatAuthorLabel(post)} · ${formatTimestamp(post.createdAt)}`,
         }),
       ]),
     ]);
@@ -721,9 +745,12 @@ export function mountBoardController({
         el('span', { className: 'outline-meta' }, [
           buildAuthorControl({ item: post, viewerPkHex, mutedSet }),
           ` · ${post.category}`,
+          isArchivedTerm ? ` · Term ${post.epoch} (archive)` : '',
           post.editedAt ? ' · edited' : '',
         ]),
-        el('button', {
+      ];
+      if (!isArchivedTerm) {
+        footerActions.push(el('button', {
           type: 'button',
           disabled,
           textContent: 'Reply',
@@ -731,9 +758,9 @@ export function mountBoardController({
             activeInline = { kind: 'reply_post', postId: post.objectId };
             render();
           },
-        }),
-      ];
-      if (!isOwn) {
+        }));
+      }
+      if (!isOwn && !isArchivedTerm) {
         footerActions.push(el('button', {
           type: 'button',
           disabled,
@@ -744,7 +771,7 @@ export function mountBoardController({
           },
         }));
       }
-      if (isOwn) {
+      if (isOwn && !isArchivedTerm) {
         footerActions.push(
           el('button', {
             type: 'button',
@@ -769,7 +796,7 @@ export function mountBoardController({
           }),
         );
       }
-      if (isModerator) {
+      if (isModerator && !isArchivedTerm) {
         footerActions.push(el('button', {
           type: 'button',
           disabled,
@@ -966,12 +993,18 @@ export function mountBoardController({
     const viewerPkHex = ctx.identity?.personaPk0Hex ?? '';
     const isModerator = Boolean(ctx.admin?.isAdmin || ctx.protocolState?.activeModerators?.has?.(viewerPkHex));
     const mutedSet = new Set(ctx.vaultRecord?.mutedPks ?? []);
-    const threads = projectBoardThreads({
-      postItems,
-      commentItems,
-      mutedPks: mutedSet,
-      categoryFilter: selectedCategory,
-    });
+    const threads = epochBatches
+      .flatMap(batch => projectBoardThreads({
+        postItems: batch.postItems,
+        commentItems: batch.commentItems,
+        mutedPks: mutedSet,
+        categoryFilter: selectedCategory,
+      }).map(thread => ({
+        ...thread,
+        epoch: batch.epoch,
+        isArchivedTerm: batch.isArchivedTerm,
+      })))
+      .sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
     const postSubjectById = new Map(threads.map(t => [t.objectId, t.subject]));
 
     const children = [
@@ -1213,8 +1246,7 @@ export function mountBoardController({
       document.removeEventListener('keydown', onKeyDown);
       clearTimeout(pendingGTimer);
       active = false;
-      postItems = [];
-      commentItems = [];
+      epochBatches = [];
       privateReplies = [];
       loadedEpochKey = null;
       updateBoardBadge();

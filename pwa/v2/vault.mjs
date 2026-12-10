@@ -87,10 +87,13 @@ export function parseRecoveryMnemonic(rawPhrase) {
 }
 
 /**
- * Pure derivation of a member's v2 protocol identity and deterministic slot-0 persona key
- * for a given `(entropy, deploymentId, epoch)`.
+ * Pure derivation of a member's v2 protocol identity and deterministic persistent slot-0
+ * persona key for `(entropy, deploymentId, epoch)`.
+ *
+ * `personaEpoch` defaults to the community's `initialEpoch` (1n) so a member keeps their
+ * stable `persona_pk`, `@handle`, and moderator standing across term rollovers (specs/OPERATOR_BLIND_V2.md §2).
  */
-export function deriveMemberIdentity({ entropy, deploymentId, epoch }) {
+export function deriveMemberIdentity({ entropy, deploymentId, epoch, initialEpoch = 1n }) {
   if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
     throw new Error('Expected 16-byte member entropy');
   }
@@ -99,7 +102,7 @@ export function deriveMemberIdentity({ entropy, deploymentId, epoch }) {
   const directoryId = String(deriveDirectoryId(dHash, rootS));
   const targetEpoch = BigInt(epoch);
   const [, commitment] = deriveEpochCommitment(dHash, rootS, targetEpoch);
-  const personaSeed0 = derivePersonaSeed(entropy, deploymentId, targetEpoch, 0);
+  const personaSeed0 = derivePersonaSeed(entropy, deploymentId, BigInt(initialEpoch), 0);
   const personaPk0 = ed25519.getPublicKey(personaSeed0);
   return {
     directoryId,

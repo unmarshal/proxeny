@@ -127,9 +127,21 @@ export function detectMemberStanding({ identity, protocolState, targetEpoch }) {
   }
 
   let hasPublishedName = false;
-  if (confirmedClaimSeq !== null && protocolState.names instanceof Map) {
+  if (protocolState.names instanceof Map && claims instanceof Map) {
     for (const name of protocolState.names.values()) {
-      if (String(name.claimSeq) === confirmedClaimSeq && BigInt(name.epoch) === ep) {
+      const claimSeqBig = BigInt(name.claimSeq);
+      if (confirmedClaimSeq !== null && String(claimSeqBig) === confirmedClaimSeq && BigInt(name.epoch) === ep) {
+        hasPublishedName = true;
+        break;
+      }
+      const namedClaim = claims.get(claimSeqBig);
+      if (
+        namedClaim
+        && BigInt(namedClaim.epoch) <= ep
+        && Number(namedClaim.slot) === 0
+        && typeof namedClaim.pk === 'string'
+        && namedClaim.pk.toLowerCase() === identity.personaPk0Hex
+      ) {
         hasPublishedName = true;
         break;
       }
@@ -151,6 +163,7 @@ export function detectMemberStanding({ identity, protocolState, targetEpoch }) {
  */
 export function deriveOnboardingView({
   deploymentId,
+  initialEpoch = 1n,
   vault = null,
   protocolState = null,
   progress = null,
@@ -206,7 +219,7 @@ export function deriveOnboardingView({
   }
 
   const entropy = hexToBytes(vault.entropyHex);
-  const identity = deriveMemberIdentity({ entropy, deploymentId, epoch: targetEpoch });
+  const identity = deriveMemberIdentity({ entropy, deploymentId, epoch: targetEpoch, initialEpoch });
   const standing = detectMemberStanding({ identity, protocolState, targetEpoch });
   const boardKeyHex = vault.boardKeys?.[epochStr] ?? null;
   const verifiedHandle = findOwnedHandle({ resolvedHandles, personaPkHex: identity.personaPk0Hex });
