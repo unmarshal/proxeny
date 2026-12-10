@@ -313,6 +313,9 @@ export function mountBoardController({
     const ctx = getContext();
     if (!ctx?.session || !ctx?.identity) throw new Error('Session not ready');
     const ep = String(ctx.targetEpoch);
+    const modOpts = ctx.admin?.isAdmin
+      ? { admin: ctx.admin.actor }
+      : { moderatorSeed: ctx.identity.personaSeed0 };
     await ctx.session.submitModeration({
       action: {
         kind: shouldHide ? 'HideObject' : 'UnhideObject',
@@ -320,7 +323,7 @@ export function mountBoardController({
         object_kind: objectKind,
         object_id: objectId,
       },
-      moderatorSeed: ctx.identity.personaSeed0,
+      ...modOpts,
     });
     await ctx.runtime.sync();
     await fetchBoardData({ force: true });
@@ -961,7 +964,7 @@ export function mountBoardController({
       : ['General'];
     const linkPolicy = ctx.config.links === LinkPolicy.Disallow ? LinkPolicy.Disallow : LinkPolicy.Plain;
     const viewerPkHex = ctx.identity?.personaPk0Hex ?? '';
-    const isModerator = Boolean(ctx.protocolState?.activeModerators?.has?.(viewerPkHex));
+    const isModerator = Boolean(ctx.admin?.isAdmin || ctx.protocolState?.activeModerators?.has?.(viewerPkHex));
     const mutedSet = new Set(ctx.vaultRecord?.mutedPks ?? []);
     const threads = projectBoardThreads({
       postItems,

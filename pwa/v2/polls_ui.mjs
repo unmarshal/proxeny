@@ -148,6 +148,9 @@ export function mountPollsController({
   async function toggleHidePoll(pollId, shouldHide) {
     const ctx = getContext();
     if (!ctx?.session || !ctx?.identity) throw new Error('Session not ready');
+    const modOpts = ctx.admin?.isAdmin
+      ? { admin: ctx.admin.actor }
+      : { moderatorSeed: ctx.identity.personaSeed0 };
     await ctx.session.submitModeration({
       action: {
         kind: shouldHide ? 'HideObject' : 'UnhideObject',
@@ -155,7 +158,7 @@ export function mountPollsController({
         object_kind: 'Poll',
         object_id: pollId,
       },
-      moderatorSeed: ctx.identity.personaSeed0,
+      ...modOpts,
     });
     await ctx.runtime.sync();
     await fetchPolls({ force: true });
@@ -286,7 +289,7 @@ export function mountPollsController({
     rootEl.hidden = false;
     const disabled = Boolean(busyMessage || loading);
     const viewerPkHex = ctx.identity?.personaPk0Hex ?? '';
-    const isModerator = Boolean(ctx.protocolState?.activeModerators?.has?.(viewerPkHex));
+    const isModerator = Boolean(ctx.admin?.isAdmin || ctx.protocolState?.activeModerators?.has?.(viewerPkHex));
     const linkPolicy = ctx.config.links === LinkPolicy.Disallow ? LinkPolicy.Disallow : LinkPolicy.Plain;
     const votedMap = ctx.vaultRecord?.votedPolls ?? {};
 

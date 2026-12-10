@@ -1975,6 +1975,40 @@ const MUTANTS = [
     description: 'projectDmConversations leaks set-aside conversations when showIgnored is false',
   },
 
+  // --- pwa/v2/admin.mjs ---
+  {
+    id: 'AD01',
+    file: 'pwa/v2/admin.mjs',
+    suite: 'tests/v2/admin.mjs',
+    target: '    if (edMatch && pqMatch) {',
+    replacement: '    if (edMatch) {',
+    description: 'deriveAdminSigningActor grants admin role on Ed25519 match alone without checking ML-DSA-65 half',
+  },
+  {
+    id: 'AD02',
+    file: 'pwa/v2/admin.mjs',
+    suite: 'tests/v2/admin.mjs',
+    target: "    if (expectedDeploymentId && parsed.d !== expectedDeploymentId) {\n      return { kind: ScannedQrKind.Invalid, error: 'QR payload is for a different community deployment' };\n    }",
+    replacement: '    if (false) {}',
+    description: 'parseScannedQrPayload accepts Direct-Admit QR from a different community deployment',
+  },
+  {
+    id: 'AD03',
+    file: 'pwa/v2/admin.mjs',
+    suite: 'tests/v2/admin.mjs',
+    target: "    if (!(publicKey instanceof Uint8Array) || publicKey.length !== XWING_PUBKEY_BYTES) {\n      return { kind: ScannedQrKind.Invalid, error: 'Direct-Admit public key must be 1216 bytes (X-Wing)' };\n    }",
+    replacement: '    if (false) {}',
+    description: 'parseScannedQrPayload accepts truncated non-X-Wing public key',
+  },
+  {
+    id: 'AD04',
+    file: 'pwa/v2/admin.mjs',
+    suite: 'tests/v2/admin.mjs',
+    target: '  if (DECIMAL_RE.test(trimmed) && BigInt(trimmed) > 0n) {',
+    replacement: '  if (DECIMAL_RE.test(trimmed)) {',
+    description: 'parseScannedQrPayload accepts zero directory ID',
+  },
+
   // --- scripts/mutation-check.mjs ---
   {
     id: 'MC01',

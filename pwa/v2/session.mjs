@@ -5,13 +5,20 @@ import {
   bootstrapAndSync,
   claimInviteAndAck,
   claimPersona,
+  createInvite,
+  directAdmit,
+  fetchDirectAdmit,
   fetchWrapForClaim,
   joinEpoch,
+  openEpoch,
   postContent,
   publishPersonaName,
   readContentPage,
   resolveHandles,
+  submitGovernance,
   submitModeration,
+  unwrapAdminEpochKey,
+  uploadAdminWrapBatch,
   uploadMemberWrapBatch,
   votePoll,
 } from '../../sdk/v2/client.mjs';
@@ -1623,6 +1630,45 @@ export async function bootV2Session({
     submitModeration(options) {
       requireReady();
       return withStateLease(liveState => submitModeration({ transport, state: liveState, ...options }));
+    },
+
+    submitGovernance(options) {
+      requireReady();
+      return withStateLease(liveState => submitGovernance({ transport, state: liveState, ...options }));
+    },
+
+    createInvite(options) {
+      requireReady();
+      return createInvite({ transport, deploymentId: config.deploymentId, ...options });
+    },
+
+    directAdmit(options) {
+      requireReady();
+      return directAdmit({ transport, deploymentId: config.deploymentId, ...options });
+    },
+
+    fetchDirectAdmit(options) {
+      requireReady();
+      return withStateLease(liveState => fetchDirectAdmit({ transport, state: liveState, ...options }));
+    },
+
+    openEpoch(options) {
+      requireReady();
+      return withStateLease(liveState => openEpoch({ transport, state: liveState, ...options }));
+    },
+
+    uploadAdminWrapBatch(options) {
+      requireReady();
+      return withStateLease(liveState => uploadAdminWrapBatch({ transport, state: liveState, ...options }));
+    },
+
+    unwrapAdminEpochKey(options) {
+      requireReady();
+      return withStateLease(liveState => unwrapAdminEpochKey({ state: liveState, ...options }));
+    },
+
+    getRawHeadCheckpoint() {
+      return transport.checkpointHead();
     },
   };
 }

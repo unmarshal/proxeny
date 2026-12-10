@@ -35,6 +35,7 @@
         <button id="tab-messages" type="button" role="tab" aria-selected="false" tabindex="-1"><span class="nav-num">2</span> Messages <span id="badge-messages" class="nav-count" aria-label="Direct messages" hidden></span></button>
         <button id="tab-polls" type="button" role="tab" aria-selected="false" tabindex="-1"><span class="nav-num">3</span> Polls</button>
         <button id="tab-membership" type="button" role="tab" aria-selected="false" tabindex="-1"><span class="nav-num">4</span> Membership</button>
+        <button id="tab-admin" type="button" role="tab" aria-selected="false" tabindex="-1" hidden><span class="nav-num">5</span> Administration</button>
       </nav>
 
       <div class="rail-controls">
@@ -67,7 +68,29 @@
     <section id="messages-root" class="board-stack" aria-live="polite" hidden></section>
     <section id="polls-root" class="board-stack" aria-live="polite" hidden></section>
     <section id="membership-root" aria-live="polite" hidden></section>
+    <section id="admin-root" class="panel-grid" aria-live="polite" hidden></section>
   </main>
+
+  <dialog id="qr-scanner-dialog" class="info-dialog qr-scanner-dialog" aria-labelledby="qr-scanner-title">
+    <div class="info-dialog-head">
+      <div>
+        <span class="eyebrow">In-person admission</span>
+        <h3 id="qr-scanner-title">Scan member’s QR code</h3>
+      </div>
+      <button type="button" id="qr-scanner-close" class="ghost compact">Close</button>
+    </div>
+    <div class="info-dialog-body stack">
+      <div class="qr-scanner-stage">
+        <video id="qr-scanner-video" class="qr-scanner-video" playsinline muted autoplay></video>
+        <div class="qr-scanner-reticle" aria-hidden="true"></div>
+      </div>
+      <p id="qr-scanner-status" class="hint" role="status" aria-live="polite">Point the camera at the member’s QR code.</p>
+      <div class="actions">
+        <button type="button" id="qr-scanner-photo" class="secondary compact">Scan from photo</button>
+        <input type="file" id="qr-scanner-file" accept="image/*" hidden>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="how-it-works-dialog" class="info-dialog" aria-labelledby="how-it-works-title">
     <div class="info-dialog-head">

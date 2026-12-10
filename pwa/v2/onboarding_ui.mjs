@@ -4,6 +4,7 @@ import { wordlist as englishWordlist } from '@scure/bip39/wordlists/english.js';
 import qrcode from 'qrcode-generator';
 import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { wasmNormalizeHandle, wasmValidateHandle } from '../../sdk/v2/wasm.mjs';
+import { deriveAdminSigningActor } from './admin.mjs';
 import {
   checkHandleAvailability,
   deriveOnboardingView,
@@ -159,6 +160,8 @@ export function mountOnboardingController({
   let resolveHandlesInFlight = null;
   let wrapRecoverAttemptedKey = null;
   let wrapRecoverInFlight = null;
+  let adminKeyAttemptedKey = null;
+  let adminKeyInFlight = null;
   let suppressCard = false;
   let showMembershipTab = false;
   let membershipMessage = null;
@@ -428,7 +431,21 @@ export function mountOnboardingController({
             ]),
           ]),
 
-          el('div', { className: 'stack divider' }, [
+          el('form', {
+            className: 'stack divider',
+            onSubmit: ev => {
+              ev.preventDefault();
+              if (disabled) return;
+              void runBusy('Encrypting with device passphrase…', async () => {
+                const res = await activeVault.enablePassphrase(passphraseInput.value);
+                if (res.status !== VaultStatus.Saved) {
+                  throw new Error(`Could not save passphrase (${res.status})`);
+                }
+                passphraseInput.value = '';
+                membershipMessage = 'Device passphrase saved.';
+              });
+            },
+          }, [
             el('div', { className: 'field-row' }, [
               el('span', { className: 'eyebrow', textContent: 'Device passphrase' }),
               el('span', {
@@ -443,18 +460,10 @@ export function mountOnboardingController({
             el('div', { className: 'actions' }, [
               el('button', {
                 id: 'btn-save-passphrase',
-                type: 'button',
+                type: 'submit',
                 className: 'secondary compact',
                 disabled,
                 textContent: hasPassphrase ? 'Update passphrase' : 'Save passphrase',
-                onClick: () => void runBusy('Encrypting with device passphrase…', async () => {
-                  const res = await activeVault.enablePassphrase(passphraseInput.value);
-                  if (res.status !== VaultStatus.Saved) {
-                    throw new Error(`Could not save passphrase (${res.status})`);
-                  }
-                  passphraseInput.value = '';
-                  membershipMessage = 'Device passphrase saved.';
-                }),
               }),
               hasPassphrase
                 ? el('button', {
@@ -687,7 +696,44 @@ export function mountOnboardingController({
       lockBtnEl.hidden = !vaultRecord || view.step === OnboardingStep.SessionNotReady;
     }
 
-    onStateChange({ view, resolvedHandles, vaultRecord, unlocked: Boolean(vaultRecord) });
+    const adminInfo = (vaultRecord && config && protocolState)
+      ? deriveAdminSigningActor({
+        entropy: hexToBytes(vaultRecord.entropyHex),
+        deploymentId: config.deploymentId,
+        adminSet: protocolState.adminSet,
+      })
+      : { isAdmin: false, index: -1, actor: null, ed25519PkHex: null };
+
+    if (
+      adminInfo.isAdmin
+      && !view.boardKeyHex
+      && view.targetEpoch
+      && !busyMessage
+      && !adminKeyInFlight
+    ) {
+      const adminAttemptKey = `${config.deploymentId}:${view.targetEpoch}`;
+      if (adminKeyAttemptedKey !== adminAttemptKey) {
+        adminKeyAttemptedKey = adminAttemptKey;
+        adminKeyInFlight = runBusy('Unwrapping administrator term key…', async () => {
+          const bk = await session.unwrapAdminEpochKey({
+            epoch: BigInt(view.targetEpoch),
+            entropy: hexToBytes(vaultRecord.entropyHex),
+          });
+          const saved = await activeVault.save({
+            ...vaultRecord,
+            boardKeys: { ...vaultRecord.boardKeys, [view.targetEpoch]: bytesToHex(bk) },
+          });
+          if (saved.status !== VaultStatus.Saved) {
+            throw new Error(`Could not save administrator term key (${saved.status})`);
+          }
+          await ensureResolvedHandles(runtime, { force: true });
+        }).finally(() => {
+          adminKeyInFlight = null;
+        });
+      }
+    }
+
+    onStateChange({ view, resolvedHandles, vaultRecord, unlocked: Boolean(vaultRecord), admin: adminInfo });
 
     if (view.step === OnboardingStep.SessionNotReady) {
       stopSealPoll();
@@ -857,22 +903,28 @@ export function mountOnboardingController({
             : null,
           el('details', { className: 'onboarding-details', open: !canPasskey ? 'open' : undefined }, [
             el('summary', { textContent: 'Use a device passphrase instead' }),
-            el('div', { className: 'stack details-body' }, [
-              el('label', {}, ['Device passphrase', passphraseInput]),
-              el('button', {
-                id: 'onboarding-save-passphrase',
-                type: 'button',
-                className: 'secondary onboarding-cta',
-                disabled,
-                textContent: 'Save passphrase & continue',
-                onClick: () => void runBusy('Encrypting with device passphrase…', async () => {
+            el('form', {
+              className: 'stack details-body',
+              onSubmit: ev => {
+                ev.preventDefault();
+                if (disabled) return;
+                void runBusy('Encrypting with device passphrase…', async () => {
                   const res = await activeVault.enablePassphrase(passphraseInput.value);
                   if (res.status !== VaultStatus.Saved) {
                     throw new Error(`Could not save passphrase (${res.status})`);
                   }
                   quickUnlockPending = false;
                   quickUnlockError = null;
-                }),
+                });
+              },
+            }, [
+              el('label', {}, ['Device passphrase', passphraseInput]),
+              el('button', {
+                id: 'onboarding-save-passphrase',
+                type: 'submit',
+                className: 'secondary onboarding-cta',
+                disabled,
+                textContent: 'Save passphrase & continue',
               }),
             ]),
           ]),
@@ -1005,21 +1057,27 @@ export function mountOnboardingController({
           ]));
         }
         if (hasPassphrase) {
-          bodyChildren.push(el('div', { className: 'stack passkey-unlock' }, [
+          bodyChildren.push(el('form', {
+            className: 'stack passkey-unlock',
+            onSubmit: ev => {
+              ev.preventDefault();
+              if (disabled) return;
+              void runBusy('Unlocking saved membership…', async () => {
+                const vault = await ensureVault(runtime);
+                await vault.unlockWithPassphrase(passphraseInput.value);
+                passphraseInput.value = '';
+                await ensureResolvedHandles(runtime, { force: true });
+              });
+            },
+          }, [
             el('label', {}, ['Device passphrase', passphraseInput]),
             el('div', { className: 'actions' }, [
               el('button', {
                 id: 'unlock-passphrase-btn',
-                type: 'button',
+                type: 'submit',
                 className: hasPasskey ? 'secondary' : '',
                 disabled,
                 textContent: 'Unlock saved membership',
-                onClick: () => void runBusy('Unlocking saved membership…', async () => {
-                  const vault = await ensureVault(runtime);
-                  await vault.unlockWithPassphrase(passphraseInput.value);
-                  passphraseInput.value = '';
-                  await ensureResolvedHandles(runtime, { force: true });
-                }),
               }),
             ]),
           ]));
@@ -1072,28 +1130,32 @@ export function mountOnboardingController({
               }),
             ]),
           ]),
-          el('div', { className: 'stack divider' }, [
+          el('form', {
+            className: 'stack divider',
+            onSubmit: ev => {
+              ev.preventDefault();
+              if (disabled) return;
+              try {
+                parseInviteBundle(applyInviteInput.value);
+                draftInvite = applyInviteInput.value.trim();
+                inviteModeDismissed = false;
+                errorMessage = null;
+                render();
+              } catch (err) {
+                errorMessage = err?.message || 'Invalid invitation link or bundle.';
+                render();
+              }
+            },
+          }, [
             el('label', {}, [
               'Have an invitation link?',
               el('div', { className: 'input-action' }, [
                 applyInviteInput,
                 el('button', {
-                  type: 'button',
+                  type: 'submit',
                   className: 'secondary',
                   disabled,
                   textContent: 'Apply code',
-                  onClick: () => {
-                    try {
-                      parseInviteBundle(applyInviteInput.value);
-                      draftInvite = applyInviteInput.value.trim();
-                      inviteModeDismissed = false;
-                      errorMessage = null;
-                      render();
-                    } catch (err) {
-                      errorMessage = err?.message || 'Invalid invitation link or bundle.';
-                      render();
-                    }
-                  },
                 }),
               ]),
             ]),
@@ -1478,7 +1540,7 @@ export function mountOnboardingController({
         const validationHint = el('p', { className: 'hint', id: 'handle-validation-hint' });
         const submitBtn = el('button', {
           id: 'btn-claim-handle',
-          type: 'button',
+          type: 'submit',
           className: 'onboarding-cta',
           disabled: true,
           textContent: isNamingOnly ? 'Publish @handle & enter' : 'Claim @handle & enter',
@@ -1524,67 +1586,94 @@ export function mountOnboardingController({
         handleInput.addEventListener('input', updateValidation);
         updateValidation();
 
-        submitBtn.addEventListener('click', () => void runBusy(
-          'Checking handle availability…',
-          async updateBusy => {
-            await runtime.sync();
-            const freshHandles = await ensureResolvedHandles(runtime, { force: true });
-            const check = checkHandleAvailability({
-              rawHandle: handleInput.value,
-              resolvedHandles: freshHandles,
-              validateHandle: wasmValidateHandle,
-              normalizeHandle: wasmNormalizeHandle,
-            });
-            if (check.status !== HandleAvailability.Available) {
-              if (check.status === HandleAvailability.Taken) {
-                throw new Error(`Handle @${check.normalized} is already taken. Choose another handle.`);
-              }
-              if (check.status === HandleAvailability.Suspended) {
-                throw new Error(`Handle @${check.normalized} is unavailable.`);
-              }
-              throw new Error('Could not verify handle availability against the state log.');
-            }
-            const normalized = check.normalized;
-            const entropy = hexToBytes(vaultRecord.entropyHex);
-            const ep = BigInt(view.targetEpoch);
-            let claimSeq = view.standing.confirmedClaimSeq ? BigInt(view.standing.confirmedClaimSeq) : null;
-            if (!isNamingOnly) {
-              updateBusy('Generating zero-knowledge claim proof…');
-              const claimed = await session.claimPersona({
-                epoch: ep,
-                slot: 0,
-                entropy,
-                modeOverride: RolloverMode.Day1Onboarding,
-              });
-              claimSeq = claimed.claimSeq;
-              await runtime.sync();
-            }
-            if (claimSeq === null) {
-              throw new Error('Could not resolve confirmed claim sequence for handle naming');
-            }
-            if (!view.boardKeyHex) {
-              throw new Error('Community key for this term is missing');
-            }
-            updateBusy(`Publishing @${normalized}…`);
-            await session.publishPersonaName({
-              epoch: ep,
-              claimSeq,
-              personaSeed: view.identity.personaSeed0,
-              boardKey: hexToBytes(view.boardKeyHex),
-              handle: normalized,
-            });
-            const saved = await activeVault.save({
-              ...vaultRecord,
-              handle: normalized,
-              handleClaimSeq: String(claimSeq),
-            });
-            if (saved.status !== VaultStatus.Saved) {
-              throw new Error(`Could not save handle in vault (${saved.status})`);
-            }
-            await runtime.sync();
-            await ensureResolvedHandles(runtime, { force: true });
+        const handleForm = el('form', {
+          className: 'stack',
+          onSubmit: ev => {
+            ev.preventDefault();
+            if (submitBtn.disabled) return;
+            void runBusy(
+              'Checking handle availability…',
+              async updateBusy => {
+                await runtime.sync();
+                const freshHandles = await ensureResolvedHandles(runtime, { force: true });
+                const check = checkHandleAvailability({
+                  rawHandle: handleInput.value,
+                  resolvedHandles: freshHandles,
+                  validateHandle: wasmValidateHandle,
+                  normalizeHandle: wasmNormalizeHandle,
+                });
+                if (check.status !== HandleAvailability.Available) {
+                  if (check.status === HandleAvailability.Taken) {
+                    throw new Error(`Handle @${check.normalized} is already taken. Choose another handle.`);
+                  }
+                  if (check.status === HandleAvailability.Suspended) {
+                    throw new Error(`Handle @${check.normalized} is unavailable.`);
+                  }
+                  throw new Error('Could not verify handle availability against the state log.');
+                }
+                const normalized = check.normalized;
+                const entropy = hexToBytes(vaultRecord.entropyHex);
+                const ep = BigInt(view.targetEpoch);
+                let claimSeq = view.standing.confirmedClaimSeq ? BigInt(view.standing.confirmedClaimSeq) : null;
+                if (!isNamingOnly) {
+                  updateBusy('Generating zero-knowledge claim proof…');
+                  const claimed = await session.claimPersona({
+                    epoch: ep,
+                    slot: 0,
+                    entropy,
+                    modeOverride: RolloverMode.Day1Onboarding,
+                  });
+                  claimSeq = claimed.claimSeq;
+                  await runtime.sync();
+                }
+                if (claimSeq === null) {
+                  throw new Error('Could not resolve confirmed claim sequence for handle naming');
+                }
+                if (!view.boardKeyHex) {
+                  throw new Error('Community key for this term is missing');
+                }
+                updateBusy(`Publishing @${normalized}…`);
+                await session.publishPersonaName({
+                  epoch: ep,
+                  claimSeq,
+                  personaSeed: view.identity.personaSeed0,
+                  boardKey: hexToBytes(view.boardKeyHex),
+                  handle: normalized,
+                });
+                const saved = await activeVault.save({
+                  ...vaultRecord,
+                  handle: normalized,
+                  handleClaimSeq: String(claimSeq),
+                });
+                if (saved.status !== VaultStatus.Saved) {
+                  throw new Error(`Could not save handle in vault (${saved.status})`);
+                }
+                await runtime.sync();
+                await ensureResolvedHandles(runtime, { force: true });
+              },
+            );
           },
-        ));
+        }, [
+          el('label', {}, [
+            'Handle',
+            el('div', { className: 'input-action' }, [
+              handleInput,
+              el('button', {
+                id: 'onboarding-reroll-handle',
+                type: 'button',
+                className: 'secondary',
+                disabled,
+                textContent: 'Reroll',
+                onClick: () => {
+                  handleInput.value = generateRandomHandle();
+                  updateValidation();
+                },
+              }),
+            ]),
+          ]),
+          validationHint,
+          submitBtn,
+        ]);
 
         return el('div', { className: 'card onboarding-card handle-onboarding' }, [
           el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Choose your handle' })]),
@@ -1597,25 +1686,7 @@ export function mountOnboardingController({
                 textContent: 'Other members see this handle on what you post and send. It is encrypted so the server cannot read it.',
               }),
             ]),
-            el('label', {}, [
-              'Handle',
-              el('div', { className: 'input-action' }, [
-                handleInput,
-                el('button', {
-                  id: 'onboarding-reroll-handle',
-                  type: 'button',
-                  className: 'secondary',
-                  disabled,
-                  textContent: 'Reroll',
-                  onClick: () => {
-                    handleInput.value = generateRandomHandle();
-                    updateValidation();
-                  },
-                }),
-              ]),
-            ]),
-            validationHint,
-            submitBtn,
+            handleForm,
           ]),
         ]);
       }
@@ -1682,19 +1753,42 @@ export function mountOnboardingController({
     isUnlocked: () => Boolean(activeVault?.isUnlocked?.()),
     getContext: () => {
       const runtime = getRuntime();
+      const vaultRecord = activeVault?.getCached?.() ?? null;
+      const config = runtime?.config ?? null;
+      const protocolState = runtime?.session?.getState?.() ?? null;
+      const admin = (vaultRecord && config && protocolState)
+        ? deriveAdminSigningActor({
+          entropy: hexToBytes(vaultRecord.entropyHex),
+          deploymentId: config.deploymentId,
+          adminSet: protocolState.adminSet,
+        })
+        : { isAdmin: false, index: -1, actor: null, ed25519PkHex: null };
       return {
         runtime,
         session: runtime?.session ?? null,
-        config: runtime?.config ?? null,
-        protocolState: runtime?.session?.getState?.() ?? null,
-        vaultRecord: activeVault?.getCached?.() ?? null,
+        config,
+        protocolState,
+        vaultRecord,
         resolvedHandles,
         view: lastView,
+        admin,
         targetEpoch: lastView?.targetEpoch ?? null,
         boardKeyHex: lastView?.boardKeyHex ?? null,
         identity: lastView?.identity ?? null,
         standing: lastView?.standing ?? null,
       };
+    },
+    async saveBoardKeyForEpoch(epochStr, boardKeyHex) {
+      const current = activeVault?.getCached?.();
+      if (!current) throw new Error('Membership is locked');
+      const saved = await activeVault.save({
+        ...current,
+        boardKeys: { ...(current.boardKeys ?? {}), [String(epochStr)]: String(boardKeyHex).toLowerCase() },
+      });
+      if (saved.status !== VaultStatus.Saved) {
+        throw new Error(`Could not save board key (${saved.status})`);
+      }
+      render();
     },
     setActivePanels({ suppressOnboardingCard, membershipVisible }) {
       const nextSuppress = Boolean(suppressOnboardingCard);
@@ -1770,6 +1864,8 @@ export function mountOnboardingController({
       resolveHandlesInFlight = null;
       wrapRecoverAttemptedKey = null;
       wrapRecoverInFlight = null;
+      adminKeyAttemptedKey = null;
+      adminKeyInFlight = null;
       membershipMessage = null;
       errorMessage = null;
       showMembershipTab = false;
@@ -1786,6 +1882,8 @@ export function mountOnboardingController({
       resolveHandlesInFlight = null;
       wrapRecoverAttemptedKey = null;
       wrapRecoverInFlight = null;
+      adminKeyAttemptedKey = null;
+      adminKeyInFlight = null;
     },
   };
 }

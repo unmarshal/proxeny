@@ -17,7 +17,8 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import * as sdk from '../sdk/v2/index.mjs';
-import { encodeInviteBundleFragment } from '../pwa/v2/vault.mjs';
+import { deriveAdminSigningKeypairs } from '../pwa/v2/admin.mjs';
+import { encodeInviteBundleFragment, generateRecoveryMnemonic } from '../pwa/v2/vault.mjs';
 import { startPwa } from '../pwa/serve.mjs';
 import { spawnWatched } from '../tests/v2/cdp.mjs';
 import { build } from './build.mjs';
@@ -116,6 +117,7 @@ async function main() {
   let coordSeed;
   let adminEdSeed;
   let adminMldsaSeed;
+  let adminMnemonic = null;
   let boardKey;
   let liveGenesis;
 
@@ -126,17 +128,23 @@ async function main() {
     coordSeed = hexToBytes(readFileSync(seedFile, 'utf8').trim());
     adminEdSeed = hexToBytes(meta.adminEdSeedHex);
     adminMldsaSeed = hexToBytes(meta.adminMldsaSeedHex);
+    adminMnemonic = meta.adminMnemonic ?? null;
     boardKey = hexToBytes(meta.boardKeyHex);
   } else {
     coordSeed = randomBytes(32);
     const coordPkHex = bytesToHex(ed25519.getPublicKey(coordSeed));
-    adminEdSeed = randomBytes(32);
-    adminMldsaSeed = randomBytes(32);
-    const adminEntropy = randomBytes(16);
+    const generatedAdmin = generateRecoveryMnemonic();
+    adminMnemonic = generatedAdmin.mnemonic;
+    const adminEntropy = generatedAdmin.entropy;
+    const adminSigning = deriveAdminSigningKeypairs(adminEntropy, deploymentId);
+    adminEdSeed = adminSigning.ed25519Seed;
+    adminMldsaSeed = sdk.deriveHkdf(adminEntropy, ['proxeny-admin-mldsa65-v2', deploymentId], 32);
     boardKey = randomBytes(32);
-    const adminEdPk = ed25519.getPublicKey(adminEdSeed);
-    const adminMldsaKeys = ml_dsa65.keygen(adminMldsaSeed);
     const adminKem = sdk.deriveAdminKemKeypair(adminEntropy, deploymentId);
+    const adminDirId = String(sdk.deriveDirectoryId(
+      sdk.deploymentHash(deploymentId),
+      sdk.deriveRootSecretS(adminEntropy, deploymentId),
+    ));
 
     liveGenesis = {
       deployment_id: deploymentId,
@@ -145,8 +153,8 @@ async function main() {
       admin_set: {
         members: [{
           signing: {
-            ed25519: bytesToHex(adminEdPk),
-            mldsa65: bytesToHex(adminMldsaKeys.publicKey),
+            ed25519: adminSigning.ed25519PkHex,
+            mldsa65: adminSigning.mldsa65PkHex,
           },
           admin_kem_pub: sdk.encodeBase64(adminKem.publicKey),
         }],
@@ -168,7 +176,7 @@ async function main() {
         open_epoch_lead_secs_max: '60',
       },
       initial_epoch: '1',
-      directory: [],
+      directory: [adminDirId],
       bans: [],
       verifying_key_digests: [
         sdk.hashValue(sdk.DEFAULT_V2_VERIFYING_KEYS.join_gate),
@@ -180,6 +188,7 @@ async function main() {
     writeFileSync(genesisFile, JSON.stringify(liveGenesis));
     writeFileSync(seedFile, bytesToHex(coordSeed), { mode: 0o600 });
     writeFileSync(metaFile, JSON.stringify({
+      adminMnemonic,
       adminEdSeedHex: bytesToHex(adminEdSeed),
       adminMldsaSeedHex: bytesToHex(adminMldsaSeed),
       boardKeyHex: bytesToHex(boardKey),
@@ -340,6 +349,9 @@ async function main() {
   console.log(`  Proxeny v2 PWA:         ${pwaUrl}/?v2=1`);
   console.log(`  Proxeny v2 Coordinator: ${coordUrl}`);
   console.log(`  Origin:                 ${liveGenesis.origin}`);
+  if (adminMnemonic) {
+    console.log(`  Admin 12-word phrase:   ${adminMnemonic}`);
+  }
   console.log('======================================================================');
   console.log('  1. Open the PWA URL above in your browser.');
   console.log('  2. Generate a 12-word key, confirm backup, and copy your Directory ID.');
