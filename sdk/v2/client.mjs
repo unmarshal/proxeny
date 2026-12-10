@@ -33,6 +33,7 @@ export async function bootstrapAndSync({ transport, genesis, anchor, pin, verify
       transport,
       anchor,
       pin,
+      verifyingKeys,
       bootstrap: bundle,
       bootstrapSth: bootstrapSth === undefined ? bundle.signed_checkpoint : bootstrapSth,
       state,

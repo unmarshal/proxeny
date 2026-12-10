@@ -23,6 +23,7 @@ export * from './pow.mjs';
 export * from './wire.mjs';
 export * from './crypto.mjs';
 export * from './prover.mjs';
+export * from './vkeys.mjs';
 export * from './transport.mjs';
 export * from './state.mjs';
 export { StateOwnership, parsePin, pinFromState, serializePin, syncStateLog, verifyClientSync } from './sync.mjs';

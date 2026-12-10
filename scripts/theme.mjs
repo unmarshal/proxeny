@@ -161,6 +161,9 @@ function normalizeEntryMap(rawMap, label, validatePath) {
       throw new Error('Invalid SHA-256 digest for ' + assetPath);
     }
     const contentType = validateContentType(entry.contentType, assetPath);
+    if (assetPath.endsWith('.wasm') && contentType !== 'application/wasm') {
+      throw new Error('Pinned WASM asset must use application/wasm Content-Type: ' + assetPath);
+    }
     if (seen.has(assetPath)) {
       throw new Error('Duplicate entry for ' + assetPath);
     }

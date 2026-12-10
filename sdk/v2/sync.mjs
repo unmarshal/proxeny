@@ -241,10 +241,10 @@ function companions(transport, bootstrap, evidence, blobCredential) {
     if (value == null) throw new Error('Missing detached evidence at ' + seq);
     return value;
   }
-  async function blob(key, credentialFactory) {
+  async function blob(key, credentialFactory, context) {
     let raw = publicBlobs.get(key);
     if (!raw) {
-      const cred = typeof credentialFactory === 'function' ? await credentialFactory(key) : credentialFactory;
+      const cred = typeof credentialFactory === 'function' ? await credentialFactory(key, context) : credentialFactory;
       raw = await transport.blob(key, cred);
     }
     if (digest(raw) !== key) throw new Error('Companion blob digest mismatch');
@@ -270,12 +270,12 @@ function companions(transport, bootstrap, evidence, blobCredential) {
       publicBlobs.set(key, payload);
       return { payload, aux: await aux(entry) };
     },
-    async fetchCompanions(entry) {
+    async fetchCompanions(entry, context) {
       const aux_json = await aux(entry);
       const blobs = new Map();
       for (const expected of blobDigests(entry.leaf)) {
         const key = bytesToHex(expected);
-        blobs.set(key, await blob(key, blobCredential));
+        blobs.set(key, await blob(key, blobCredential, { ...context, leaf: entry.leaf }));
       }
       return { aux_json, blobs };
     },
@@ -380,10 +380,25 @@ export async function syncStateLog({ transport, pin, state, anchor, bootstrap, b
     if (!equalBytes(working.rootWithSuffix(entries.map(e => e.rawLeaf)), checkpoint.rootHash)) {
       throw alarm(Alarm.AuditCheckpointMismatch, rawCheckpoint, pin, 'Checkpoint root conflicts with replay');
     }
+    let headEpoch = working.liveEpoch ?? working.latestEpoch ?? null;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (entries[i].leaf.class === Class.EpochActivate) {
+        headEpoch = entries[i].leaf.epoch;
+        break;
+      }
+    }
+    if (headEpoch === null) {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (entries[i].leaf.epoch != null) {
+          headEpoch = entries[i].leaf.epoch;
+          break;
+        }
+      }
+    }
     let batch = [];
     let batchBytes = 0;
     for (const entry of entries) {
-      const entryCompanions = await reads.fetchCompanions(entry);
+      const entryCompanions = await reads.fetchCompanions(entry, { epoch: headEpoch, state: working });
       const entryBytes = companionByteSize(entryCompanions);
       if (batch.length > 0 && (batch.length >= MAX_REPLAY_BATCH_LEAVES || batchBytes + entryBytes > MAX_REPLAY_BATCH_BYTES)) {
         working.applyLeavesInPlace(batch, verifyingKeys);

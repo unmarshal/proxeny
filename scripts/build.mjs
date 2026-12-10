@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, posix, resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ArtifactKind, contentAddressedArtifactPath, parseAnyCommunityConfig, ProtocolVersion } from '../sdk/v2/config.mjs';
 import { DEFAULT_ARTIFACT_MANIFEST } from '../sdk/v2/prover.mjs';
@@ -18,6 +19,8 @@ const SHELL_CONTENT_TYPES = new Map([
   ['manifest.webmanifest', 'application/manifest+json'],
   ['icon-192.png', 'image/png'],
   ['icon-512.png', 'image/png'],
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.wasm', 'application/wasm'],
   ['.svg', 'image/svg+xml'],
   ['.png', 'image/png'],
   ['.ico', 'image/x-icon'],
@@ -34,6 +37,47 @@ function shellContentType(relPath, themeMimeByPath) {
     return SHELL_CONTENT_TYPES.get(relPath.slice(dot).toLowerCase());
   }
   throw new Error('Unknown Content-Type for shell asset: ' + relPath);
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
+
+function resolveWasmCoreArtifacts({ wasmPkgDir, expectedWasmSha256, pwaDir }) {
+  const targetDir = process.env.CARGO_TARGET_DIR
+    ? resolve(root, process.env.CARGO_TARGET_DIR)
+    : resolve(root, 'target');
+  const pkgDir = wasmPkgDir
+    ?? (process.env.PROXENY_WASM_PKG_DIR ? resolve(process.env.PROXENY_WASM_PKG_DIR) : resolve(targetDir, 'wasm-pkg'));
+  const expected = (
+    expectedWasmSha256
+    ?? process.env.PROXENY_EXPECTED_WASM_SHA256
+    ?? readFileSync(resolve(root, 'nix/wasm-core.sha256'), 'utf8')
+  ).trim();
+  if (!SHA256_HEX_RE.test(expected)) {
+    throw new Error('Invalid pinned WASM core SHA-256: ' + expected);
+  }
+  const wasmSource = resolve(pkgDir, 'proxeny_core_wasm_bg.wasm');
+  const glueSource = resolve(pkgDir, 'proxeny_core_wasm.js');
+  if (!existsSync(wasmSource) || !existsSync(glueSource)) {
+    throw new Error('Missing proxeny-core-wasm artifacts in ' + pkgDir + '; run just wasm-build');
+  }
+  const wasmBytes = readFileSync(wasmSource);
+  const actualSha256 = sha256Hex(wasmBytes);
+  if (actualSha256 !== expected) {
+    throw new Error(`WASM core SHA-256 mismatch: expected ${expected}, got ${actualSha256}`);
+  }
+  for (const entry of readdirSync(pwaDir, { withFileTypes: true })) {
+    if (entry.isFile() && /^proxeny-core-wasm-[0-9a-f]{16}\.(?:wasm|js)$/u.test(entry.name)) {
+      rmSync(resolve(pwaDir, entry.name), { force: true });
+    }
+  }
+  const wasmRel = `proxeny-core-wasm-${expected.slice(0, 16)}.wasm`;
+  writeFileSync(resolve(pwaDir, wasmRel), wasmBytes);
+  return {
+    wasmRel,
+    wasmSha256: expected,
+    wasmUrl: './' + wasmRel,
+    glueSource,
+  };
 }
 
 function findV2CircuitFile(dir, circuit, kind) {
@@ -197,6 +241,8 @@ function parseCliArgs(argv) {
     } else if (flag === '--community' && value) {
       options.communityJsonPath = resolve(value);
       i += 1;
+    } else if (flag === '--enable-v2') {
+      options.enableV2Pwa = true;
     } else {
       throw new Error('Unknown or incomplete argument: ' + flag);
     }
@@ -209,10 +255,14 @@ export async function build({
   themeDir = process.env.PROXENY_THEME_DIR ?? resolve(root, 'pwa/theme'),
   communityJsonPath = process.env.PROXENY_COMMUNITY_JSON,
   v2CircuitsDir = process.env.PROXENY_V2_CIRCUITS ?? resolve(root, 'circuits/build'),
+  wasmPkgDir,
+  expectedWasmSha256,
+  enableV2Pwa = process.env.PROXENY_ENABLE_V2_PWA === '1',
 } = {}) {
   mkdirSync(pwaDir, { recursive: true });
   mkdirSync(resolve(pwaDir, 'artifacts'), { recursive: true });
   const artifactDirectory = process.env.PROXENY_ZK_ARTIFACTS;
+  const wasmCore = resolveWasmCoreArtifacts({ wasmPkgDir, expectedWasmSha256, pwaDir });
   for (const file of staticFiles) {
     const destination = resolve(pwaDir, file);
     if (file === 'community.json' && communityJsonPath) {
@@ -278,13 +328,40 @@ export async function build({
     writeFileSync(destination, bytes);
   }
 
-  bundle(['pwa/browser.mjs', '--platform', 'browser', '--format', 'esm', '--minify', '--no-codeSplitting', '--file', resolve(pwaDir, 'member.js')]);
+  const entryDir = mkdtempSync(join(tmpdir(), 'proxeny-pwa-entry-'));
+  try {
+    const entryFile = join(entryDir, 'entry.mjs');
+    // Bundle wasm-bindgen glue statically into member.js so first-load browsers never fetch unverified glue JS.
+    writeFileSync(
+      entryFile,
+      [
+        `import * as bundledWasmBindings from ${JSON.stringify(wasmCore.glueSource)};`,
+        `import { startPwa } from ${JSON.stringify(resolve(root, 'pwa/browser.mjs'))};`,
+        'await startPwa({ bundledWasmBindings });',
+        '',
+      ].join('\n'),
+    );
+    bundle([
+      entryFile,
+      '--platform', 'browser',
+      '--format', 'esm',
+      '--minify',
+      '--no-codeSplitting',
+      '--transform.define', `__PROXENY_WASM_URL__:${JSON.stringify(wasmCore.wasmUrl)}`,
+      '--transform.define', `__PROXENY_WASM_SHA256__:${JSON.stringify(wasmCore.wasmSha256)}`,
+      '--transform.define', `__PROXENY_V2_PWA_ENABLED__:${JSON.stringify(Boolean(enableV2Pwa))}`,
+      '--file', resolve(pwaDir, 'member.js'),
+    ]);
+  } finally {
+    rmSync(entryDir, { recursive: true, force: true });
+  }
 
   // Derive the service worker cache name and verified asset map from the built bytes.
   const shellHash = createHash('sha256');
   const shellFilePaths = [
     'index.html',
     'member.js',
+    wasmCore.wasmRel,
     'style.css',
     'manifest.webmanifest',
     'icon-192.png',
@@ -315,7 +392,7 @@ export async function build({
   });
   writeFileSync(resolve(pwaDir, 'sw.js'), swRendered);
 
-  return { pwaDir, shellName, shellEntries, zkEntries, shellDigests, zkDigests };
+  return { pwaDir, shellName, shellEntries, zkEntries, shellDigests, zkDigests, wasmCore };
 }
 export function communityConfig(manifest, coordinatorUrl, directoryUrl) {
   const source = JSON.parse(readFileSync(resolve(root, 'pwa/community.json'), 'utf8'));

@@ -34,6 +34,7 @@ wasm-build:
     node scripts/build-wasm.mjs
 
 web-build:
+    just wasm-build
     node scripts/build.mjs
 
 e2e:
@@ -76,14 +77,15 @@ check:
     just wasm-purity
     just wasm-build
     bash interop/v2/check.sh
-    node tests/v2_sdk_unit.test.mjs
+    timeout --kill-after=10 300 node tests/v2_sdk_unit.test.mjs
     # A hung WASM call blocks the event loop, so --test-timeout alone cannot fire;
     # the outer `timeout` kills the whole run so a hang fails the gate instead of stalling it.
     timeout --kill-after=10 600 node --test --test-timeout=120000 tests/v2/wasm_core.mjs
     timeout --kill-after=10 600 node --test --test-timeout=120000 tests/v2/wasm_parity.mjs
     timeout --kill-after=10 600 node --test --test-timeout=120000 tests/v2/wasm_scale.mjs
     just build
-    node tests/v2_serve_bootstrap.test.mjs
+    timeout --kill-after=10 300 node tests/v2_serve_bootstrap.test.mjs
+    timeout --kill-after=10 300 node tests/v2_serve_browser.test.mjs
     just lint
 
 check-nix:

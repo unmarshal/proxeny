@@ -8,12 +8,15 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { Group } from '@semaphore-protocol/group';
+import { bytesToHex as hex } from '@noble/hashes/utils.js';
 import { renderServiceWorker, validateThemeCss } from '../../scripts/theme.mjs';
 import { build } from '../../scripts/build.mjs';
 import { startPwa } from '../../pwa/serve.mjs';
 import { DEFAULT_ARTIFACT_MANIFEST } from '../../sdk/v2/prover.mjs';
 import * as v from '../../sdk/v2/index.mjs';
-import { d, genesis as fixtureGenesis } from './fixtures.mjs';
+import { findChromiumBinary, openCdpBrowser, spawnWatched } from './cdp.mjs';
+import { activate, apply, boardKey, checkpoint, d, e, fill, genesis as fixtureGenesis, governance, keys, policy } from './fixtures.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -222,6 +225,17 @@ test('renderServiceWorker requires digest markers and rejects unsafe, duplicate,
     }),
     /Invalid SHA-256 digest/,
   );
+  assert.throws(
+    () => renderServiceWorker(swTemplate, {
+      shellName: 'proxeny-shell-1234abcd',
+      shellEntries: {
+        ...sampleShell,
+        './proxeny-core-wasm-1234567890abcdef.wasm': { sha256: '33'.repeat(32), contentType: 'application/octet-stream' },
+      },
+      zkEntries: sampleZk,
+    }),
+    /must use application\/wasm/,
+  );
 });
 
 test('validateThemeCss rejects CSS escape, image-set, and external @import bypasses', () => {
@@ -249,12 +263,15 @@ test('sw.js pins fragment/query/unknown navigations, strips host headers, blocks
   const swTemplate = readFileSync(join(root, 'pwa/sw.js'), 'utf8');
   const indexBytes = new TextEncoder().encode('<html>ok</html>');
   const cssBytes = new TextEncoder().encode('body { color: #111; }');
+  const coreWasmBytes = Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
   const zkWasmBytes = Uint8Array.from([1, 2, 3, 4, 5]);
   const zkZkeyBytes = Uint8Array.from([6, 7, 8, 9, 10]);
   const indexDigest = sha256(indexBytes);
   const cssDigest = sha256(cssBytes);
+  const coreWasmDigest = sha256(coreWasmBytes);
   const zkWasmDigest = sha256(zkWasmBytes);
   const zkZkeyDigest = sha256(zkZkeyBytes);
+  const coreWasmRel = './proxeny-core-wasm-' + coreWasmDigest.slice(0, 16) + '.wasm';
   const zkWasmRel = './artifacts/join_gate-' + zkWasmDigest.slice(0, 16) + '.wasm';
   const zkZkeyRel = './artifacts/join_gate-' + zkZkeyDigest.slice(0, 16) + '.zkey';
 
@@ -264,6 +281,7 @@ test('sw.js pins fragment/query/unknown navigations, strips host headers, blocks
       './': { sha256: indexDigest, contentType: 'text/html; charset=utf-8' },
       './index.html': { sha256: indexDigest, contentType: 'text/html; charset=utf-8' },
       './style.css': { sha256: cssDigest, contentType: 'text/css; charset=utf-8' },
+      [coreWasmRel]: { sha256: coreWasmDigest, contentType: 'application/wasm' },
     },
     zkEntries: {
       [zkWasmRel]: { sha256: zkWasmDigest, contentType: 'application/wasm' },
@@ -271,7 +289,24 @@ test('sw.js pins fragment/query/unknown navigations, strips host headers, blocks
     },
   });
 
+  // SW itself must fail closed on startup if a pinned .wasm shell entry has non-application/wasm Content-Type.
+  const badWasmTypeSw = swTemplate
+    .replace("'proxeny-shell-v9'", "'proxeny-shell-badtype'")
+    .replace(
+      '/* SHELL_ENTRIES */',
+      JSON.stringify({
+        './': { sha256: indexDigest, contentType: 'text/html; charset=utf-8' },
+        [coreWasmRel]: { sha256: coreWasmDigest, contentType: 'application/octet-stream' },
+      }),
+    )
+    .replace('/* ZK_ENTRIES */', JSON.stringify({ [zkWasmRel]: { sha256: zkWasmDigest, contentType: 'application/wasm' } }));
+  assert.throws(
+    () => createSwHarness({ swCode: badWasmTypeSw, fetchHandler: async () => new Response('ok') }),
+    /Pinned WASM asset must use application\/wasm/,
+  );
+
   const staleZkUrl = 'https://app.example/artifacts/old-deadbeef.wasm';
+  const currentCoreWasmUrl = 'https://app.example/' + coreWasmRel.slice(2);
   const currentZkUrl = 'https://app.example/' + zkWasmRel.slice(2);
   const currentZkeyUrl = 'https://app.example/' + zkZkeyRel.slice(2);
   const initialCaches = new Map([
@@ -309,6 +344,10 @@ test('sw.js pins fragment/query/unknown navigations, strips host headers, blocks
       }
       if (url.endsWith('/style.css')) {
         return new Response(cssBytes, { headers: { 'Content-Type': 'text/css; charset=utf-8' } });
+      }
+      if (url === currentCoreWasmUrl) {
+        if (tamperMode === 'core-wasm') return new Response(Uint8Array.from([0xff, 0xff, 0xff]));
+        return new Response(coreWasmBytes, { headers: { 'Content-Type': 'application/wasm' } });
       }
       if (url === currentZkUrl) {
         if (tamperMode === 'zk') return new Response(Uint8Array.from([9, 9, 9]));
@@ -370,6 +409,23 @@ test('sw.js pins fragment/query/unknown navigations, strips host headers, blocks
   assert.equal(cssWithFrag.status, 200);
   assert.equal(await cssWithFrag.text(), 'body { color: #111; }');
   assert.equal(cssWithFrag.headers.get('Content-Type'), 'text/css; charset=utf-8');
+
+  // Pinned proxeny-core-wasm shell entry serves verified application/wasm, rejects query/Range, and evicts on corruption.
+  const cachedCoreWasm = await harness.dispatchFetch(currentCoreWasmUrl);
+  assert.equal(cachedCoreWasm.status, 200);
+  assert.deepEqual(new Uint8Array(await cachedCoreWasm.arrayBuffer()), coreWasmBytes);
+  assert.equal(cachedCoreWasm.headers.get('Content-Type'), 'application/wasm');
+  assert.equal(cachedCoreWasm.headers.get('X-Content-Type-Options'), 'nosniff');
+  assert.equal((await harness.dispatchFetch(currentCoreWasmUrl + '?q=1')).status, 503);
+  assert.equal((await harness.dispatchFetch(currentCoreWasmUrl, { headers: { Range: 'bytes=0-3' } })).status, 503);
+  harness.cacheMap.get('proxeny-shell-cafebabe').set(currentCoreWasmUrl, new Response(Uint8Array.from([0xde, 0xad])));
+  tamperMode = 'core-wasm';
+  assert.equal((await harness.dispatchFetch(currentCoreWasmUrl)).status, 503);
+  assert.equal(harness.cacheMap.get('proxeny-shell-cafebabe').has(currentCoreWasmUrl), false);
+  tamperMode = null;
+  const recoveredCoreWasm = await harness.dispatchFetch(currentCoreWasmUrl);
+  assert.equal(recoveredCoreWasm.status, 200);
+  assert.deepEqual(new Uint8Array(await recoveredCoreWasm.arrayBuffer()), coreWasmBytes);
 
   for (const deniedUrl of [
     'https://app.example/style.css?q=1',
@@ -489,8 +545,43 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
     assert.equal(parsedShellEntries['./'].sha256, parsedShellEntries['./index.html'].sha256);
     assert.ok(Object.hasOwn(parsedShellEntries, './member.js'), 'member.js must be SW-pinned');
     assert.ok(Object.hasOwn(parsedShellEntries, './theme/tokens.css'), 'theme tokens.css must be SW-pinned');
+    const pinnedCoreSha = readFileSync(join(root, 'nix/wasm-core.sha256'), 'utf8').trim();
+    assert.equal(result.wasmCore.wasmSha256, pinnedCoreSha);
+    assert.ok(Object.hasOwn(parsedShellEntries, result.wasmCore.wasmUrl), 'proxeny-core-wasm .wasm must be SW-pinned');
+    assert.equal(parsedShellEntries[result.wasmCore.wasmUrl].sha256, pinnedCoreSha);
+    assert.equal(parsedShellEntries[result.wasmCore.wasmUrl].contentType, 'application/wasm');
+    // Glue is statically bundled into member.js (no separate unverified glue JS file staged or pinned).
+    assert.equal(
+      Object.keys(parsedShellEntries).some(k => /^\.\/proxeny-core-wasm-[0-9a-f]{16}\.js$/u.test(k)),
+      false,
+      'wasm-bindgen glue must be bundled into member.js rather than staged separately',
+    );
+    const memberJs = readFileSync(join(pwaDir, 'member.js'), 'utf8');
+    assert.match(memberJs, /forceInitSync|__wbg_wasmprotocolstate_free/, 'member.js must statically bundle wasm-bindgen glue');
     assert.ok(Object.hasOwn(parsedZkEntries, './artifacts/semaphore-16.wasm'), 'v1 legacy semaphore must be SW-pinned');
     assert.ok(Object.hasOwn(parsedZkEntries, './artifacts/semaphore-16.zkey'), 'v1 legacy zkey must be SW-pinned');
+
+    // Fail closed if proxeny-core-wasm artifacts are missing or tampered.
+    await assert.rejects(
+      build({
+        pwaDir: join(work, 'dist-missing-wasm'),
+        wasmPkgDir: join(work, 'no-wasm-pkg'),
+        v2CircuitsDir: join(work, 'no-circuits'),
+      }),
+      /Missing proxeny-core-wasm artifacts/,
+    );
+    const badWasmPkg = join(work, 'bad-wasm-pkg');
+    mkdirSync(badWasmPkg, { recursive: true });
+    writeFileSync(join(badWasmPkg, 'proxeny_core_wasm_bg.wasm'), Uint8Array.from([0x00, 0x61, 0x73, 0x6d]));
+    writeFileSync(join(badWasmPkg, 'proxeny_core_wasm.js'), 'export function initSync() {}');
+    await assert.rejects(
+      build({
+        pwaDir: join(work, 'dist-bad-wasm'),
+        wasmPkgDir: badWasmPkg,
+        v2CircuitsDir: join(work, 'no-circuits'),
+      }),
+      /WASM core SHA-256 mismatch/,
+    );
 
     // Custom theme CSS external URLs MUST fail build, and custom branding favicon MUST be SW-pinned.
     const badTheme = join(work, 'bad-theme');
@@ -566,12 +657,18 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
     );
     assert.ok(existsSync(join(pwaDir, pinnedSem.slice(2))));
 
-    // serve.mjs serves both legacy and content-addressed artifact paths.
+    // serve.mjs serves both legacy and content-addressed artifact paths plus pinned core WASM.
     const { server, url } = await startPwa({ port: 0, dist: pwaDir });
     try {
       const wasmRes = await fetch(url + '/' + pinnedSem.slice(2));
       assert.equal(wasmRes.status, 200);
       assert.equal(wasmRes.headers.get('Content-Type'), 'application/wasm');
+      const coreWasmRes = await fetch(url + '/' + result.wasmCore.wasmRel);
+      assert.equal(coreWasmRes.status, 200);
+      assert.equal(coreWasmRes.headers.get('Content-Type'), 'application/wasm');
+      assert.equal(sha256(new Uint8Array(await coreWasmRes.arrayBuffer())), pinnedCoreSha);
+      const staleGlueRes = await fetch(url + '/' + result.wasmCore.wasmRel.replace(/\.wasm$/u, '.js'));
+      assert.equal(staleGlueRes.status, 404);
     } finally {
       server.closeAllConnections?.();
       await new Promise(resolve => server.close(resolve));
@@ -672,23 +769,14 @@ test('pwa/index.html CSP meta allows module scripts, wasm-unsafe-eval, and blob/
   }
 });
 
-function findChromiumBinary() {
-  const candidates = [
-    process.env.PROXENY_CHROMIUM_BIN,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    'google-chrome',
-    'chromium',
-    'chromium-browser',
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (candidate.startsWith('/')) {
-      if (existsSync(candidate)) return candidate;
-      continue;
-    }
-    const lookup = spawnSync('which', [candidate], { encoding: 'utf8' });
-    if (lookup.status === 0 && lookup.stdout.trim()) return lookup.stdout.trim();
+function requireOrSkipChromium(t) {
+  const chromiumBin = findChromiumBinary();
+  if (chromiumBin) return chromiumBin;
+  if (process.env.PROXENY_ALLOW_SKIP_BROWSER === '1') {
+    t.skip('Chromium binary not available in pure sandbox');
+    return null;
   }
-  return null;
+  assert.fail('Chromium binary is required for browser probes (set PROXENY_CHROMIUM_BIN or PROXENY_ALLOW_SKIP_BROWSER=1 in pure sandbox)');
 }
 
 function runRolldown(args) {
@@ -712,11 +800,8 @@ test('headless Chrome executes bundled ffjavascript buildBn128 under pwa/index.h
     t.skip('Skipping Chrome probe for non-CSP mutant');
     return;
   }
-  const chromiumBin = findChromiumBinary();
-  if (!chromiumBin) {
-    t.skip('Chromium binary not available in sandbox');
-    return;
-  }
+  const chromiumBin = requireOrSkipChromium(t);
+  if (!chromiumBin) return;
   const indexHtml = readFileSync(join(root, 'pwa/index.html'), 'utf8');
   const cspMatch = /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/u.exec(indexHtml);
   assert.ok(cspMatch);
@@ -759,7 +844,7 @@ Promise.race([
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const profileDir = join(work, 'chrome-profile');
-  const child = spawn(chromiumBin, [
+  const { child, killGroup } = spawnWatched(chromiumBin, [
     '--headless=new',
     '--no-sandbox',
     '--disable-gpu',
@@ -770,7 +855,7 @@ Promise.race([
     '--disable-default-apps',
     `--user-data-dir=${profileDir}`,
     `http://127.0.0.1:${port}/`,
-  ], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  ]);
   let stderr = '';
   child.stderr.on('data', chunk => { stderr += chunk; });
   const exited = new Promise(resolve => child.once('exit', resolve));
@@ -781,14 +866,599 @@ Promise.race([
     ]);
     assert.equal(outcome, 'OK');
   } finally {
-    try {
-      process.kill(-child.pid, 'SIGKILL');
-    } catch {
-      // Process group already exited.
-    }
+    killGroup('SIGKILL');
     await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))]);
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
+    rmSync(work, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+function buildLiveV2LogFixture(deadlineSecs) {
+  const g = structuredClone(fixtureGenesis);
+  const s0 = v.V2ClientState.fromGenesis(g);
+  const item1 = policy(s0);
+  const s1 = apply(s0, item1);
+  const epoch = s1.latestEpoch === null ? e : s1.latestEpoch + 1n;
+  const base = new Group(s1.admissionRoster(epoch)).root;
+  const heads = s1.typeHeads;
+  const auditNote = [
+    heads.map(h => [String(h.count), String(h.lastSeq), hex(h.chainHash)]),
+    String(base),
+    String(deadlineSecs),
+    'normal',
+  ];
+  const openPayload = {
+    kind: 'OpenEpoch',
+    epoch: String(epoch),
+    opens_at_secs: String(deadlineSecs),
+    audit_checkpoint_size: String(s1.treeSize),
+    audit_checkpoint_root: hex(s1.rootHash),
+    audit_note_digest: v.epochAuditNoteDigest(heads, base, deadlineSecs, 'normal'),
+    ban_list_digest: v.banListDigest(s1.globalBans),
+    ban_entries: s1.globalBans.map(pair => pair.map(String)),
+    read_token_hash: keys.readTokenHash,
+    epoch_key_commit: v.epochKeyCommitE(d, epoch, boardKey),
+    prev_key_wrap: null,
+    admission_cutoff_seq: String(s1.treeSize),
+    admin_key_wraps: [{
+      member_index: '0',
+      xwing_ct: v.encodeBase64(fill(1120, 0)),
+      aead_nonce: '00'.repeat(12),
+      wrapped_board_key: '00'.repeat(48),
+    }],
+  };
+  const item2 = governance(s1, openPayload, { auditNote });
+  const s2 = apply(s1, item2);
+  const item3 = activate(s2);
+  const logEntries = [item1, item2, item3];
+  const rawLeaves = [];
+  const blobs = new Map();
+  const evidenceMap = new Map();
+  let state = s0;
+  for (const item of logEntries) {
+    const raw = v.encodeStateLeaf(item.leaf);
+    rawLeaves.push(raw);
+    for (const [k, bytes] of item.companions?.blobs ?? []) blobs.set(k, bytes);
+    if (item.companions?.aux_json !== undefined) {
+      evidenceMap.set(String(item.leaf.header.logSeq), item.companions.aux_json);
+    }
+    state = state.applyLeaf(item.leaf, raw, item.companions);
+  }
+  const signedCheckpoint = checkpoint(state);
+  const govRecords = logEntries
+    .filter(item => item.leaf.class === v.StateLeafClass.AuthorityGov)
+    .map(item => {
+      const payloadHex = hex(item.leaf.payloadDigest);
+      return {
+        leaf: {
+          raw_leaf: hex(v.encodeStateLeaf(item.leaf)),
+          aux_json: item.companions.aux_json,
+        },
+        payload: hex(blobs.get(payloadHex)),
+      };
+    });
+  return { genesis: g, state, rawLeaves, blobs, evidenceMap, signedCheckpoint, govRecords };
+}
+
+function startMockV2Coordinator(initialFixture) {
+  let fixture = initialFixture;
+  let requestCount = 0;
+  let checkpointOverride = null;
+  const corsHeaders = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'X-Proxeny-Deployment, Content-Type',
+    'Access-Control-Expose-Headers': 'X-Proxeny-Control-Seq, X-Proxeny-Total-Pages',
+  };
+  const server = createServer((req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, corsHeaders);
+      res.end();
+      return;
+    }
+    requestCount += 1;
+    if (reqUrl.pathname === '/v2/bootstrap') {
+      res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        genesis: fixture.genesis,
+        signed_checkpoint: checkpointOverride ?? fixture.signedCheckpoint,
+        governance: fixture.govRecords,
+      }));
+      return;
+    }
+    if (reqUrl.pathname === '/v2/checkpoint/head') {
+      res.writeHead(200, {
+        ...corsHeaders,
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Proxeny-Control-Seq': '0',
+      });
+      res.end(checkpointOverride ?? fixture.signedCheckpoint);
+      return;
+    }
+    const tileMatch = /^\/v2\/tile\/data\/(\d+)(?:\.p\/(\d+))?$/u.exec(reqUrl.pathname);
+    if (tileMatch) {
+      const start = Number(tileMatch[1]) * 256;
+      const width = tileMatch[2] ? Number(tileMatch[2]) : 256;
+      const chunk = fixture.rawLeaves.slice(start, start + width);
+      const out = new Uint8Array(chunk.reduce((sum, x) => sum + x.length, 0));
+      let off = 0;
+      for (const c of chunk) {
+        out.set(c, off);
+        off += c.length;
+      }
+      res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/octet-stream' });
+      res.end(out);
+      return;
+    }
+    const blobMatch = /^\/v2\/blobs\/([0-9a-f]{64})$/u.exec(reqUrl.pathname);
+    if (blobMatch && fixture.blobs.has(blobMatch[1])) {
+      res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/octet-stream' });
+      res.end(fixture.blobs.get(blobMatch[1]));
+      return;
+    }
+    const evMatch = /^\/v2\/state-log\/evidence\/(\d+)$/u.exec(reqUrl.pathname);
+    if (evMatch && fixture.evidenceMap.has(evMatch[1])) {
+      res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(fixture.evidenceMap.get(evMatch[1])));
+      return;
+    }
+    res.writeHead(404, { ...corsHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('not found: ' + reqUrl.pathname);
+  });
+  return {
+    server,
+    getRequestCount: () => requestCount,
+    setCheckpointOverride: note => { checkpointOverride = note; },
+    setFixture: nextFixture => { fixture = nextFixture; },
+  };
+}
+
+test('spawnWatched parent-death watchdog kills grandchild process group on SIGKILL and SIGTERM', async () => {
+  const cdpModuleUrl = new URL('./cdp.mjs', import.meta.url).href;
+  for (const sig of ['SIGTERM', 'SIGKILL']) {
+    const parentScript = `
+      import { spawnWatched } from ${JSON.stringify(cdpModuleUrl)};
+      const { child } = spawnWatched(process.execPath, ['-e', 'console.log("GRANDCHILD:" + process.pid); setInterval(() => {}, 10000);']);
+      child.stdout.on('data', chunk => process.stdout.write(chunk));
+      setInterval(() => {}, 10000);
+    `;
+    const parent = spawn(process.execPath, ['--input-type=module', '-e', parentScript], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    const grandchildPid = await new Promise((resolvePid, rejectPid) => {
+      const timer = setTimeout(() => rejectPid(new Error('Timed out waiting for grandchild pid: ' + out)), 5_000);
+      parent.stdout.on('data', chunk => {
+        out += chunk;
+        const m = /GRANDCHILD:(\d+)/u.exec(out);
+        if (m) {
+          clearTimeout(timer);
+          resolvePid(Number(m[1]));
+        }
+      });
+      parent.once('exit', code => {
+        clearTimeout(timer);
+        rejectPid(new Error(`Parent exited early (${code}): ${out}`));
+      });
+    });
+
+    // Confirm grandchild is alive, then kill parent with SIGTERM or SIGKILL.
+    process.kill(grandchildPid, 0);
+    parent.kill(sig);
+    await new Promise(resolve => parent.once('exit', resolve));
+
+    // Poll up to 3s for grandchild to be terminated by watchdog/signal handler.
+    let dead = false;
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(grandchildPid, 0);
+        await new Promise(r => setTimeout(r, 30));
+      } catch (err) {
+        if (err.code === 'ESRCH') {
+          dead = true;
+          break;
+        }
+      }
+    }
+    if (!dead) {
+      try { process.kill(grandchildPid, 'SIGKILL'); } catch { /* ignore */ }
+    }
+    assert.equal(dead, true, `Grandchild pid ${grandchildPid} survived parent ${sig}`);
+  }
+});
+
+test('headless Chrome live SW + flagged pwa/v2/session + open-lease heartbeat probe', async t => {
+  if (process.env.PROXENY_SKIP_CHROME_PROBE === '1') {
+    t.skip('Skipping Chrome probe for non-CSP mutant');
+    return;
+  }
+  const chromiumBin = requireOrSkipChromium(t);
+  if (!chromiumBin) return;
+  const work = mkdtempSync(join(tmpdir(), 'proxeny-v2-live-probe-'));
+  const pwaDir = join(work, 'dist');
+  const profileDir = join(work, 'chrome-profile');
+  const pinnedCoreSha = readFileSync(join(root, 'nix/wasm-core.sha256'), 'utf8').trim();
+  const buildResult = await build({ pwaDir, v2CircuitsDir: join(work, 'no-circuits') });
+
+  const futureDeadline = Math.floor(Date.now() / 1000) + 86_400;
+  const fixture = buildLiveV2LogFixture(futureDeadline);
+  const mockCoord = startMockV2Coordinator(fixture);
+  await new Promise(resolve => mockCoord.server.listen(0, '127.0.0.1', resolve));
+  const coordPort = mockCoord.server.address().port;
+
+  writeFileSync(join(pwaDir, 'community.json'), JSON.stringify({
+    protocolVersion: 2,
+    deploymentId: d,
+    communityName: 'Live V2 Probe',
+    coordinatorUrl: `http://127.0.0.1:${coordPort}`,
+    bootstrapUrl: './bootstrap.json',
+    genesis: fixture.genesis,
+    anchor: {
+      origin: fixture.genesis.origin,
+      coord_checkpoint_pk: fixture.genesis.coord_checkpoint_pk,
+      witnesses: [],
+      threshold_k: '0',
+      trust_mode: v.WitnessTrustMode.UnwitnessedStatic,
+      relation: v.AnchorGenesisRelation.Initial,
+    },
+    categories: ['General'],
+  }));
+  writeFileSync(join(pwaDir, 'bootstrap.json'), JSON.stringify({
+    signed_checkpoint: fixture.signedCheckpoint,
+  }));
+
+  const { server: pwaServer, url: pwaUrl } = await startPwa({ port: 0, dist: pwaDir });
+  let cdp = null;
+  try {
+    cdp = await openCdpBrowser(chromiumBin, profileDir);
+
+    const waitForRuntimeExpr = `(async () => {
+      const deadline = Date.now() + 8000;
+      while (!window.__proxenyV2Runtime && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 50));
+      }
+      if (!window.__proxenyV2Runtime) {
+        const msg = document.getElementById('message')?.textContent ?? '';
+        throw new Error('Timed out waiting for __proxenyV2Runtime at ' + location.href + '; message=' + msg);
+      }
+      return {
+        gate: window.__proxenyV2Runtime.gate,
+        decision: window.__proxenyV2Runtime.decision ?? null,
+        wasmSha256: window.__proxenyV2Runtime.wasmSha256 ?? null,
+        posture: window.__proxenyV2Runtime.getPosture(),
+        treeSize: window.__proxenyV2Runtime.getTreeSize ? window.__proxenyV2Runtime.getTreeSize() : null,
+        openId: window.__proxenyV2Runtime.getEffectiveOpenId ? window.__proxenyV2Runtime.getEffectiveOpenId() : null,
+        controlled: Boolean(navigator.serviceWorker?.controller),
+        badgeText: document.getElementById('badge')?.textContent ?? '',
+        badgeWarn: Boolean(document.getElementById('badge')?.classList.contains('warn')),
+        messageText: document.getElementById('message')?.textContent ?? '',
+        authHidden: Boolean(document.getElementById('auth-screen')?.hidden),
+      };
+    })()`;
+
+    const waitForRuntime = async (tab = cdp) => {
+      try {
+        return await tab.evaluate(waitForRuntimeExpr);
+      } catch (err) {
+        throw new Error(`${err.message}\npageErrors=${JSON.stringify(tab.pageErrors)}`);
+      }
+    };
+
+    // Probe 1: without ?v2=1, v2 runtime stays disabled with zero Coordinator requests and v1 auth hidden.
+    await cdp.navigate(pwaUrl + '/');
+    const disabledState = await waitForRuntime();
+    assert.equal(disabledState.gate, 'disabled');
+    assert.equal(disabledState.posture, null);
+    assert.equal(disabledState.badgeText, 'v2 Disabled');
+    assert.equal(disabledState.authHidden, true);
+    assert.equal(mockCoord.getRequestCount(), 0);
+
+    // Probe 2: with ?v2=1, SW caches pinned core WASM (glue bundled in member.js), v2 session boots Ready, and heartbeat updates IndexedDB lease.
+    await cdp.navigate(pwaUrl + '/?v2=1');
+    const enabledState = await waitForRuntime();
+    assert.equal(enabledState.gate, 'enabled');
+    assert.equal(enabledState.wasmSha256, pinnedCoreSha);
+    assert.equal(enabledState.posture?.gate, 'ready', JSON.stringify(enabledState.posture));
+    assert.equal(enabledState.badgeText, 'v2 Verified');
+    assert.equal(enabledState.badgeWarn, false);
+    assert.equal(enabledState.authHidden, true);
+    assert.equal(enabledState.treeSize, '3');
+    assert.ok(typeof enabledState.openId === 'string' && enabledState.openId.length > 0);
+    assert.ok(mockCoord.getRequestCount() > 0);
+
+    const swAndLeaseCheck = await cdp.evaluate(`(async () => {
+      await navigator.serviceWorker.ready;
+      const cache = await caches.open(${JSON.stringify(buildResult.shellName)});
+      const keys = (await cache.keys()).map(r => new URL(r.url).pathname);
+      async function readLease() {
+        const db = await new Promise((resolve, reject) => {
+          const req = indexedDB.open('proxeny-v2', 3);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        try {
+          return await new Promise((resolve, reject) => {
+            const req = db.transaction('appOpenLeases').objectStore('appOpenLeases').get('__proxeny_origin_app_open_lease__');
+            req.onsuccess = () => resolve(req.result ? JSON.parse(req.result) : null);
+            req.onerror = () => reject(req.error);
+          });
+        } finally {
+          db.close();
+        }
+      }
+      const before = await readLease();
+      await new Promise(r => setTimeout(r, 1100));
+      await window.__proxenyV2Runtime.beatHeartbeat();
+      const after = await readLease();
+      return { keys, before, after };
+    })()`);
+
+    assert.ok(
+      swAndLeaseCheck.keys.includes('/' + buildResult.wasmCore.wasmRel),
+      'SW shell cache must contain pinned core .wasm: ' + JSON.stringify(swAndLeaseCheck.keys),
+    );
+    assert.equal(
+      swAndLeaseCheck.keys.some(k => /^\/proxeny-core-wasm-[0-9a-f]{16}\.js$/u.test(k)),
+      false,
+      'SW cache must not contain separate unbundled glue JS',
+    );
+    assert.equal(swAndLeaseCheck.before?.openId, enabledState.openId);
+    assert.equal(swAndLeaseCheck.after?.openId, enabledState.openId);
+    assert.ok(
+      swAndLeaseCheck.after.lastActiveAtSec >= swAndLeaseCheck.before.lastActiveAtSec + 1,
+      `Expected heartbeat to advance lastActiveAtSec (${swAndLeaseCheck.before.lastActiveAtSec} -> ${swAndLeaseCheck.after.lastActiveAtSec})`,
+    );
+
+    // Probe 3: reload under active SW controller and confirm pinned SW serves WASM + session stays Ready.
+    await cdp.navigate(pwaUrl + '/?v2=1');
+    const controlledState = await waitForRuntime();
+    assert.equal(controlledState.controlled, true, 'Reloaded page must be controlled by live pinned SW');
+    assert.equal(controlledState.gate, 'enabled');
+    assert.equal(controlledState.posture?.gate, 'ready');
+    assert.equal(controlledState.treeSize, '3');
+    assert.equal(controlledState.openId, enabledState.openId);
+
+    // Probe 4: Multi-tab lagging-tab catch-up + cross-tab alarm broadcast.
+    // Open Tab 2 at treeSize 3, grow the log to treeSize 4, sync Tab 1 first, then sync lagging Tab 2.
+    const tab2 = await cdp.openTab(pwaUrl + '/?v2=1');
+    const tab2Ready = await waitForRuntime(tab2);
+    assert.equal(tab2Ready.posture?.gate, 'ready');
+    assert.equal(tab2Ready.badgeText, 'v2 Verified');
+    assert.equal(tab2Ready.treeSize, '3');
+
+    const item4 = policy(fixture.state);
+    const raw4 = v.encodeStateLeaf(item4.leaf);
+    const state4 = fixture.state.applyLeaf(item4.leaf, raw4, item4.companions);
+    const cp4 = checkpoint(state4);
+    const blobs4 = new Map(fixture.blobs);
+    for (const [k, bytes] of item4.companions?.blobs ?? []) blobs4.set(k, bytes);
+    const evidence4 = new Map(fixture.evidenceMap);
+    if (item4.companions?.aux_json !== undefined) {
+      evidence4.set(String(item4.leaf.header.logSeq), item4.companions.aux_json);
+    }
+    const payloadHex4 = hex(item4.leaf.payloadDigest);
+    const fixture4 = {
+      ...fixture,
+      state: state4,
+      rawLeaves: [...fixture.rawLeaves, raw4],
+      blobs: blobs4,
+      evidenceMap: evidence4,
+      signedCheckpoint: cp4,
+      govRecords: [
+        ...fixture.govRecords,
+        {
+          leaf: { raw_leaf: hex(raw4), aux_json: item4.companions.aux_json },
+          payload: hex(blobs4.get(payloadHex4)),
+        },
+      ],
+    };
+    mockCoord.setFixture(fixture4);
+    writeFileSync(join(pwaDir, 'bootstrap.json'), JSON.stringify({ signed_checkpoint: cp4 }));
+
+    const tab1Grew = await cdp.evaluate(`window.__proxenyV2Runtime.sync()`);
+    assert.equal(tab1Grew.gate, 'ready', JSON.stringify(tab1Grew));
+    assert.equal((await waitForRuntime()).treeSize, '4');
+
+    // Lagging Tab 2 (in-memory treeSize 3, persisted pin treeSize 4) MUST catch up cleanly without halting.
+    const tab2CaughtUp = await tab2.evaluate(`window.__proxenyV2Runtime.sync()`);
+    assert.equal(tab2CaughtUp.gate, 'ready', JSON.stringify(tab2CaughtUp));
+    const tab2DomAfterCatchup = await waitForRuntime(tab2);
+    assert.equal(tab2DomAfterCatchup.treeSize, '4');
+    assert.equal(tab2DomAfterCatchup.badgeText, 'v2 Verified');
+    assert.equal(tab2DomAfterCatchup.badgeWarn, false);
+
+    // Now trigger a rollback in Tab 1 and verify Tab 2 halts immediately via cross-tab alarm broadcast.
+    const rolledBackState = apply(v.V2ClientState.fromGenesis(fixture.genesis), policy(v.V2ClientState.fromGenesis(fixture.genesis)));
+    mockCoord.setCheckpointOverride(checkpoint(rolledBackState));
+    const tab1AlarmPosture = await cdp.evaluate(`window.__proxenyV2Runtime.sync()`);
+    assert.equal(tab1AlarmPosture.gate, 'halted_compromise');
+    const tab1Dom = await waitForRuntime();
+    assert.equal(tab1Dom.badgeText, 'Security Alarm');
+    assert.equal(tab1Dom.badgeWarn, true);
+
+    const tab2Halted = await tab2.evaluate(`(async () => {
+      const deadline = Date.now() + 4000;
+      while (window.__proxenyV2Runtime.getPosture()?.gate !== 'halted_compromise' && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 25));
+      }
+      return {
+        gate: window.__proxenyV2Runtime.getPosture()?.gate ?? null,
+        badgeText: document.getElementById('badge')?.textContent ?? '',
+        badgeWarn: Boolean(document.getElementById('badge')?.classList.contains('warn')),
+      };
+    })()`);
+    assert.equal(tab2Halted.gate, 'halted_compromise', 'Open Tab 2 must halt immediately on cross-tab alarm broadcast');
+    assert.equal(tab2Halted.badgeText, 'Security Alarm');
+    assert.equal(tab2Halted.badgeWarn, true);
+
+    // Probe 5: Persisted alarm is NEVER masked by ?v2=0 or flag-off /.
+    for (const url of [pwaUrl + '/?v2=0', pwaUrl + '/']) {
+      await cdp.navigate(url);
+      const alarmReload = await waitForRuntime();
+      assert.equal(alarmReload.gate, 'halted_compromise', url);
+      assert.equal(alarmReload.badgeText, 'Security Alarm', url);
+      assert.equal(alarmReload.badgeWarn, true, url);
+      assert.equal(alarmReload.authHidden, true, url);
+    }
+    assert.deepEqual(cdp.pageErrors, [], 'Unexpected browser page errors: ' + cdp.pageErrors.join('; '));
+    await cdp.close();
+    cdp = null;
+
+    // Probe 6 (Critical): v2-bound origin refuses silent downgrade to v1, explicit protocolVersion: 1,
+    // or string protocolVersion: "2", persisting and rendering Security Alarm; whereas transient
+    // non-JSON / HTTP errors render v2 Offline without permanently locking the device out.
+    mockCoord.setCheckpointOverride(null);
+    const validV2CommunityJson = JSON.stringify({
+      protocolVersion: 2,
+      deploymentId: d,
+      communityName: 'Live V2 Probe',
+      coordinatorUrl: `http://127.0.0.1:${coordPort}`,
+      bootstrapUrl: './bootstrap.json',
+      genesis: fixture.genesis,
+      anchor: {
+        origin: fixture.genesis.origin,
+        coord_checkpoint_pk: fixture.genesis.coord_checkpoint_pk,
+        witnesses: [],
+        threshold_k: '0',
+        trust_mode: v.WitnessTrustMode.UnwitnessedStatic,
+        relation: v.AnchorGenesisRelation.Initial,
+      },
+      categories: ['General'],
+    });
+    const downgradePayloads = [
+      {
+        label: 'omitted-v1',
+        body: JSON.stringify({
+          deploymentId: 'downgrade-v1-attempt',
+          communityName: 'Downgraded V1',
+          coordinatorUrl: `http://127.0.0.1:${coordPort}`,
+          directoryUrl: `http://127.0.0.1:${coordPort}`,
+          manifestFingerprint: '00'.repeat(32),
+          categories: ['General'],
+        }),
+      },
+      {
+        label: 'explicit-v1',
+        body: JSON.stringify({
+          protocolVersion: 1,
+          deploymentId: 'downgrade-explicit-v1',
+          communityName: 'Explicit V1',
+          coordinatorUrl: `http://127.0.0.1:${coordPort}`,
+          directoryUrl: `http://127.0.0.1:${coordPort}`,
+          manifestFingerprint: '00'.repeat(32),
+          categories: ['General'],
+        }),
+      },
+      {
+        label: 'string-v2',
+        body: JSON.stringify({
+          protocolVersion: '2',
+          deploymentId: d,
+          communityName: 'String V2',
+          coordinatorUrl: `http://127.0.0.1:${coordPort}`,
+          categories: ['General'],
+        }),
+      },
+    ];
+    for (const payload of downgradePayloads) {
+      writeFileSync(join(pwaDir, 'community.json'), validV2CommunityJson);
+      const downgradeProfile = join(work, `chrome-downgrade-${payload.label}`);
+      cdp = await openCdpBrowser(chromiumBin, downgradeProfile);
+      await cdp.navigate(pwaUrl + '/?v2=1');
+      const preDowngrade = await waitForRuntime();
+      assert.equal(preDowngrade.posture?.gate, 'ready', payload.label);
+      writeFileSync(join(pwaDir, 'community.json'), payload.body);
+      await cdp.navigate(pwaUrl + '/');
+      const downgraded = await waitForRuntime();
+      assert.equal(downgraded.gate, 'halted_compromise', payload.label);
+      assert.equal(downgraded.decision, 'halt_downgrade_alarm', payload.label);
+      assert.equal(downgraded.badgeText, 'Security Alarm', payload.label);
+      assert.equal(downgraded.badgeWarn, true, payload.label);
+      assert.equal(downgraded.authHidden, true, payload.label);
+      assert.match(downgraded.messageText, /downgrade/i, payload.label);
+      // Confirm the alarm persisted even after restoring valid v2 community.json.
+      writeFileSync(join(pwaDir, 'community.json'), validV2CommunityJson);
+      await cdp.navigate(pwaUrl + '/?v2=1');
+      const persistedAfterRestore = await waitForRuntime();
+      assert.equal(persistedAfterRestore.gate, 'halted_compromise', payload.label);
+      assert.equal(persistedAfterRestore.decision, 'halt_persisted_alarm', payload.label);
+      assert.equal(persistedAfterRestore.badgeText, 'Security Alarm', payload.label);
+      await cdp.close();
+      cdp = null;
+    }
+
+    // Probe 6b: Non-JSON (e.g. captive portal) on a v2-bound origin renders v2 Offline (NOT permanent alarm)
+    // and recovers cleanly to v2 Verified once valid v2 community.json is served again.
+    writeFileSync(join(pwaDir, 'community.json'), validV2CommunityJson);
+    const offlineRecoveryProfile = join(work, 'chrome-offline-config-recovery');
+    cdp = await openCdpBrowser(chromiumBin, offlineRecoveryProfile);
+    await cdp.navigate(pwaUrl + '/?v2=1');
+    assert.equal((await waitForRuntime()).posture?.gate, 'ready');
+    writeFileSync(join(pwaDir, 'community.json'), '<html>captive portal</html>');
+    await cdp.navigate(pwaUrl + '/?v2=1');
+    const offlineState = await waitForRuntime();
+    assert.equal(offlineState.gate, 'not_synced');
+    assert.equal(offlineState.decision, 'v2_config_offline');
+    assert.equal(offlineState.badgeText, 'v2 Offline');
+    assert.equal(offlineState.badgeWarn, false);
+    assert.equal(offlineState.authHidden, true);
+    writeFileSync(join(pwaDir, 'community.json'), validV2CommunityJson);
+    await cdp.navigate(pwaUrl + '/?v2=1');
+    const recoveredConfigState = await waitForRuntime();
+    assert.equal(recoveredConfigState.posture?.gate, 'ready');
+    assert.equal(recoveredConfigState.badgeText, 'v2 Verified');
+    await cdp.close();
+    cdp = null;
+
+    // Probe 7: Tampered .wasm on first load renders Security Alarm (not neutral Locked).
+    const tamperDir = join(work, 'dist-tamper');
+    const tamperBuild = await build({ pwaDir: tamperDir, v2CircuitsDir: join(work, 'no-circuits') });
+    writeFileSync(join(tamperDir, 'community.json'), JSON.stringify({
+      protocolVersion: 2,
+      deploymentId: d,
+      communityName: 'Tamper Probe',
+      coordinatorUrl: `http://127.0.0.1:${coordPort}`,
+      bootstrapUrl: './bootstrap.json',
+      genesis: fixture.genesis,
+      anchor: {
+        origin: fixture.genesis.origin,
+        coord_checkpoint_pk: fixture.genesis.coord_checkpoint_pk,
+        witnesses: [],
+        threshold_k: '0',
+        trust_mode: v.WitnessTrustMode.UnwitnessedStatic,
+        relation: v.AnchorGenesisRelation.Initial,
+      },
+      categories: ['General'],
+    }));
+    writeFileSync(join(tamperDir, 'bootstrap.json'), JSON.stringify({ signed_checkpoint: fixture.signedCheckpoint }));
+    const wasmDiskPath = join(tamperDir, tamperBuild.wasmCore.wasmRel);
+    const tamperedBytes = Uint8Array.from(readFileSync(wasmDiskPath));
+    tamperedBytes[tamperedBytes.length - 1] ^= 0xff;
+    writeFileSync(wasmDiskPath, tamperedBytes);
+    const { server: tamperServer, url: tamperUrl } = await startPwa({ port: 0, dist: tamperDir });
+    try {
+      const tamperProfile = join(work, 'chrome-tamper-profile');
+      cdp = await openCdpBrowser(chromiumBin, tamperProfile);
+      await cdp.navigate(tamperUrl + '/?v2=1');
+      const tamperState = await waitForRuntime();
+      assert.equal(tamperState.gate, 'halted_integrity');
+      assert.equal(tamperState.badgeText, 'Security Alarm');
+      assert.equal(tamperState.badgeWarn, true);
+      assert.equal(tamperState.authHidden, true);
+      assert.match(tamperState.messageText, /SHA-256 mismatch/i);
+    } finally {
+      tamperServer.closeAllConnections?.();
+      await new Promise(resolve => tamperServer.close(resolve));
+    }
+  } finally {
+    if (cdp) await cdp.close();
+    pwaServer.closeAllConnections?.();
+    await new Promise(resolve => pwaServer.close(resolve));
+    mockCoord.server.closeAllConnections?.();
+    await new Promise(resolve => mockCoord.server.close(resolve));
     rmSync(work, { recursive: true, force: true, maxRetries: 5 });
   }
 });

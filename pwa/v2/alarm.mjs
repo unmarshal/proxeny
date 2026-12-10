@@ -1,6 +1,7 @@
 import { WitnessTrustMode } from '../../sdk/v2/config.mjs';
 import { AuditAlarmKind, V2AuditAlarm } from '../../sdk/v2/state.mjs';
 import { V2HttpError } from '../../sdk/v2/transport.mjs';
+import { WasmTrapResetError } from '../../sdk/v2/wasm.mjs';
 import { PinPersistenceStatus, StoragePersistenceState } from './storage.mjs';
 
 export const SessionGate = Object.freeze({
@@ -10,6 +11,13 @@ export const SessionGate = Object.freeze({
   HaltedTrustFailure: 'halted_trust_failure',
   HaltedTransportPolicy: 'halted_transport_policy',
   HaltedPinUnavailable: 'halted_pin_unavailable',
+  HaltedRuntimeFault: 'halted_runtime_fault',
+});
+
+export const WasmTrapState = Object.freeze({
+  None: 'none',
+  Recoverable: 'recoverable',
+  Exhausted: 'exhausted',
 });
 
 export const BannerSeverity = Object.freeze({
@@ -30,6 +38,7 @@ export const UiBannerKind = Object.freeze({
   StorageNotPersistent: 'storage_not_persistent',
   NetworkOffline: 'network_offline',
   ServerRefused: 'server_refused',
+  WasmRuntimeFault: 'wasm_runtime_fault',
 });
 
 function describeAuditAlarm(kind, message) {
@@ -77,6 +86,7 @@ export function evaluateSessionPosture({
   storagePersistence = null,
   hasSyncedState = false,
   lastVerifiedAt = null,
+  wasmTrapState = WasmTrapState.None,
 }) {
   const banners = [];
   let gate = hasSyncedState ? SessionGate.Ready : SessionGate.NotSynced;
@@ -170,6 +180,22 @@ export function evaluateSessionPosture({
         severity: BannerSeverity.Warning,
         message: `Coordinator refused request (${syncError.status}): ${syncError.message}`,
       });
+    } else if (syncError instanceof WasmTrapResetError) {
+      if (wasmTrapState === WasmTrapState.Exhausted) {
+        gate = SessionGate.HaltedRuntimeFault;
+        banners.unshift({
+          kind: UiBannerKind.WasmRuntimeFault,
+          severity: BannerSeverity.Warning,
+          message: 'Local WebAssembly runtime repeatedly trapped; automatic sync paused. Reload the page to retry.',
+        });
+      } else {
+        gate = hasSyncedState ? SessionGate.Ready : SessionGate.NotSynced;
+        banners.push({
+          kind: UiBannerKind.WasmRuntimeFault,
+          severity: BannerSeverity.Warning,
+          message: 'Local WebAssembly runtime reset after a transient trap; automatic sync will retry after backoff.',
+        });
+      }
     } else {
       gate = SessionGate.HaltedTrustFailure;
       banners.unshift({

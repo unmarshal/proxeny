@@ -4,6 +4,10 @@ import { fileURLToPath } from 'node:url';
 
 const suites = ['wire', 'replay', 'sync', 'client', 'prover', 'signals', 'config', 'sw', 'pwa_session', 'mutation_gate'];
 const files = suites.map(name => fileURLToPath(new URL('./v2/' + name + '.mjs', import.meta.url)));
-const result = spawnSync(process.execPath, ['--experimental-test-module-mocks', '--test', ...files], { stdio: 'inherit' });
+const result = spawnSync(
+  process.execPath,
+  ['--experimental-test-module-mocks', '--test', '--test-timeout=120000', ...files],
+  { stdio: 'inherit' },
+);
 if (result.error) throw result.error;
 process.exitCode = result.status ?? 1;

@@ -67,8 +67,12 @@ export function createMemoryV2Store({
   const withLock = createLocalMutex();
 
   return {
+    isAvailable: durabilityAvailable,
     async readPin(deploymentId) {
       return pins.get(deploymentId) ?? null;
+    },
+    async listPinKeys() {
+      return [...pins.keys()];
     },
     async savePin(deploymentId, previous, value) {
       if (!durabilityAvailable) return PinPersistenceStatus.Unavailable;
@@ -118,6 +122,20 @@ function idbRead(db, storeName, key) {
   return new Promise((resolve, reject) => {
     const request = db.transaction(storeName).objectStore(storeName).get(key);
     request.onsuccess = () => resolve(request.result ?? null);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function idbGetAllKeys(db, storeName) {
+  if (!db) return Promise.resolve([]);
+  return new Promise((resolve, reject) => {
+    const store = db.transaction(storeName).objectStore(storeName);
+    if (typeof store.getAllKeys !== 'function') {
+      resolve([]);
+      return;
+    }
+    const request = store.getAllKeys();
+    request.onsuccess = () => resolve(Array.isArray(request.result) ? request.result.map(String) : []);
     request.onerror = () => reject(request.error);
   });
 }
@@ -177,7 +195,9 @@ export async function createIndexedDbV2Store({ dbName = 'proxeny-v2' } = {}) {
     return fallbackLock(name, fn);
   }
   return {
+    isAvailable: Boolean(db),
     readPin: key => idbRead(db, 'pins', key),
+    listPinKeys: () => idbGetAllKeys(db, 'pins'),
     savePin: (key, prev, val) => idbCasSave(db, 'pins', key, prev, val),
     readProgress: key => idbRead(db, 'progress', key),
     saveProgress: (key, prev, val) => idbCasSave(db, 'progress', key, prev, val),

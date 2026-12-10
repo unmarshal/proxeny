@@ -1,8 +1,8 @@
-// Hash-pinned shell and ZK artifact delivery.
+// Hash-pinned shell (including proxeny-core-wasm) and ZK artifact delivery.
 // Every in-scope navigation serves the verified pinned shell, headers are rebuilt from
 // a fixed Content-Type allowlist, and unpinned ./artifacts/ URLs fail closed (503).
 // Dynamic config (community.json, bootstrap.json) and API routes stay strictly network-only.
-const SHELL = 'proxeny-shell-v8';
+const SHELL = 'proxeny-shell-v9';
 const ZK_CACHE = 'proxeny-zk-v1';
 const KEEP_CACHES = new Set([SHELL, ZK_CACHE]);
 
@@ -14,8 +14,18 @@ const rootShellUrl = new URL('./', scopeUrl).href;
 const communityJsonUrl = new URL('./community.json', scopeUrl).href;
 const bootstrapJsonUrl = new URL('./bootstrap.json', scopeUrl).href;
 
+function assertPinnedShellEntry(path, entry) {
+  if (path.endsWith('.wasm') && entry.contentType !== 'application/wasm') {
+    throw new Error('Pinned WASM asset must use application/wasm Content-Type');
+  }
+  return entry;
+}
+
 const shellEntries = new Map(
-  Object.entries(RAW_SHELL_ENTRIES).map(([path, entry]) => [new URL(path, scopeUrl).href, entry]),
+  Object.entries(RAW_SHELL_ENTRIES).map(([path, entry]) => [
+    new URL(path, scopeUrl).href,
+    assertPinnedShellEntry(path, entry),
+  ]),
 );
 
 const zkEntries = new Map(

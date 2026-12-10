@@ -186,7 +186,8 @@ export function deploymentHash(deploymentId) {
   return reduceFieldOrder(sha512(canonical([DEPLOYMENT_PREFIX, deployment(deploymentId)])));
 }
 
-export const BAN_SENTINEL = reduceFieldOrder(sha512(canonical(['proxeny-empty-ban-slot-v2'])));
+// Use pre-canonicalized RFC 8785 ASCII literal so importing sdk/v2 in browsers never invokes WASM at module load time.
+export const BAN_SENTINEL = reduceFieldOrder(sha512(utf8ToBytes('["proxeny-empty-ban-slot-v2"]')));
 
 export function banSentinel() {
   return BAN_SENTINEL;

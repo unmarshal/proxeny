@@ -22,10 +22,13 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@v16
       - name: Install JavaScript dependencies
         run: nix develop --command npm ci
-      - name: Check formatting, lint, Rust suite, interop, and v2 SDK unit tests
+      - name: Check formatting, lint, Rust suite, interop, v2 unit & live Chrome serve-v2 tests
         env:
           PROXENY_SKIP_LOCAL_CIRCUITS: "1"
-        run: nix develop --command just check
+        run: |
+          CHROME_BIN=$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)
+          test -n "$CHROME_BIN"
+          PROXENY_CHROMIUM_BIN="$CHROME_BIN" nix develop --command just check
       - name: Run JS guard mutation gate
         env:
           PROXENY_SKIP_LOCAL_CIRCUITS: "1"

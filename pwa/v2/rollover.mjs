@@ -45,6 +45,7 @@ export const RolloverAction = Object.freeze({
 
 export const MAX_WRAPS_PER_OPEN = 3;
 export const DAILY_TICK_SECONDS = 86400;
+export const DEFAULT_CLAIM_RESERVATION_TTL_SECS = 120;
 
 export function emptyRolloverProgress() {
   return {
@@ -53,6 +54,7 @@ export function emptyRolloverProgress() {
     sealObservedEpoch: null,
     sealObservedSessionId: null,
     claimedSlots: {},
+    pendingClaims: {},
     wrapProgress: null,
     completedTicks: [],
     peerWrapEpoch: null,
@@ -86,6 +88,26 @@ export function normalizeProgress(raw) {
         throw new Error('Invalid claimedSlots progress entry');
       }
       claimedSlots[key] = session;
+    }
+  }
+
+  const pendingClaims = {};
+  if (raw.pendingClaims && typeof raw.pendingClaims === 'object' && !Array.isArray(raw.pendingClaims)) {
+    for (const [key, entry] of Object.entries(raw.pendingClaims)) {
+      if (
+        !/^\d+:(?:0|1)$/u.test(key)
+        || !entry
+        || typeof entry !== 'object'
+        || Array.isArray(entry)
+        || typeof entry.sessionId !== 'string'
+        || !entry.sessionId
+      ) {
+        throw new Error('Invalid pendingClaims progress entry');
+      }
+      pendingClaims[key] = {
+        sessionId: entry.sessionId,
+        expiresAtSec: validateSafeNonNegInt(entry.expiresAtSec, 'pendingClaims.expiresAtSec'),
+      };
     }
   }
 
@@ -131,6 +153,7 @@ export function normalizeProgress(raw) {
     sealObservedEpoch,
     sealObservedSessionId,
     claimedSlots,
+    pendingClaims,
     wrapProgress,
     completedTicks,
     peerWrapEpoch,
@@ -151,6 +174,14 @@ export function mergeProgressMonotonic(current, incoming) {
     : b.sealObservedSessionId;
 
   const claimedSlots = { ...a.claimedSlots, ...b.claimedSlots };
+  const pendingClaims = {};
+  for (const [key, entry] of [...Object.entries(a.pendingClaims), ...Object.entries(b.pendingClaims)]) {
+    if (claimedSlots[key]) continue;
+    const prev = pendingClaims[key];
+    if (!prev || entry.expiresAtSec >= prev.expiresAtSec) {
+      pendingClaims[key] = { ...entry };
+    }
+  }
   const completedTicks = [...new Set([...a.completedTicks, ...b.completedTicks])];
 
   let wrapProgress = a.wrapProgress ?? b.wrapProgress;
@@ -186,6 +217,7 @@ export function mergeProgressMonotonic(current, incoming) {
     sealObservedEpoch,
     sealObservedSessionId,
     claimedSlots,
+    pendingClaims,
     wrapProgress,
     completedTicks,
     peerWrapEpoch,
@@ -242,6 +274,7 @@ export function assertRolloverActionAllowed({
   progress = emptyRolloverProgress(),
   sessionId,
   peerWrapCount = 1,
+  nowSec = null,
 }) {
   if (!Object.values(RolloverMode).includes(mode)) {
     throw new Error('Invalid rollover mode: ' + mode);
@@ -273,6 +306,18 @@ export function assertRolloverActionAllowed({
         ([key, sess]) => key.endsWith(`:${otherSlot}`) && sess === sessionId,
       );
       if (sameOpenOtherSlot) {
+        throw new Error('Multi-Handle Separation: slot 0 and slot 1 claims require separate app-opens');
+      }
+      const activePending = p.pendingClaims[`${epochStr}:${slotStr}`];
+      if (activePending && (nowSec === null || nowSec < activePending.expiresAtSec)) {
+        throw new Error(`Slot ${slotStr} has an active pending claim in epoch ${epochStr}`);
+      }
+      const sameOpenPendingOtherSlot = Object.entries(p.pendingClaims).some(
+        ([key, entry]) => key.endsWith(`:${otherSlot}`)
+          && entry.sessionId === sessionId
+          && (nowSec === null || nowSec < entry.expiresAtSec),
+      );
+      if (sameOpenPendingOtherSlot) {
         throw new Error('Multi-Handle Separation: slot 0 and slot 1 claims require separate app-opens');
       }
 
@@ -363,6 +408,7 @@ export function planRolloverStep({
         isZeroLeadEpoch,
         progress: p,
         sessionId,
+        nowSec,
       });
       return { step: RolloverStep.ClaimNextEpoch, epoch: targetEpoch, slot };
     } catch {

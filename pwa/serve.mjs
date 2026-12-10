@@ -12,6 +12,14 @@ const staticTypes = new Map([
   ['icon-192.png', 'image/png'], ['icon-512.png', 'image/png'],
 ]);
 
+function registerCoreWasmTypes(types, distDir) {
+  for (const entry of readdirSync(distDir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    if (!/^proxeny-core-wasm-[0-9a-f]{16}\.wasm$/u.test(entry.name)) continue;
+    types.set(entry.name, 'application/wasm');
+  }
+}
+
 function registerArtifactTypes(types, artifactDir) {
   if (!existsSync(artifactDir)) return;
   for (const entry of readdirSync(artifactDir, { withFileTypes: true })) {
@@ -44,6 +52,7 @@ export async function startPwa({
 } = {}) {
   demand(existsSync(join(dist, 'index.html')), 'Build the PWA with node scripts/build.mjs');
   const types = new Map(staticTypes);
+  registerCoreWasmTypes(types, dist);
   registerArtifactTypes(types, join(dist, 'artifacts'));
   registerThemeTypes(types, join(dist, 'theme'));
   if (existsSync(join(dist, 'bootstrap.json'))) {

@@ -12,7 +12,23 @@ import { PostingPolicy, verifying, verifyRosterPinTransition } from '../sdk/hist
 import { rollHandle } from '../sdk/persona.mjs';
 import { byId, message, node, renderGuideBlocks } from '../sdk/ui.mjs';
 import { openPins, readPin, savePin } from './pins.mjs';
-import { canGenerateNewPhrase, OnboardingMode, parseCommunityConfig } from '../sdk/config.mjs';
+import { canGenerateNewPhrase, OnboardingMode } from '../sdk/config.mjs';
+import { parseAnyCommunityConfig } from '../sdk/v2/config.mjs';
+import {
+  bootV2BrowserRuntime,
+  classifyCommunityConfigResponse,
+  ConfigLoadOutcome,
+  createCrossTabAlarmBus,
+  evaluateOriginProtocolStickiness,
+  formatV2PostureStatus,
+  inspectPersistedV2Origin,
+  OriginBootDecision,
+  persistOriginDowngradeAlarm,
+  resolveV2FeatureGate,
+  V2_ORIGIN_BOUND_MARKER_KEY,
+  V2_STORAGE_FLAG_KEY,
+} from './v2/runtime.mjs';
+import { createIndexedDbV2Store } from './v2/storage.mjs';
 import {
   emptyCommunityCopy, hasMemberGuideContent, motdDismissalKey, parseFrontDoor, parseGuideBlocks,
 } from '../sdk/guide.mjs';
@@ -1625,40 +1641,46 @@ document.addEventListener('visibilitychange', () => {
   void refresh('background');
   community?.refreshVisible();
 });
-async function loadCommunityConfig() {
+async function fetchRawCommunityConfig() {
   // Send same-origin cookies for static community.json (supports access-gated PWA origins)
   // while cross-origin api() calls keep credentials: 'omit'.
-  const response = await fetch('./community.json', {
-    cache: 'no-store',
-    credentials: 'same-origin',
-    redirect: 'error',
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!response.ok) throw new ApiError('Request failed (' + response.status + ')', response.status);
-  let raw;
+  let response;
   try {
-    raw = await response.json();
-  } catch {
-    throw new ApiError('Unexpected non-JSON response', response.status);
+    response = await fetch('./community.json', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (err) {
+    return {
+      outcome: ConfigLoadOutcome.TransientError,
+      detectedVersion: null,
+      raw: null,
+      reason: err?.message || 'Network error fetching community.json',
+    };
   }
-  return parseCommunityConfig(raw);
+  const bodyText = response.ok ? await response.text() : '';
+  return classifyCommunityConfigResponse({
+    ok: response.ok,
+    status: response.status,
+    bodyText,
+  });
 }
 
-async function initialize() {
-  captureInvitation();
-  config = await loadCommunityConfig();
+function applyCommunityChrome(activeConfig) {
   const root = document.documentElement;
-  const themeStorageKey = 'proxeny-theme:' + config.deploymentId;
+  const themeStorageKey = 'proxeny-theme:' + activeConfig.deploymentId;
   let savedTheme = null;
   try {
     const raw = localStorage.getItem(themeStorageKey);
     if (raw === 'dark' || raw === 'light') savedTheme = raw;
   } catch { /* Ignore unavailable localStorage. */ }
-  const appliedMode = savedTheme ?? config.theme.mode;
+  const appliedMode = savedTheme ?? activeConfig.theme.mode;
   if (appliedMode === 'auto') delete root.dataset.theme;
   else root.dataset.theme = appliedMode;
-  root.style.setProperty('--accent-light', config.theme.accent);
-  root.style.setProperty('--accent-dark', config.theme.accentDark);
+  root.style.setProperty('--accent-light', activeConfig.theme.accent);
+  root.style.setProperty('--accent-dark', activeConfig.theme.accentDark);
   const lightMedia = window.matchMedia('(prefers-color-scheme: light)');
   syncThemeChrome(lightMedia.matches);
   lightMedia.addEventListener('change', event => syncThemeChrome(event.matches));
@@ -1670,15 +1692,236 @@ async function initialize() {
     catch { /* Ignore unavailable localStorage. */ }
     syncThemeChrome(lightMedia.matches);
   });
-  byId('tagline').textContent = config.tagline ?? '';
-  byId('tagline').hidden = !config.tagline;
-  if (config.branding.favicon) byId('community-favicon').href = config.branding.favicon;
+  byId('tagline').textContent = activeConfig.tagline ?? '';
+  byId('tagline').hidden = !activeConfig.tagline;
+  if (activeConfig.branding.favicon) byId('community-favicon').href = activeConfig.branding.favicon;
   const image = byId('community-image');
-  image.alt = config.branding.imageAlt;
-  image.hidden = !config.branding.image;
-  if (config.branding.image) image.src = config.branding.image;
-  byId('community').textContent = config.communityName;
-  document.title = config.communityName;
+  image.alt = activeConfig.branding.imageAlt;
+  image.hidden = !activeConfig.branding.image;
+  if (activeConfig.branding.image) image.src = activeConfig.branding.image;
+  byId('community').textContent = activeConfig.communityName;
+  document.title = activeConfig.communityName;
+}
+
+function hideV1Controls() {
+  for (const id of [
+    'auth-screen',
+    'onboarding-wizard',
+    'board-panel',
+    'introductions-panel',
+    'polls-panel',
+    'membership-panel',
+    'admin-panel',
+    'jobs-panel',
+    'member-tabs',
+    'lock',
+  ]) {
+    const el = byId(id);
+    if (el) el.hidden = true;
+  }
+}
+
+function renderSecurityAlarm(alarmMessage) {
+  hideV1Controls();
+  badge('Security Alarm', StatusTone.Alarm);
+  message(alarmMessage, true);
+}
+
+function renderV2Posture(posture) {
+  hideV1Controls();
+  const view = formatV2PostureStatus(posture);
+  const tone = view.tone === 'alarm'
+    ? StatusTone.Alarm
+    : (view.tone === 'standing' ? StatusTone.Standing : StatusTone.Neutral);
+  badge(view.badgeText, tone);
+  if (view.bannerText) {
+    message(view.bannerText, view.isError);
+  } else {
+    message('');
+  }
+}
+
+async function initialize({ bundledWasmBindings = null } = {}) {
+  captureInvitation();
+
+  // Check origin-wide v2 stickiness FIRST so a v1 community.json, ?v2=0, or disabled flag
+  // can never downgrade a v2 origin or mask a persisted security alarm.
+  const v2Store = await createIndexedDbV2Store();
+  let storageTarget = null;
+  try { storageTarget = localStorage; } catch { /* Ignore unavailable localStorage. */ }
+  const persistedState = await inspectPersistedV2Origin(v2Store, { storageTarget });
+
+  if (persistedState.isV2Sticky) {
+    hideV1Controls();
+    try { storageTarget?.setItem(V2_ORIGIN_BOUND_MARKER_KEY, '1'); } catch { /* Ignore unavailable localStorage. */ }
+  }
+
+  let storageFlag = null;
+  try {
+    storageFlag = storageTarget?.getItem(V2_STORAGE_FLAG_KEY) ?? null;
+  } catch { /* Ignore unavailable localStorage. */ }
+  const featureGate = resolveV2FeatureGate({
+    buildEnabled: typeof __PROXENY_V2_PWA_ENABLED__ !== 'undefined' ? Boolean(__PROXENY_V2_PWA_ENABLED__) : false,
+    search: window.location.search,
+    storageFlag,
+  });
+
+  if (persistedState.persistedAlarm) {
+    const alarmMsg = persistedState.persistedAlarm.message || `Persisted compromise alarm (${persistedState.persistedAlarm.kind}). Session halted.`;
+    renderSecurityAlarm(alarmMsg);
+    globalThis.__proxenyV2Runtime = Object.freeze({
+      gate: 'halted_compromise',
+      decision: OriginBootDecision.HaltPersistedAlarm,
+      getPosture: () => ({ gate: 'halted_compromise', alarmEvidence: persistedState.persistedAlarm }),
+    });
+    return;
+  }
+
+  if (persistedState.isV2Sticky && persistedState.storageUnavailable) {
+    const storageMsg = 'Strict IndexedDB storage is unavailable on this v2-bound origin. Session halted to prevent rollback.';
+    hideV1Controls();
+    badge('v2 Halted', StatusTone.Alarm);
+    message(storageMsg, true);
+    globalThis.__proxenyV2Runtime = Object.freeze({
+      gate: 'halted_pin_unavailable',
+      decision: OriginBootDecision.HaltDowngradeAlarm,
+      getPosture: () => ({ gate: 'halted_pin_unavailable', alarmEvidence: null }),
+    });
+    return;
+  }
+
+  const loaded = await fetchRawCommunityConfig();
+  const decision = evaluateOriginProtocolStickiness({
+    detectedVersion: loaded.detectedVersion,
+    configOutcome: loaded.outcome,
+    persistedState,
+    featureGate,
+  });
+
+  if (decision === OriginBootDecision.HaltDowngradeAlarm) {
+    const alarmBus = createCrossTabAlarmBus();
+    const alarmRecord = await persistOriginDowngradeAlarm({
+      store: v2Store,
+      nowSec: Math.floor(Date.now() / 1000),
+      alarmBus,
+      reason: loaded.reason,
+    });
+    alarmBus.close();
+    renderSecurityAlarm(alarmRecord.message);
+    globalThis.__proxenyV2Runtime = Object.freeze({
+      gate: 'halted_compromise',
+      decision,
+      getPosture: () => ({ gate: 'halted_compromise', alarmEvidence: alarmRecord }),
+    });
+    return;
+  }
+
+  if (decision === OriginBootDecision.V2ConfigOffline) {
+    hideV1Controls();
+    badge('v2 Offline', StatusTone.Neutral);
+    message(`Unable to reach community configuration (${loaded.reason}). Reload when back online.`);
+    globalThis.__proxenyV2Runtime = Object.freeze({
+      gate: 'not_synced',
+      decision,
+      getPosture: () => ({ gate: 'not_synced', alarmEvidence: null }),
+    });
+    return;
+  }
+
+  if (decision === OriginBootDecision.V2Disabled) {
+    hideV1Controls();
+    if (typeof loaded.raw?.communityName === 'string' && loaded.raw.communityName.trim()) {
+      const title = loaded.raw.communityName.trim();
+      byId('community').textContent = title;
+      document.title = title;
+    }
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
+    let externalAlarm = null;
+    const alarmBus = createCrossTabAlarmBus({
+      onAlarm: alarmRecord => {
+        externalAlarm = alarmRecord;
+        renderSecurityAlarm(alarmRecord.message || `Compromise alarm (${alarmRecord.kind}). Session halted.`);
+      },
+    });
+    window.addEventListener('pagehide', () => alarmBus.close(), { once: true });
+    badge('v2 Disabled', StatusTone.Neutral);
+    message('This v2 community is behind a feature flag. Append ?v2=1 to enable the v2 session runtime.');
+    globalThis.__proxenyV2Runtime = Object.freeze({
+      gate: 'disabled',
+      decision,
+      getPosture: () => (externalAlarm ? { gate: 'halted_compromise', alarmEvidence: externalAlarm } : null),
+    });
+    return;
+  }
+
+  if (decision === OriginBootDecision.BootV2) {
+    hideV1Controls();
+    try { storageTarget?.setItem(V2_ORIGIN_BOUND_MARKER_KEY, '1'); } catch { /* Ignore unavailable localStorage. */ }
+    if (typeof loaded.raw?.communityName === 'string' && loaded.raw.communityName.trim()) {
+      const title = loaded.raw.communityName.trim();
+      byId('community').textContent = title;
+      document.title = title;
+    }
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
+    let v2Runtime;
+    try {
+      v2Runtime = await bootV2BrowserRuntime({
+        config: loaded.raw,
+        search: window.location.search,
+        storageFlag,
+        bindings: bundledWasmBindings,
+        store: v2Store,
+        onPosture: renderV2Posture,
+      });
+    } catch (bootErr) {
+      const errMsg = bootErr?.message || 'WASM integrity or v2 runtime verification failed.';
+      if (bootErr instanceof TypeError) {
+        hideV1Controls();
+        badge('v2 Offline', StatusTone.Neutral);
+        message(errMsg, false);
+        globalThis.__proxenyV2Runtime = Object.freeze({
+          gate: 'not_synced',
+          decision,
+          error: errMsg,
+          getPosture: () => null,
+        });
+        return;
+      }
+      renderSecurityAlarm(`Security check failed: ${errMsg}`);
+      globalThis.__proxenyV2Runtime = Object.freeze({
+        gate: 'halted_integrity',
+        decision,
+        error: errMsg,
+        getPosture: () => null,
+      });
+      return;
+    }
+    config = v2Runtime.config;
+    applyCommunityChrome(config);
+    globalThis.__proxenyV2Runtime = Object.freeze({
+      gate: v2Runtime.gate,
+      decision,
+      wasmSha256: v2Runtime.wasm.sha256,
+      getPosture: () => v2Runtime.getPosture(),
+      getEffectiveOpenId: () => v2Runtime.session.getEffectiveOpenId(),
+      getTreeSize: () => {
+        const s = v2Runtime.session.getState();
+        return s ? String(s.treeSize) : null;
+      },
+      sync: nextNowSec => v2Runtime.sync(nextNowSec),
+      beatHeartbeat: () => v2Runtime.heartbeat.beat(),
+      dispose: () => v2Runtime.dispose(),
+    });
+    return;
+  }
+
+  if (loaded.outcome !== ConfigLoadOutcome.OkV1) {
+    throw new Error(loaded.reason || 'Could not parse community configuration');
+  }
+  const parsedV1 = parseAnyCommunityConfig(loaded.raw);
+  config = parsedV1.config;
+  applyCommunityChrome(config);
+
   pins = await openPins();
   storageKey = 'introducer-wrap:' + config.deploymentId;
   passkeyStorageKey = 'proxeny-passkey-wrap:' + config.deploymentId;
@@ -1745,4 +1988,7 @@ async function initialize() {
 
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
 }
-await initialize().catch(error => message('Could not load community settings. ' + error.message, true));
+
+export function startPwa(options = {}) {
+  return initialize(options).catch(error => message('Could not load community settings. ' + error.message, true));
+}

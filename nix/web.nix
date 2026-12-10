@@ -185,12 +185,14 @@ in
           // {
             # tests/v2/sw.mjs binds a loopback listener via pwa/serve.mjs.
             __darwinAllowLocalNetworking = true;
+            # Linux Nix sandboxes lack a Chromium binary; local/CI runs require Chromium.
+            PROXENY_ALLOW_SKIP_BROWSER = "1";
           }
         )
         ''
           ${prepareWeb}
           export PROXENY_REPLAY_FIXTURE=${../crates/proxeny-coordinator/src/v2/service/tests/proofs.json}
-          PROXENY_SKIP_LOCAL_CIRCUITS=1 node tests/v2_sdk_unit.test.mjs
+          PROXENY_SKIP_LOCAL_CIRCUITS=1 timeout --kill-after=10 300 node tests/v2_sdk_unit.test.mjs
           touch "$out"
         '';
     v2-serve-bootstrap =
@@ -205,7 +207,23 @@ in
         )
         ''
           ${prepareWeb}
-          node tests/v2_serve_bootstrap.test.mjs
+          timeout --kill-after=10 300 node tests/v2_serve_bootstrap.test.mjs
+          touch "$out"
+        '';
+    v2-serve-browser =
+      pkgs.runCommand "proxeny-v2-serve-browser"
+        (
+          webInputs
+          // {
+            PROXENY_COORDINATOR_BIN = "${proxeny-coordinator}/bin/proxeny-coordinator";
+            PROXENY_REPLAY_FIXTURE = ../crates/proxeny-coordinator/src/v2/service/tests/proofs.json;
+            __darwinAllowLocalNetworking = true;
+            PROXENY_ALLOW_SKIP_BROWSER = "1";
+          }
+        )
+        ''
+          ${prepareWeb}
+          timeout --kill-after=10 300 node tests/v2_serve_browser.test.mjs
           touch "$out"
         '';
     stewards-test =

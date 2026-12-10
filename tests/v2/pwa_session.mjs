@@ -1,9 +1,31 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex as hex } from '@noble/hashes/utils.js';
 import * as v from '../../sdk/v2/index.mjs';
-import { BannerSeverity, evaluateSessionPosture, SessionGate, UiBannerKind } from '../../pwa/v2/alarm.mjs';
+import { BannerSeverity, evaluateSessionPosture, SessionGate, UiBannerKind, WasmTrapState } from '../../pwa/v2/alarm.mjs';
+import {
+  bootV2BrowserRuntime,
+  classifyCommunityConfigResponse,
+  ConfigLoadOutcome,
+  createCrossTabAlarmBus,
+  createDefaultBlobCredential,
+  createTimeoutFetch,
+  evaluateOriginProtocolStickiness,
+  formatV2PostureStatus,
+  inspectPersistedV2Origin,
+  loadPinnedBrowserWasm,
+  OriginBootDecision,
+  persistOriginDowngradeAlarm,
+  resolveV2FeatureGate,
+  startOpenLeaseHeartbeat,
+  startPeriodicSync,
+  V2_ORIGIN_BOUND_MARKER_KEY,
+  V2FeatureGate,
+} from '../../pwa/v2/runtime.mjs';
 import {
   AdmissionStatus,
   assertRolloverActionAllowed,
@@ -20,7 +42,16 @@ import {
   WrapTickKind,
 } from '../../pwa/v2/rollover.mjs';
 import { createIndexedDbV2Store, createMemoryV2Store, PinPersistenceStatus, StoragePersistenceState } from '../../pwa/v2/storage.mjs';
-import { bootV2Session, toProverArtifacts } from '../../pwa/v2/session.mjs';
+import {
+  bootV2Session,
+  classifyLeaseRefresh,
+  classifyStatePinAlignment,
+  LeaseRefreshAction,
+  ORIGIN_ALARM_KEY,
+  ORIGIN_LEASE_KEY,
+  StatePinAlignment,
+  toProverArtifacts,
+} from '../../pwa/v2/session.mjs';
 import { activate, apply, checkpoint, coord, d, e, fill, genesis as fixtureGenesis, governance, inputs, keys, open, padded, policy, vectors } from './fixtures.mjs';
 
 function makeRawV2Config({ k = 0, trustMode = v.WitnessTrustMode.UnwitnessedStatic, witnesses = [], ...overrides } = {}) {
@@ -1638,4 +1669,1286 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   serveOhttpHead = true;
   const postOhttp = await sessMidOhttp.sync(55);
   assert.equal(postOhttp.gate, SessionGate.HaltedTransportPolicy);
+});
+
+const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+
+function resolveLocalWasmArtifacts() {
+  const pkgDir = process.env.PROXENY_WASM_PKG_DIR
+    ? resolve(process.env.PROXENY_WASM_PKG_DIR)
+    : resolve(repoRoot, process.env.CARGO_TARGET_DIR ?? 'target', 'wasm-pkg');
+  const expectedSha256 = (
+    process.env.PROXENY_EXPECTED_WASM_SHA256
+    ?? readFileSync(resolve(repoRoot, 'nix/wasm-core.sha256'), 'utf8')
+  ).trim();
+  const wasmBytes = readFileSync(resolve(pkgDir, 'proxeny_core_wasm_bg.wasm'));
+  const bindingsUrl = pathToFileURL(resolve(pkgDir, 'proxeny_core_wasm.js')).href;
+  return { wasmBytes, bindingsUrl, expectedSha256 };
+}
+
+function createFakeEventTarget(initialState = {}) {
+  const listeners = new Map();
+  return {
+    ...initialState,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type) {
+      for (const fn of [...(listeners.get(type) ?? [])]) {
+        fn();
+      }
+    },
+    listenerCount(type) {
+      return listeners.get(type)?.size ?? 0;
+    },
+  };
+}
+
+test('resolveV2FeatureGate, formatV2PostureStatus, loadPinnedBrowserWasm, and startOpenLeaseHeartbeat enforce fail-closed runtime guards', async () => {
+  // Feature gate resolution: disabled by default, ?v2=0 overrides build/storage flags.
+  assert.equal(resolveV2FeatureGate(), V2FeatureGate.Disabled);
+  assert.equal(resolveV2FeatureGate({ search: '?v2=1' }), V2FeatureGate.Enabled);
+  assert.equal(resolveV2FeatureGate({ search: '?foo=bar&v2=true' }), V2FeatureGate.Enabled);
+  assert.equal(resolveV2FeatureGate({ buildEnabled: true }), V2FeatureGate.Enabled);
+  assert.equal(resolveV2FeatureGate({ storageFlag: '1' }), V2FeatureGate.Enabled);
+  assert.equal(resolveV2FeatureGate({ buildEnabled: true, storageFlag: '1', search: '?v2=0' }), V2FeatureGate.Disabled);
+  assert.equal(resolveV2FeatureGate({ buildEnabled: true, search: '?v2=false' }), V2FeatureGate.Disabled);
+
+  // Posture formatting covers all SessionGate cases.
+  assert.equal(formatV2PostureStatus({ gate: SessionGate.Ready, banners: [] }).badgeText, 'v2 Verified');
+  assert.equal(formatV2PostureStatus({ gate: SessionGate.NotSynced, banners: [] }).badgeText, 'v2 Offline');
+  assert.equal(formatV2PostureStatus({ gate: SessionGate.HaltedCompromise, banners: [] }).isError, true);
+  assert.equal(formatV2PostureStatus({ gate: SessionGate.HaltedPinUnavailable, banners: [] }).badgeText, 'v2 Halted');
+  assert.equal(formatV2PostureStatus({ gate: SessionGate.HaltedTransportPolicy, banners: [] }).isError, true);
+  assert.equal(formatV2PostureStatus({ gate: SessionGate.HaltedTrustFailure, banners: [] }).isError, true);
+  assert.equal(formatV2PostureStatus(null).badgeText, 'v2 Locked');
+
+  // loadPinnedBrowserWasm fails closed on bad SHA format, bad HTTP responses, and tampered bytes before importing bindings.
+  const { wasmBytes, bindingsUrl, expectedSha256 } = resolveLocalWasmArtifacts();
+  await assert.rejects(
+    () => loadPinnedBrowserWasm({ wasmUrl: './a.wasm', bindingsUrl, expectedSha256: 'not-a-sha', allowReinit: true }),
+    /Invalid pinned WASM SHA-256 format/,
+  );
+  for (const badResp of [
+    { ok: true, status: 206, redirected: false, type: 'basic', arrayBuffer: async () => wasmBytes.buffer },
+    { ok: true, status: 200, redirected: true, type: 'basic', arrayBuffer: async () => wasmBytes.buffer },
+    { ok: true, status: 200, redirected: false, type: 'opaque', arrayBuffer: async () => wasmBytes.buffer },
+  ]) {
+    await assert.rejects(
+      () => loadPinnedBrowserWasm({
+        wasmUrl: './proxeny-core-wasm.wasm',
+        bindingsUrl,
+        expectedSha256,
+        fetchFn: async () => badResp,
+        allowReinit: true,
+      }),
+      /Invalid HTTP response loading pinned WASM/,
+    );
+  }
+  let importedOnTamper = false;
+  await assert.rejects(
+    () => loadPinnedBrowserWasm({
+      wasmUrl: './proxeny-core-wasm.wasm',
+      bindingsUrl,
+      expectedSha256,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        redirected: false,
+        type: 'basic',
+        arrayBuffer: async () => Uint8Array.from([0x00, 0x61, 0x73, 0x6d]).buffer,
+      }),
+      importBindings: async () => {
+        importedOnTamper = true;
+        throw new Error('should not import bindings on SHA-256 mismatch');
+      },
+      allowReinit: true,
+    }),
+    /Pinned WASM SHA-256 mismatch/,
+  );
+  assert.equal(importedOnTamper, false);
+
+  const loaded = await loadPinnedBrowserWasm({
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindingsUrl,
+    expectedSha256,
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      redirected: false,
+      type: 'basic',
+      arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength),
+    }),
+    importBindings: url => import(url),
+    allowReinit: true,
+  });
+  assert.equal(loaded.sha256, expectedSha256);
+  assert.equal(loaded.alreadyInitialized, false);
+
+  // startOpenLeaseHeartbeat: fires on interval, visibilitychange(visible), focus; ignores hidden; catches errors; cleans up on stop().
+  assert.throws(() => startOpenLeaseHeartbeat({ session: null }), /heartbeatOpenLease/);
+  assert.throws(() => startOpenLeaseHeartbeat({ session: { heartbeatOpenLease: async () => {} }, intervalMs: 0 }), /positive integer/);
+
+  const ticks = [];
+  const errors = [];
+  let failNext = false;
+  let clock = 100;
+  let scheduledCallback = null;
+  let clearedId = null;
+  const visibilityTarget = createFakeEventTarget({ visibilityState: 'hidden' });
+  const focusTarget = createFakeEventTarget();
+  const hb = startOpenLeaseHeartbeat({
+    session: {
+      async heartbeatOpenLease(ts) {
+        if (failNext) {
+          failNext = false;
+          throw new Error('transient lease failure');
+        }
+        ticks.push(ts);
+      },
+    },
+    intervalMs: 1000,
+    nowSec: () => clock,
+    setIntervalFn: fn => {
+      scheduledCallback = fn;
+      return 42;
+    },
+    clearIntervalFn: id => {
+      clearedId = id;
+    },
+    visibilityTarget,
+    focusTarget,
+    onError: err => errors.push(err.message),
+  });
+
+  // Interval tick skips while hidden, then fires when visible.
+  scheduledCallback();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(ticks, []);
+  visibilityTarget.visibilityState = 'visible';
+  scheduledCallback();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(ticks, [100]);
+
+  // Hidden visibilitychange is ignored; visible triggers beat.
+  clock = 110;
+  visibilityTarget.visibilityState = 'hidden';
+  visibilityTarget.dispatch('visibilitychange');
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(ticks, [100]);
+  visibilityTarget.visibilityState = 'visible';
+  visibilityTarget.dispatch('visibilitychange');
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(ticks, [100, 110]);
+
+  // Focus triggers beat; errors go to onError.
+  clock = 120;
+  failNext = true;
+  focusTarget.dispatch('focus');
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(errors, ['transient lease failure']);
+
+  // Stop cleans up timer and listeners and suppresses future beats.
+  hb.stop();
+  assert.equal(clearedId, 42);
+  assert.equal(visibilityTarget.listenerCount('visibilitychange'), 0);
+  assert.equal(focusTarget.listenerCount('focus'), 0);
+  clock = 130;
+  await hb.beat();
+  assert.deepEqual(ticks, [100, 110]);
+});
+
+test('bootV2BrowserRuntime stays inert behind disabled flag and wires WASM, session, open-lease heartbeat, and pagehide cleanup when enabled', async () => {
+  const s0 = v.V2ClientState.fromGenesis(fixtureGenesis);
+  const item1 = policy(s0);
+  const s1 = apply(s0, item1);
+  const item2 = open(s1);
+  const s2 = apply(s1, item2);
+  const item3 = activate(s2);
+  const mock = makeMockTransport({ logEntries: [item1, item2, item3], stateGenesis: fixtureGenesis });
+  const frozenBootstrap = await mock.transport.bootstrap();
+  const runtimeTransport = {
+    ...mock.transport,
+    bootstrap: async () => frozenBootstrap,
+  };
+  const config = makeV2Config();
+  const { wasmBytes, bindingsUrl, expectedSha256 } = resolveLocalWasmArtifacts();
+
+  // Disabled gate makes zero fetch, store, or transport calls.
+  let fetchCalls = 0;
+  const disabledRuntime = await bootV2BrowserRuntime({
+    config,
+    buildEnabled: false,
+    search: '',
+    storageFlag: null,
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindingsUrl,
+    expectedWasmSha256: expectedSha256,
+    allowReinit: true,
+    fetchFn: async () => {
+      fetchCalls += 1;
+      throw new Error('must not fetch when disabled');
+    },
+    transport: {
+      async bootstrap() { throw new Error('must not contact coordinator when disabled'); },
+      async checkpointHead() { throw new Error('must not contact coordinator when disabled'); },
+    },
+  });
+  assert.equal(disabledRuntime.gate, V2FeatureGate.Disabled);
+  assert.equal(disabledRuntime.session, null);
+  assert.equal(disabledRuntime.getPosture(), null);
+  assert.equal(fetchCalls, 0);
+
+  // Enabled gate verifies WASM, boots session, updates appOpenLeases on heartbeat, and frees handle on pagehide.
+  const store = createMemoryV2Store();
+  let clock = 50;
+  const postures = [];
+  const intervalFns = [];
+  let clearedCount = 0;
+  const unloadTarget = createFakeEventTarget();
+  const runtime = await bootV2BrowserRuntime({
+    config,
+    buildEnabled: false,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindingsUrl,
+    expectedWasmSha256: expectedSha256,
+    store,
+    transport: runtimeTransport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock.signedCheckpoint }),
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      redirected: false,
+      type: 'basic',
+      arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength),
+    }),
+    importBindings: url => import(url),
+    allowReinit: true,
+    nowSec: () => clock,
+    sessionId: 'browser-runtime-open',
+    heartbeatIntervalMs: 5000,
+    setIntervalFn: fn => {
+      intervalFns.push(fn);
+      return intervalFns.length;
+    },
+    clearIntervalFn: () => {
+      clearedCount += 1;
+    },
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget,
+    onPosture: posture => postures.push(posture.gate),
+  });
+
+  assert.equal(runtime.gate, V2FeatureGate.Enabled);
+  assert.equal(runtime.wasm.sha256, expectedSha256);
+  assert.equal(runtime.getPosture().gate, SessionGate.Ready);
+  assert.equal(runtime.session.getState().treeSize, 3n);
+  assert.deepEqual(postures, [SessionGate.Ready]);
+
+  const leaseBefore = JSON.parse(await store.readAppOpenLease('__proxeny_origin_app_open_lease__'));
+  assert.equal(leaseBefore.openId, 'browser-runtime-open');
+  assert.equal(leaseBefore.lastActiveAtSec, 50);
+
+  clock = 75;
+  assert.equal(intervalFns.length, 2);
+  intervalFns[0]();
+  await runtime.heartbeat.beat();
+  const leaseAfter = JSON.parse(await store.readAppOpenLease('__proxeny_origin_app_open_lease__'));
+  assert.equal(leaseAfter.openId, 'browser-runtime-open');
+  assert.equal(leaseAfter.lastActiveAtSec, 75);
+
+  const syncedPosture = await runtime.sync(80);
+  assert.equal(syncedPosture.gate, SessionGate.Ready);
+  assert.deepEqual(postures, [SessionGate.Ready, SessionGate.Ready]);
+
+  // pagehide disposes runtime, stops heartbeat + periodic sync timers, and frees WASM protocol state handle.
+  const handleBeforeDispose = runtime.session.getState();
+  unloadTarget.dispatch('pagehide');
+  assert.equal(clearedCount, 2);
+  assert.equal(runtime.session.getState(), null);
+  assert.throws(() => handleBeforeDispose.treeSize, /Protocol state handle was freed/);
+});
+
+test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted transport policy, lease-fork prevention, pending-claim expiry, timeouts, and bundled vkeys/PoW', async () => {
+  // 1. DEFAULT_V2_VERIFYING_KEYS matches committed interop/v2/vectors.json exactly.
+  assert.deepEqual(v.DEFAULT_V2_VERIFYING_KEYS, {
+    join_gate: vectors.vkeys.join_gate,
+    claim_gate: vectors.vkeys.claim_gate,
+    ban_chunk_gate: vectors.vkeys.ban_chunk_gate,
+  });
+
+  // 2. Origin protocol stickiness: pure core + persisted inspection + downgrade alarm.
+  assert.equal(
+    evaluateOriginProtocolStickiness({
+      detectedVersion: v.ProtocolVersion.V1,
+      persistedState: { isV2Sticky: false, persistedAlarm: null },
+      featureGate: V2FeatureGate.Disabled,
+    }),
+    OriginBootDecision.RunV1,
+  );
+  assert.equal(
+    evaluateOriginProtocolStickiness({
+      detectedVersion: v.ProtocolVersion.V1,
+      persistedState: { isV2Sticky: true, persistedAlarm: null },
+      featureGate: V2FeatureGate.Disabled,
+    }),
+    OriginBootDecision.HaltDowngradeAlarm,
+  );
+  assert.equal(
+    evaluateOriginProtocolStickiness({
+      detectedVersion: v.ProtocolVersion.V2,
+      persistedState: { isV2Sticky: true, persistedAlarm: { kind: v.AuditAlarmKind.ConsistencyProofFailed, message: 'fork' } },
+      featureGate: V2FeatureGate.Disabled,
+    }),
+    OriginBootDecision.HaltPersistedAlarm,
+  );
+  assert.equal(
+    evaluateOriginProtocolStickiness({
+      detectedVersion: v.ProtocolVersion.V2,
+      persistedState: { isV2Sticky: false, persistedAlarm: null },
+      featureGate: V2FeatureGate.Disabled,
+    }),
+    OriginBootDecision.V2Disabled,
+  );
+  assert.equal(
+    evaluateOriginProtocolStickiness({
+      detectedVersion: v.ProtocolVersion.V2,
+      persistedState: { isV2Sticky: false, persistedAlarm: null },
+      featureGate: V2FeatureGate.Enabled,
+    }),
+    OriginBootDecision.BootV2,
+  );
+
+  const stickyStore = createMemoryV2Store();
+  assert.equal((await inspectPersistedV2Origin(stickyStore)).isV2Sticky, false);
+  const s0 = v.V2ClientState.fromGenesis(fixtureGenesis);
+  const item1 = policy(s0);
+  const s1 = apply(s0, item1);
+  const item2 = open(s1);
+  const s2 = apply(s1, item2);
+  const item3 = activate(s2);
+  const mock = makeMockTransport({ logEntries: [item1, item2, item3], stateGenesis: fixtureGenesis });
+  const config = makeV2Config();
+  await stickyStore.savePin(d, null, v.serializePin(v.pinFromState(mock.state)));
+  const inspected = await inspectPersistedV2Origin(stickyStore);
+  assert.equal(inspected.isV2Sticky, true);
+  assert.equal(inspected.hasAnyPin, true);
+  const downgradeRecord = await persistOriginDowngradeAlarm({ store: stickyStore, nowSec: 77 });
+  assert.equal(downgradeRecord.kind, v.AuditAlarmKind.AuditCheckpointMismatch);
+  const afterDowngrade = await inspectPersistedV2Origin(stickyStore);
+  assert.equal(afterDowngrade.persistedAlarm?.kind, v.AuditAlarmKind.AuditCheckpointMismatch);
+
+  // 3. Persisted transport policy halts returning boots with ZERO Direct Coordinator calls.
+  const item4Ohttp = governance(mock.state, {
+    kind: 'SetTransport',
+    mode: 'Ohttp',
+    ohttp_relay_url: 'https://relay.example/ohttp',
+    ohttp_gateway_key_digest: '00'.repeat(32),
+  });
+  const ohttpLogMock = makeMockTransport({ logEntries: [item1, item2, item3, item4Ohttp], stateGenesis: fixtureGenesis });
+  const transportStore = createMemoryV2Store();
+  const sessLearnOhttp = await bootV2Session({
+    config,
+    store: transportStore,
+    transport: ohttpLogMock.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: ohttpLogMock.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'learn-ohttp',
+  });
+  assert.equal(sessLearnOhttp.getPosture().gate, SessionGate.HaltedTransportPolicy);
+  let directCallsOnReturn = 0;
+  const sessReturnOhttp = await bootV2Session({
+    config,
+    store: transportStore,
+    transport: {
+      async bootstrap() { directCallsOnReturn += 1; throw new Error('must not contact coordinator on persisted Ohttp'); },
+      async checkpointHead() { directCallsOnReturn += 1; throw new Error('must not contact coordinator'); },
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: ohttpLogMock.signedCheckpoint }),
+    nowSec: 55,
+    sessionId: 'return-ohttp',
+  });
+  assert.equal(sessReturnOhttp.getPosture().gate, SessionGate.HaltedTransportPolicy);
+  assert.equal(directCallsOnReturn, 0);
+
+  // 4. Cross-tab alarm broadcast + store check halt already-open tabs immediately.
+  const channels = new Map();
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.listeners = new Set();
+      if (!channels.has(name)) channels.set(name, new Set());
+      channels.get(name).add(this);
+    }
+    addEventListener(type, fn) {
+      if (type === 'message') this.listeners.add(fn);
+    }
+    postMessage(data) {
+      for (const peer of channels.get(this.name) ?? []) {
+        if (peer === this) continue;
+        for (const fn of peer.listeners) fn({ data });
+      }
+    }
+    close() {
+      channels.get(this.name)?.delete(this);
+      this.listeners.clear();
+    }
+  }
+
+  const sharedStore = createMemoryV2Store();
+  let rollbackHead = false;
+  const rollbackMock = makeMockTransport({ logEntries: [item1], stateGenesis: fixtureGenesis });
+  const sharedTransport = {
+    ...mock.transport,
+    checkpointHead: () => (rollbackHead ? rollbackMock.transport.checkpointHead() : mock.transport.checkpointHead()),
+  };
+  const { wasmBytes, bindingsUrl, expectedSha256 } = resolveLocalWasmArtifacts();
+  const realBindings = await import(bindingsUrl);
+  const frozenBoot = await mock.transport.bootstrap();
+  const tab1Postures = [];
+  const tab2Postures = [];
+  const runtimeOpts = (sessionId, postures) => ({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: realBindings,
+    expectedWasmSha256: expectedSha256,
+    store: sharedStore,
+    transport: { ...sharedTransport, bootstrap: async () => frozenBoot },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock.signedCheckpoint }),
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      redirected: false,
+      type: 'basic',
+      arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength),
+    }),
+    nowSec: () => 50,
+    sessionId,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: FakeBroadcastChannel,
+    storageTarget: null,
+    onPosture: p => postures.push(p.gate),
+  });
+  const tab1 = await bootV2BrowserRuntime(runtimeOpts('tab-1', tab1Postures));
+  const tab2 = await bootV2BrowserRuntime(runtimeOpts('tab-2', tab2Postures));
+  assert.equal(tab1.getPosture().gate, SessionGate.Ready);
+  assert.equal(tab2.getPosture().gate, SessionGate.Ready);
+  rollbackHead = true;
+  const t1After = await tab1.sync(55);
+  assert.equal(t1After.gate, SessionGate.HaltedCompromise);
+  assert.equal(tab2.getPosture().gate, SessionGate.HaltedCompromise);
+  assert.equal(tab2Postures.at(-1), SessionGate.HaltedCompromise);
+  await assert.rejects(() => tab2.session.recordJoin(e), /Session not ready \(halted_compromise\)/);
+  await assert.rejects(() => tab2.sync(56), /Session halted \(halted_compromise\)/);
+  tab1.dispose();
+  tab2.dispose();
+
+  // Even without BroadcastChannel, an open tab refuses rollover actions if another tab persisted an alarm.
+  const noBcStore = createMemoryV2Store();
+  const quietTab = await bootV2Session({
+    config,
+    store: noBcStore,
+    transport: mock.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'quiet-tab',
+  });
+  assert.equal(quietTab.getPosture().gate, SessionGate.Ready);
+  await persistOriginDowngradeAlarm({ store: noBcStore, nowSec: 55 });
+  await assert.rejects(() => quietTab.recordJoin(e), /Session not ready \(halted_compromise\)/);
+  assert.equal(quietTab.getPosture().gate, SessionGate.HaltedCompromise);
+
+  // 5. WASM trap recovery: sync() rebuilds from trusted genesis + persisted pin instead of halting as trust failure.
+  const trapStore = createMemoryV2Store();
+  const frozenTrapBoot = await mock.transport.bootstrap();
+  const sessTrap = await bootV2Session({
+    config,
+    store: trapStore,
+    transport: { ...mock.transport, bootstrap: async () => frozenTrapBoot },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock.signedCheckpoint }),
+    verifyingKeys: v.DEFAULT_V2_VERIFYING_KEYS,
+    nowSec: 50,
+    sessionId: 'trap-recovery',
+  });
+  assert.equal(sessTrap.getPosture().gate, SessionGate.Ready);
+  // Force a WASM generation bump (simulating post-trap instance reset so old state throws WasmTrapResetError).
+  v.initWasmCore(realBindings, wasmBytes, { allowReinit: true });
+  const recovered = await sessTrap.sync(55);
+  assert.equal(recovered.gate, SessionGate.Ready);
+  assert.equal(sessTrap.getState().treeSize, 3n);
+  sessTrap.dispose();
+
+  // 6. Lease-fork prevention: a frozen tab that thaws adopts the newer live openId so Rollover Separation holds across tabs.
+  const forkStore = createMemoryV2Store();
+  const forkTransport = { ...mock.transport, bootstrap: async () => frozenBoot };
+  const frozenTabA = await bootV2Session({
+    config,
+    store: forkStore,
+    transport: forkTransport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock.signedCheckpoint }),
+    nowSec: 50,
+    openLeaseTtlSecs: 10,
+    sessionId: 'tab-a',
+  });
+  assert.equal(frozenTabA.getEffectiveOpenId(), 'tab-a');
+  const freshTabB = await bootV2Session({
+    config,
+    store: forkStore,
+    transport: forkTransport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock.signedCheckpoint }),
+    nowSec: 100,
+    openLeaseTtlSecs: 10,
+    sessionId: 'tab-b',
+  });
+  assert.equal(freshTabB.getEffectiveOpenId(), 'tab-b');
+  // Tab A thaws at t=105 and joins -> must adopt live openId 'tab-b', so Tab B CANNOT claim in the same open!
+  await frozenTabA.recordJoin(e, { nowSec: 105 });
+  assert.equal(frozenTabA.getEffectiveOpenId(), 'tab-b');
+  await assert.rejects(
+    () => freshTabB.recordClaim(e, 0, { nowSec: 106 }),
+    /Rollover Separation: join_gate and claim_gate require separate app-opens/,
+  );
+
+  // 7. Pending claim reservations serialize concurrent tabs AND expire after TTL instead of permanently burning the slot.
+  const pendingProgress = {
+    ...emptyRolloverProgress(),
+    pendingClaims: {
+      [`${String(e)}:0`]: { sessionId: 'crashed-tab', expiresAtSec: 200 },
+    },
+  };
+  assert.throws(
+    () => assertRolloverActionAllowed({
+      action: RolloverAction.Claim,
+      epoch: e,
+      slot: 0,
+      progress: pendingProgress,
+      sessionId: 'live-tab',
+      nowSec: 199,
+    }),
+    /active pending claim/,
+  );
+  assert.doesNotThrow(() => assertRolloverActionAllowed({
+    action: RolloverAction.Claim,
+    epoch: e,
+    slot: 0,
+    progress: pendingProgress,
+    sessionId: 'live-tab',
+    nowSec: 200,
+  }));
+
+  // 8. createTimeoutFetch aborts hung requests cleanly; startPeriodicSync ticks when visible and stops on alarm.
+  const timedFetch = createTimeoutFetch(
+    (_url, init) => new Promise((resolve, reject) => {
+      const slow = setTimeout(() => resolve({ ok: true, status: 200 }), 120);
+      slow.unref?.();
+      init.signal.addEventListener('abort', () => {
+        clearTimeout(slow);
+        reject(init.signal.reason);
+      }, { once: true });
+    }),
+    30,
+  );
+  await assert.rejects(() => timedFetch('http://127.0.0.1/hang'), err => err instanceof TypeError && /timed out/i.test(err.message));
+
+  let syncTicks = 0;
+  let syncCallback = null;
+  let syncCleared = false;
+  const vis = createFakeEventTarget({ visibilityState: 'hidden' });
+  const ps = startPeriodicSync({
+    session: {
+      getPosture: () => ({ gate: SessionGate.Ready }),
+      async sync(ts) {
+        syncTicks += 1;
+        return { gate: ts >= 200 ? SessionGate.HaltedCompromise : SessionGate.Ready };
+      },
+    },
+    intervalMs: 1000,
+    nowSec: () => (syncTicks === 0 ? 100 : 200),
+    setIntervalFn: fn => {
+      syncCallback = fn;
+      return 77;
+    },
+    clearIntervalFn: () => {
+      syncCleared = true;
+    },
+    visibilityTarget: vis,
+  });
+  syncCallback();
+  await new Promise(r => setImmediate(r));
+  assert.equal(syncTicks, 0);
+  vis.visibilityState = 'visible';
+  syncCallback();
+  await new Promise(r => setImmediate(r));
+  assert.equal(syncTicks, 1);
+  assert.equal(syncCleared, false);
+  await ps.tick();
+  assert.equal(syncTicks, 2);
+  assert.equal(syncCleared, true);
+
+  // 9. bootV2BrowserRuntime defaults verifyingKeys (can replay proof leaves) and default PoW blobCredential.
+  const sealJoin = vectors.blobDigests.enrollmentSeal.value[0];
+  const proofState0 = v.V2ClientState.fromGenesis(fixtureGenesis, v.DEFAULT_V2_VERIFYING_KEYS);
+  const pItem1 = open(proofState0);
+  const pS1 = apply(proofState0, pItem1);
+  const pItem2 = activate(pS1);
+  const pS2 = apply(pS1, pItem2);
+  const merkleRootE = new (await import('@semaphore-protocol/group')).Group([BigInt(sealJoin.commitment_c)]).root;
+  const sealRawBlob = v.canonical([sealJoin]);
+  const sealDigest = v.digest(sealRawBlob);
+  const sealLeaf = {
+    class: v.StateLeafClass.EnrollmentSeal,
+    header: new v.LeafHeader(pS2.treeSize, pS2.typeHeads),
+    epoch: e,
+    batchCount: 1,
+    merkleRootE,
+    batchDigest: v.wireHex(sealDigest),
+    coordSig: ed25519.sign(
+      v.canonical(v.enrollmentSealSigPreimage(d, pS2.treeSize, e, 1, v.wireHex(sealDigest), merkleRootE)),
+      coord,
+    ),
+  };
+  const pItem3 = { leaf: sealLeaf, companions: { blobs: new Map([[sealDigest, sealRawBlob]]) } };
+  const proofS3 = pS2.applyLeaf(sealLeaf, v.encodeStateLeaf(sealLeaf), pItem3.companions);
+  const proofCp = checkpoint(proofS3);
+  const proofRawLeaves = [pItem1, pItem2, pItem3].map(x => v.encodeStateLeaf(x.leaf));
+  const proofBlobs = new Map([
+    ...pItem1.companions.blobs,
+    ...pItem3.companions.blobs,
+  ]);
+  let powBlobCredSeen = false;
+  const proofTransport = {
+    async bootstrap() {
+      const payloadHex = hex(pItem1.leaf.payloadDigest);
+      return {
+        genesis: fixtureGenesis,
+        signed_checkpoint: proofCp,
+        governance: [{
+          leaf: { raw_leaf: hex(proofRawLeaves[0]), aux_json: pItem1.companions.aux_json },
+          payload: hex(proofBlobs.get(payloadHex)),
+        }],
+      };
+    },
+    async checkpointHead() {
+      return { raw: proofCp, controlSeq: '0' };
+    },
+    async tile(path) {
+      const m = /^tile\/data\/(\d+)(?:\.p\/(\d+))?$/u.exec(path);
+      const start = Number(m[1]) * 256;
+      const width = m[2] ? Number(m[2]) : 256;
+      const chunk = proofRawLeaves.slice(start, start + width);
+      const out = new Uint8Array(chunk.reduce((sum, x) => sum + x.length, 0));
+      let off = 0;
+      for (const c of chunk) { out.set(c, off); off += c.length; }
+      return out;
+    },
+    async leafEvidence(seq) {
+      return seq === 0n ? pItem1.companions.aux_json : null;
+    },
+    async powParams(ep) {
+      return { epoch: String(ep), pow_bits: '18' };
+    },
+    async blob(digestHex, cred) {
+      if (digestHex === sealDigest) {
+        assert.equal(cred?.kind, 'pow', 'Expected default BlobFetch PoW credential for proof blob');
+        powBlobCredSeen = true;
+      }
+      return proofBlobs.get(digestHex);
+    },
+  };
+  const proofRuntime = await bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: realBindings,
+    expectedWasmSha256: expectedSha256,
+    store: createMemoryV2Store(),
+    transport: proofTransport,
+    fetchBootstrap: async () => ({ signed_checkpoint: proofCp }),
+    nowSec: () => 50,
+    sessionId: 'proof-default-test',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: null,
+    storageTarget: null,
+  });
+  assert.equal(proofRuntime.getPosture().gate, SessionGate.Ready, JSON.stringify(proofRuntime.getPosture()));
+  assert.equal(proofRuntime.session.getState().treeSize, 3n);
+  assert.equal(powBlobCredSeen, true);
+  assert.equal(typeof createDefaultBlobCredential({ transport: proofTransport, deploymentId: d }), 'function');
+  proofRuntime.dispose();
+});
+
+test('multi-tab lagging rebuild, claim reservation renewal, non-rollback lease refresh, boot/periodic alarm UI, downgrade config outcomes, and bounded WASM trap backoff', async () => {
+  const s0 = v.V2ClientState.fromGenesis(fixtureGenesis);
+  const item1 = policy(s0);
+  const s1 = apply(s0, item1);
+  const item2 = open(s1);
+  const s2 = apply(s1, item2);
+  const item3 = activate(s2);
+  const mock2 = makeMockTransport({ logEntries: [item1, item2], stateGenesis: fixtureGenesis });
+  const mock3 = makeMockTransport({ logEntries: [item1, item2, item3], stateGenesis: fixtureGenesis });
+  const config = makeV2Config();
+
+  // 1. Finding 1: Lagging tab rebuilds cleanly when another tab advances the persisted pin,
+  //    AND rejects a forked stored pin with ConsistencyProofFailed instead of trusting it blindly.
+  let activeMock = mock2;
+  const lagStore = createMemoryV2Store();
+  const lagTransport = {
+    bootstrap: () => activeMock.transport.bootstrap(),
+    checkpointHead: () => activeMock.transport.checkpointHead(),
+    checkpoint: () => activeMock.transport.checkpoint(),
+    tile: p => activeMock.transport.tile(p),
+    blob: (k, c) => activeMock.transport.blob(k, c),
+    leafEvidence: seq => activeMock.transport.leafEvidence(seq),
+  };
+  const fetchLagBoot = async () => ({ signed_checkpoint: activeMock.signedCheckpoint });
+
+  const lagTab1 = await bootV2Session({
+    config,
+    store: lagStore,
+    transport: lagTransport,
+    fetchBootstrap: fetchLagBoot,
+    nowSec: 50,
+    sessionId: 'lag-tab-1',
+  });
+  const lagTab2 = await bootV2Session({
+    config,
+    store: lagStore,
+    transport: lagTransport,
+    fetchBootstrap: fetchLagBoot,
+    nowSec: 50,
+    sessionId: 'lag-tab-2',
+  });
+  assert.equal(lagTab1.getPosture().gate, SessionGate.Ready);
+  assert.equal(lagTab2.getPosture().gate, SessionGate.Ready);
+  assert.equal(lagTab1.getState().treeSize, 2n);
+  assert.equal(lagTab2.getState().treeSize, 2n);
+
+  // Log grows to treeSize 3; Tab 1 syncs and advances the persisted pin first.
+  activeMock = mock3;
+  const tab1Advanced = await lagTab1.sync(55);
+  assert.equal(tab1Advanced.gate, SessionGate.Ready);
+  assert.equal(lagTab1.getState().treeSize, 3n);
+  assert.equal(classifyStatePinAlignment(lagTab2.getState(), lagTab1.getPin()), StatePinAlignment.StoredPinAhead);
+
+  // Lagging Tab 2 syncs next: MUST catch up cleanly to Ready at treeSize 3 (NOT HaltedTrustFailure).
+  const tab2CaughtUp = await lagTab2.sync(56);
+  assert.equal(tab2CaughtUp.gate, SessionGate.Ready, JSON.stringify(tab2CaughtUp));
+  assert.equal(lagTab2.getState().treeSize, 3n);
+  lagTab1.dispose();
+  lagTab2.dispose();
+
+  // Negative test for Finding 1: a forked stored pin at higher treeSize that does NOT extend the
+  // lagging tab's in-memory prefix MUST halt with ConsistencyProofFailed (HaltedCompromise).
+  const forkItem1 = governance(s0, { kind: 'SetPolicy', ...s0.policy, pow_bits_default: '20' });
+  const forkS1 = apply(s0, forkItem1);
+  const forkItem2 = open(forkS1);
+  const forkS2 = apply(forkS1, forkItem2);
+  const forkItem3 = activate(forkS2);
+  const forkMock3 = makeMockTransport({ logEntries: [forkItem1, forkItem2, forkItem3], stateGenesis: fixtureGenesis });
+  const forkPinStore = createMemoryV2Store();
+  let forkActive = mock2;
+  const forkLagTab = await bootV2Session({
+    config,
+    store: forkPinStore,
+    transport: {
+      bootstrap: () => forkActive.transport.bootstrap(),
+      checkpointHead: () => forkActive.transport.checkpointHead(),
+      checkpoint: () => forkActive.transport.checkpoint(),
+      tile: p => forkActive.transport.tile(p),
+      blob: (k, c) => forkActive.transport.blob(k, c),
+      leafEvidence: seq => forkActive.transport.leafEvidence(seq),
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: forkActive.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'fork-lag-tab',
+  });
+  assert.equal(forkLagTab.getPosture().gate, SessionGate.Ready);
+  const prevPinRaw = await forkPinStore.readPin(config.deploymentId);
+  await forkPinStore.savePin(config.deploymentId, prevPinRaw, v.serializePin(v.pinFromState(forkMock3.state)));
+  forkActive = forkMock3;
+  const forkResult = await forkLagTab.sync(55);
+  assert.equal(forkResult.gate, SessionGate.HaltedCompromise);
+  assert.equal(forkResult.alarmEvidence?.kind, v.AuditAlarmKind.ConsistencyProofFailed);
+  forkLagTab.dispose();
+
+  // 2. Finding 3: Stale-clock lease refresh adopts newer lease from another tab instead of rolling it back
+  //    or forking openId, AND live `clock` advances action timestamps automatically.
+  assert.equal(
+    classifyLeaseRefresh({ openId: 'other', startedAtSec: 100, lastActiveAtSec: 200 }, 100, 300),
+    LeaseRefreshAction.AdoptNewer,
+  );
+  const leaseStore = createMemoryV2Store();
+  let liveNow = 100;
+  const leaseTabA = await bootV2Session({
+    config,
+    store: leaseStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 100,
+    openLeaseTtlSecs: 300,
+    sessionId: 'stale-tab-a',
+  });
+  const leaseTabB = await bootV2Session({
+    config,
+    store: leaseStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 100,
+    clock: () => liveNow,
+    openLeaseTtlSecs: 300,
+    sessionId: 'live-tab-b',
+  });
+  assert.equal(leaseTabA.getEffectiveOpenId(), 'stale-tab-a');
+  assert.equal(leaseTabB.getEffectiveOpenId(), 'stale-tab-a');
+
+  // Advance Tab B's live clock by 100s (> 60s skew window) and act without explicit nowSec.
+  liveNow = 200;
+  await leaseTabB.recordPeerWraps(e, 2);
+  const afterTabB = JSON.parse(await leaseStore.readAppOpenLease(ORIGIN_LEASE_KEY));
+  assert.equal(afterTabB.openId, 'stale-tab-a');
+  assert.equal(afterTabB.lastActiveAtSec, 200);
+
+  // Tab A still has cached sessionNowSec = 100 (100s stale!) and acts without explicit nowSec:
+  // MUST NOT roll lastActiveAtSec back to 100 or fork openId; total wraps across A + B stay capped at 3!
+  await leaseTabA.recordPeerWraps(e, 1);
+  const afterTabA = JSON.parse(await leaseStore.readAppOpenLease(ORIGIN_LEASE_KEY));
+  assert.equal(afterTabA.openId, 'stale-tab-a');
+  assert.equal(afterTabA.lastActiveAtSec, 200);
+  await assert.rejects(() => leaseTabB.recordPeerWraps(e, 1), /Cannot exceed 3 peer wraps per open/);
+  await assert.rejects(() => leaseTabA.recordPeerWraps(e, 1), /Cannot exceed 3 peer wraps per open/);
+  leaseTabA.dispose();
+  leaseTabB.dispose();
+
+  // 3. Finding 2: Slow claim renews its pending reservation while proving so Multi-Handle Separation holds
+  //    past initial TTL, AND a frozen tab whose reservation expired aborts BEFORE network submission & commit.
+  const renewStore = createMemoryV2Store();
+  let renewClock = 50;
+  let releaseProof;
+  let proofStartedResolve;
+  const proofStarted = new Promise(resolve => { proofStartedResolve = resolve; });
+  const proofGate = new Promise(resolve => { releaseProof = resolve; });
+  const slowClaimTab1 = await bootV2Session({
+    config,
+    store: renewStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    claimPersonaImpl: async () => {
+      proofStartedResolve();
+      await proofGate;
+      throw new Error('Abort after verifying renewal');
+    },
+    nowSec: 50,
+    clock: () => renewClock,
+    openLeaseTtlSecs: 300,
+    claimReservationTtlSecs: 10,
+    claimReservationRenewIntervalMs: 15,
+    sessionId: 'slow-claim-tab-1',
+  });
+  const slowClaimTab2 = await bootV2Session({
+    config,
+    store: renewStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    clock: () => renewClock,
+    openLeaseTtlSecs: 300,
+    claimReservationTtlSecs: 10,
+    sessionId: 'slow-claim-tab-2',
+  });
+  const slowClaimPromise = slowClaimTab1.claimPersona({
+    epoch: e,
+    slot: 0,
+    entropy: v.wireHex(inputs.entropy),
+  });
+  await proofStarted;
+  // Advance clock past initial TTL (50 + 10 = 60 -> 80) and wait for periodic renewal tick.
+  renewClock = 80;
+  await new Promise(r => setTimeout(r, 60));
+  const renewedProg = JSON.parse(await renewStore.readProgress(config.deploymentId));
+  assert.ok(
+    renewedProg.pendingClaims[`${String(e)}:0`]?.expiresAtSec >= 90,
+    `Expected in-flight renewal to extend expiresAtSec >= 90, got ${JSON.stringify(renewedProg.pendingClaims)}`,
+  );
+  // Sibling tab MUST still be blocked from claiming slot 1 in the same open!
+  await assert.rejects(
+    () => slowClaimTab2.recordClaim(e, 1, { nowSec: 80 }),
+    /Multi-Handle Separation/,
+  );
+  releaseProof();
+  await assert.rejects(() => slowClaimPromise, /Abort after verifying renewal/);
+  // After failure, reservation is cleaned up cleanly (not resurrected by a late renewal).
+  await new Promise(r => setTimeout(r, 30));
+  const afterFailProg = JSON.parse(await renewStore.readProgress(config.deploymentId));
+  assert.equal(afterFailProg.pendingClaims[`${String(e)}:0`], undefined);
+  slowClaimTab1.dispose();
+  slowClaimTab2.dispose();
+
+  // Negative tests for Finding 2:
+  // (a) Frozen tab (renewal interval = 0) whose reservation expires while proving MUST abort BEFORE
+  //     sending transport.claimPersona if another tab claimed the sibling slot in the same open.
+  const frozenClaimStore = createMemoryV2Store();
+  let frozenClock = 50;
+  let frozenPostCount = 0;
+  let releaseFrozenProof;
+  let frozenProofStartedResolve;
+  const frozenProofStarted = new Promise(resolve => { frozenProofStartedResolve = resolve; });
+  const frozenProofGate = new Promise(resolve => { releaseFrozenProof = resolve; });
+  const frozenTab1 = await bootV2Session({
+    config,
+    store: frozenClaimStore,
+    transport: {
+      ...mock3.transport,
+      async claimPersona() {
+        frozenPostCount += 1;
+        return { log_seq: '99' };
+      },
+    },
+    claimPersonaImpl: async ({ transport: t }) => {
+      frozenProofStartedResolve();
+      await frozenProofGate;
+      await t.claimPersona(e, {}, null, { slot: 0 });
+      return { claimSeq: 99n };
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    clock: () => frozenClock,
+    openLeaseTtlSecs: 300,
+    claimReservationTtlSecs: 10,
+    claimReservationRenewIntervalMs: 0,
+    sessionId: 'frozen-claim-1',
+  });
+  const frozenTab2 = await bootV2Session({
+    config,
+    store: frozenClaimStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    clock: () => frozenClock,
+    openLeaseTtlSecs: 300,
+    claimReservationTtlSecs: 10,
+    sessionId: 'frozen-claim-2',
+  });
+  const frozenClaimPromise = frozenTab1.claimPersona({ epoch: e, slot: 0 });
+  await frozenProofStarted;
+  // Tab 1 is frozen past TTL (50 + 10 = 60 -> 80); Tab 2 claims slot 1 in the same open.
+  frozenClock = 80;
+  await frozenTab2.recordClaim(e, 1, { nowSec: 80 });
+  releaseFrozenProof();
+  await assert.rejects(() => frozenClaimPromise, /Multi-Handle Separation/);
+  assert.equal(frozenPostCount, 0, 'Pre-submit gate MUST abort before sending network claim POST');
+  const frozenProg = JSON.parse(await frozenClaimStore.readProgress(config.deploymentId));
+  assert.equal(frozenProg.claimedSlots[`${String(e)}:0`], undefined);
+  assert.equal(frozenProg.claimedSlots[`${String(e)}:1`], 'frozen-claim-1');
+  frozenTab1.dispose();
+  frozenTab2.dispose();
+
+  // (b) Commit-path re-check: even if a sibling tab claims slot 1 in the window AFTER transport.claimPersona
+  //     returns and BEFORE commit, session.claimPersona refuses to record both slots in claimedSlots.
+  const commitRaceStore = createMemoryV2Store();
+  let commitClock = 50;
+  let tab2CommitRace;
+  const commitTab1 = await bootV2Session({
+    config,
+    store: commitRaceStore,
+    transport: {
+      ...mock3.transport,
+      async claimPersona() {
+        commitClock = 80;
+        await tab2CommitRace.recordClaim(e, 1, { nowSec: 80 });
+        return { log_seq: '100' };
+      },
+    },
+    claimPersonaImpl: async ({ transport: t }) => {
+      await t.claimPersona(e, {}, null, { slot: 0 });
+      return { claimSeq: 100n };
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    clock: () => commitClock,
+    openLeaseTtlSecs: 300,
+    claimReservationTtlSecs: 10,
+    claimReservationRenewIntervalMs: 0,
+    sessionId: 'commit-race-1',
+  });
+  tab2CommitRace = await bootV2Session({
+    config,
+    store: commitRaceStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    clock: () => commitClock,
+    openLeaseTtlSecs: 300,
+    claimReservationTtlSecs: 10,
+    sessionId: 'commit-race-2',
+  });
+  await assert.rejects(() => commitTab1.claimPersona({ epoch: e, slot: 0 }), /Multi-Handle Separation/);
+  const commitRaceProg = JSON.parse(await commitRaceStore.readProgress(config.deploymentId));
+  assert.equal(commitRaceProg.claimedSlots[`${String(e)}:0`], undefined);
+  assert.equal(commitRaceProg.claimedSlots[`${String(e)}:1`], 'commit-race-1');
+  commitTab1.dispose();
+  tab2CommitRace.dispose();
+
+  // 4. Finding 4: Booting tab buffers alarms broadcast mid-boot, AND periodic sync redraws UI
+  //    even when session.sync() discovers a persisted external alarm and throws.
+  const bootAlarmStore = createMemoryV2Store();
+  const { wasmBytes: bootWasmBytes, bindingsUrl: bootBindingsUrl, expectedSha256: bootExpectedSha } = resolveLocalWasmArtifacts();
+  const bootBindings = await import(bootBindingsUrl);
+
+  const bootChannels = new Map();
+  class BootFakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.listeners = new Set();
+      if (!bootChannels.has(name)) bootChannels.set(name, new Set());
+      bootChannels.get(name).add(this);
+    }
+    addEventListener(type, fn) { if (type === 'message') this.listeners.add(fn); }
+    postMessage(data) {
+      for (const peer of bootChannels.get(this.name) ?? []) {
+        if (peer === this) continue;
+        for (const fn of peer.listeners) fn({ data: structuredClone(data) });
+      }
+    }
+    close() {
+      bootChannels.get(this.name)?.delete(this);
+      this.listeners.clear();
+    }
+  }
+
+  let releaseBootHead;
+  let bootHeadEnteredResolve;
+  const bootHeadEntered = new Promise(resolve => { bootHeadEnteredResolve = resolve; });
+  const bootHeadGate = new Promise(resolve => { releaseBootHead = resolve; });
+  const bootingPostures = [];
+  const frozenBootData = await mock3.transport.bootstrap();
+  const bootingPromise = bootV2BrowserRuntime({
+    config,
+    search: '?v2=1',
+    wasmUrl: './proxeny-core-wasm.wasm',
+    bindings: bootBindings,
+    expectedWasmSha256: bootExpectedSha,
+    store: bootAlarmStore,
+    transport: {
+      ...mock3.transport,
+      bootstrap: async () => frozenBootData,
+      async checkpointHead() {
+        bootHeadEnteredResolve();
+        await bootHeadGate;
+        return mock3.transport.checkpointHead();
+      },
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      redirected: false,
+      type: 'basic',
+      arrayBuffer: async () => bootWasmBytes.buffer.slice(bootWasmBytes.byteOffset, bootWasmBytes.byteOffset + bootWasmBytes.byteLength),
+    }),
+    nowSec: () => 50,
+    sessionId: 'booting-tab',
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    focusTarget: createFakeEventTarget(),
+    unloadTarget: createFakeEventTarget(),
+    BroadcastChannelCtor: BootFakeBroadcastChannel,
+    storageTarget: null,
+    onPosture: p => bootingPostures.push(p.gate),
+  });
+  await bootHeadEntered;
+  // Broadcast an alarm while the tab is mid-boot (before bootV2Session returns).
+  const senderBus = createCrossTabAlarmBus({ BroadcastChannelCtor: BootFakeBroadcastChannel, storageTarget: null, windowTarget: null });
+  senderBus.broadcastAlarm({ kind: v.AuditAlarmKind.ConsistencyProofFailed, message: 'Mid-boot peer rollback alarm' });
+  senderBus.close();
+  releaseBootHead();
+  const bootedTab = await bootingPromise;
+  assert.equal(bootedTab.getPosture().gate, SessionGate.HaltedCompromise);
+  assert.equal(bootingPostures.at(-1), SessionGate.HaltedCompromise);
+  bootedTab.dispose();
+
+  // Periodic sync redraws UI when another tab persists an alarm in storage (session.sync throws).
+  const psAlarmStore = createMemoryV2Store();
+  const psPostures = [];
+  let psCleared = false;
+  const psSess = await bootV2Session({
+    config,
+    store: psAlarmStore,
+    transport: mock3.transport,
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    nowSec: 50,
+    sessionId: 'ps-external-alarm',
+    onPostureChange: p => psPostures.push(p.gate),
+  });
+  assert.equal(psSess.getPosture().gate, SessionGate.Ready);
+  const psHandle = startPeriodicSync({
+    session: psSess,
+    intervalMs: 1000,
+    nowSec: () => 55,
+    setIntervalFn: () => 88,
+    clearIntervalFn: () => { psCleared = true; },
+    visibilityTarget: createFakeEventTarget({ visibilityState: 'visible' }),
+    onPosture: p => psPostures.push(p.gate),
+  });
+  await persistOriginDowngradeAlarm({ store: psAlarmStore, nowSec: 54 });
+  await psHandle.tick();
+  assert.equal(psSess.getPosture().gate, SessionGate.HaltedCompromise);
+  assert.equal(psPostures.at(-1), SessionGate.HaltedCompromise);
+  assert.equal(psCleared, true);
+  psSess.dispose();
+
+  // 5. Finding 5 + IndexedDB sticky marker: parsed contradictory config on v2-sticky origin halts with
+  //    downgrade alarm; transport errors (401/403/404/429/5xx/non-JSON) enter V2ConfigOffline without
+  //    permanently bricking the origin; localStorage marker catches IDB unavailability.
+  for (const status of [401, 403, 404, 429, 500, 503]) {
+    const httpErr = classifyCommunityConfigResponse({ ok: false, status, bodyText: '' });
+    assert.equal(httpErr.outcome, ConfigLoadOutcome.TransientError, `HTTP ${status}`);
+    assert.equal(
+      evaluateOriginProtocolStickiness({
+        detectedVersion: httpErr.detectedVersion,
+        configOutcome: httpErr.outcome,
+        persistedState: { isV2Sticky: true, persistedAlarm: null },
+        featureGate: V2FeatureGate.Enabled,
+      }),
+      OriginBootDecision.V2ConfigOffline,
+      `HTTP ${status} must not permanently brick v2 origin`,
+    );
+  }
+  const nonJson = classifyCommunityConfigResponse({ ok: true, status: 200, bodyText: '<html>captive portal</html>' });
+  assert.equal(nonJson.outcome, ConfigLoadOutcome.TransientError);
+  assert.equal(
+    evaluateOriginProtocolStickiness({
+      detectedVersion: nonJson.detectedVersion,
+      configOutcome: nonJson.outcome,
+      persistedState: { isV2Sticky: true, persistedAlarm: null },
+      featureGate: V2FeatureGate.Enabled,
+    }),
+    OriginBootDecision.V2ConfigOffline,
+  );
+  for (const badBody of ['{"protocolVersion":1}', '{"protocolVersion":"2"}', '{"deploymentId":"v1"}', '[]']) {
+    const parsedBad = classifyCommunityConfigResponse({ ok: true, status: 200, bodyText: badBody });
+    assert.equal(
+      evaluateOriginProtocolStickiness({
+        detectedVersion: parsedBad.detectedVersion,
+        configOutcome: parsedBad.outcome,
+        persistedState: { isV2Sticky: true, persistedAlarm: null },
+        featureGate: V2FeatureGate.Enabled,
+      }),
+      OriginBootDecision.HaltDowngradeAlarm,
+      badBody,
+    );
+  }
+  assert.equal(
+    evaluateOriginProtocolStickiness({
+      detectedVersion: null,
+      configOutcome: ConfigLoadOutcome.InvalidOrDowngraded,
+      persistedState: { isV2Sticky: true, persistedAlarm: null },
+      featureGate: V2FeatureGate.Enabled,
+    }),
+    OriginBootDecision.HaltDowngradeAlarm,
+  );
+  assert.equal(
+    evaluateOriginProtocolStickiness({
+      detectedVersion: null,
+      configOutcome: ConfigLoadOutcome.TransientError,
+      persistedState: { isV2Sticky: true, persistedAlarm: null },
+      featureGate: V2FeatureGate.Enabled,
+    }),
+    OriginBootDecision.V2ConfigOffline,
+  );
+  const fakeMarkerStorage = {
+    getItem: key => (key === V2_ORIGIN_BOUND_MARKER_KEY ? '1' : null),
+  };
+  const unavailableOriginState = await inspectPersistedV2Origin(
+    createMemoryV2Store({ durabilityAvailable: false }),
+    { storageTarget: fakeMarkerStorage },
+  );
+  assert.equal(unavailableOriginState.isV2Sticky, true);
+  assert.equal(unavailableOriginState.storageUnavailable, true);
+
+  // 6. Finding 7: Second WASM trap during rebuild uses bounded retry cap, exponential backoff,
+  //    and non-compromise WasmRuntimeFault posture instead of HaltedTrustFailure / Compromise.
+  const doubleTrapStore = createMemoryV2Store();
+  let trapMode = 'ok';
+  let transportCallsDuringBackoff = 0;
+  const doubleTrapSess = await bootV2Session({
+    config,
+    store: doubleTrapStore,
+    transport: {
+      ...mock3.transport,
+      bootstrap: async () => frozenBootData,
+      async checkpointHead() {
+        transportCallsDuringBackoff += 1;
+        if (trapMode === 'trap-rebuild') {
+          throw new v.WasmTrapResetError('Simulated rebuild trap');
+        }
+        return mock3.transport.checkpointHead();
+      },
+    },
+    fetchBootstrap: async () => ({ signed_checkpoint: mock3.signedCheckpoint }),
+    verifyingKeys: v.DEFAULT_V2_VERIFYING_KEYS,
+    nowSec: 50,
+    maxWasmTrapRetries: 3,
+    wasmTrapBackoffSecs: 5,
+    sessionId: 'double-trap-sess',
+  });
+  assert.equal(doubleTrapSess.getPosture().gate, SessionGate.Ready);
+
+  // Force trap #1 (generation mismatch on old state) + trap #2 during rebuild.
+  v.initWasmCore(bootBindings, bootWasmBytes, { allowReinit: true });
+  trapMode = 'trap-rebuild';
+  const afterDoubleTrap = await doubleTrapSess.sync(55);
+  assert.equal(afterDoubleTrap.gate, SessionGate.NotSynced);
+  assert.notEqual(afterDoubleTrap.gate, SessionGate.HaltedTrustFailure);
+  assert.equal(
+    afterDoubleTrap.banners.some(b => b.severity === BannerSeverity.Compromise),
+    false,
+    'WASM runtime trap MUST NOT produce a Compromise severity banner',
+  );
+  assert.equal(
+    afterDoubleTrap.banners.find(b => b.kind === UiBannerKind.WasmRuntimeFault)?.severity,
+    BannerSeverity.Warning,
+  );
+
+  // During exponential backoff (55 + 5*2 = 65), sync(60) MUST NOT hit transport/WASM again.
+  const callsBeforeBackoff = transportCallsDuringBackoff;
+  const duringBackoff = await doubleTrapSess.sync(60);
+  assert.equal(duringBackoff.gate, SessionGate.NotSynced);
+  assert.equal(transportCallsDuringBackoff, callsBeforeBackoff);
+
+  // After backoff expires (t=65), trap #3 exhausts retry cap -> HaltedRuntimeFault (non-compromise).
+  const exhausted = await doubleTrapSess.sync(65);
+  assert.equal(exhausted.gate, SessionGate.HaltedRuntimeFault);
+  assert.equal(exhausted.banners[0].kind, UiBannerKind.WasmRuntimeFault);
+  assert.equal(exhausted.banners[0].severity, BannerSeverity.Warning);
+  const exhaustedChrome = formatV2PostureStatus(exhausted);
+  assert.equal(exhaustedChrome.badgeText, 'v2 Runtime Error');
+  assert.equal(exhaustedChrome.tone, 'neutral');
+  await assert.rejects(() => doubleTrapSess.sync(70), /Session halted \(halted_runtime_fault\)/);
+  doubleTrapSess.dispose();
+
+  // Also verify cold-boot WASM trap produces non-compromise WasmRuntimeFault (not HaltedTrustFailure).
+  const coldTrapPosture = evaluateSessionPosture({
+    config,
+    syncError: new v.WasmTrapResetError('cold boot trap'),
+    hasSyncedState: false,
+    wasmTrapState: WasmTrapState.Recoverable,
+  });
+  assert.equal(coldTrapPosture.gate, SessionGate.NotSynced);
+  assert.equal(coldTrapPosture.banners.some(b => b.severity === BannerSeverity.Compromise), false);
 });
