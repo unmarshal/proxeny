@@ -310,6 +310,9 @@ export function mountMessagesController({
     });
     updateMessagesBadge(allConversations);
 
+    if (!showIgnored && selectedPeerPk && ignoredSet.has(selectedPeerPk)) {
+      selectedPeerPk = null;
+    }
     if (!selectedPeerPk && conversations.length > 0) {
       selectedPeerPk = conversations[0].peerPkHex;
     }
@@ -451,7 +454,7 @@ export function mountMessagesController({
           ]),
         ]);
       })
-      : [el('li', { style: 'padding: 14px 12px;' }, [
+      : [el('li', { className: 'intro-empty' }, [
         el('span', { className: 'hint', textContent: 'No conversations yet.' }),
       ])];
 
@@ -464,6 +467,9 @@ export function mountMessagesController({
           className: 'handle-trigger',
           textContent: label,
           onClick: () => {
+            if (ignoredSet.has(pk) && !showIgnored) {
+              showIgnored = true;
+            }
             selectedPeerPk = pk;
             if (!allConversations.some(c => c.peerPkHex === pk)) {
               draftNewPeerPk = pk;
@@ -509,10 +515,12 @@ export function mountMessagesController({
 
     if (!activeConv && !activePeer) {
       detailChildren = [
-        el('p', {
-          className: 'hint',
-          textContent: 'Select a conversation on the left, or click "+ New message" to message another member.',
-        }),
+        el('div', { className: 'chat-empty' }, [
+          el('p', {
+            className: 'hint',
+            textContent: 'Select a conversation on the left, or click "+ New message" to message another member.',
+          }),
+        ]),
       ];
     } else {
       const peerPk = activeConv?.peerPkHex ?? activePeer.pkHex;

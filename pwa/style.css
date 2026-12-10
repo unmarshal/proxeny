@@ -1615,6 +1615,8 @@ button.dm-peer-row[aria-pressed=true]:hover {
 }
 
 .intro-list li { border-bottom: 1px solid var(--line); }
+.intro-list li.intro-empty { padding: 14px; border-bottom: 0; }
+.chat-empty { padding: 24px 20px; }
 
 .intro-list button {
   display: grid;
