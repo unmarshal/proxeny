@@ -4,6 +4,7 @@ import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import {
+  deriveIntroDepositKey,
   deriveIntroHid,
   deriveIntroView,
   IntroAction,
@@ -15,6 +16,7 @@ import {
   resolveIntroRoleAndKeys,
   sealIntroContact,
   signIntroAction,
+  wrapIntroDepositKey,
 } from './intro.mjs';
 import { attachLinkGuard } from './link_guard.mjs';
 import { ReportReason, ReportTargetKind } from './reports.mjs';
@@ -139,8 +141,7 @@ export function mountMessagesController({
   let loadedKey = null;
   let lastViewerPkHex = null;
   const introStatusByHid = new Map();
-  const introFetchedHids = new Set();
-  const introInFlightHids = new Set();
+  const introDecryptErrorByHid = new Map();
   const introOpenHids = new Set();
   let introDraft = { name: '', contact: '', note: '' };
 
@@ -210,37 +211,44 @@ export function mountMessagesController({
     }
   }
 
-  async function processIntroStatus({ ctx, peer, roleInfo, hid, status }) {
-    introStatusByHid.set(hid, status);
-    introFetchedHids.add(hid);
+  async function processIntroStatus({ ctx, epoch, peerPkHex, roleInfo, hid, status }) {
+    const ep = BigInt(epoch);
+    if (status?.exists) {
+      introStatusByHid.set(hid, status);
+    } else {
+      introStatusByHid.delete(hid);
+      introDecryptErrorByHid.delete(hid);
+    }
     const savedContact = ctx.vaultRecord?.revealedContacts?.[hid] ?? null;
     const view = deriveIntroView({ status, role: roleInfo.role, savedContact });
-    if (view.needsDecrypt && view.peerCiphertextHex && view.peerPkgHash) {
-      const ep = BigInt(ctx.targetEpoch);
+    if (view.needsDecrypt && view.peerCiphertextHex && view.peerKeyWrapHex && view.peerPkgHash) {
       const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
       const viewerKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep);
       const opened = await openAndVerifyIntroContact({
         ciphertextHex: view.peerCiphertextHex,
+        keyWrapHex: view.peerKeyWrapHex,
         expectedPackageHash: view.peerPkgHash,
         recipientSecretKey: viewerKem.secretKey,
-        senderPkHex: peer.pkHex,
+        senderPkHex: peerPkHex,
         deploymentId: ctx.config.deploymentId,
         epoch: ep,
         hid,
         senderRole: roleInfo.peerRole,
       });
       if (!opened.ok) {
-        errorMessage = `Could not verify peer contact packet (${opened.reason}).`;
+        introDecryptErrorByHid.set(hid, { reason: opened.reason, peerPkHex, epoch: String(ep) });
+        introOpenHids.add(hid);
         return;
       }
+      introDecryptErrorByHid.delete(hid);
       if (onSaveRevealedContact) {
         await onSaveRevealedContact(hid, {
-          peerPkHex: peer.pkHex,
+          peerPkHex,
           epoch: String(ep),
           ...opened.contact,
         });
       }
-      // Erase peer ciphertext from Coordinator escrow immediately after saving locally.
+      // Erase peer ciphertext & key wrap from Coordinator escrow immediately after saving locally.
       try {
         const ackSig = signIntroAction({
           deploymentId: ctx.config.deploymentId,
@@ -250,83 +258,142 @@ export function mountMessagesController({
           action: IntroAction.Ack,
           personaSeed: ctx.identity.personaSeed0,
         });
+        const epKeyHex = String(ep) === String(ctx.targetEpoch)
+          ? ctx.boardKeyHex
+          : ctx.vaultRecord?.boardKeys?.[String(ep)];
+        const ackCred = epKeyHex
+          ? { kind: 'read-token', token: deriveReadToken(hexToBytes(epKeyHex), ctx.config.deploymentId, ep) }
+          : makeReadToken(ctx);
         const acked = await ctx.session.applyIntroAction(IntroAction.Ack, {
           epoch: ep,
           hid,
           role: roleInfo.role,
           signature: ackSig,
-          credential: makeReadToken(ctx),
+          credential: ackCred,
         });
-        introStatusByHid.set(hid, acked);
+        if (acked?.exists) {
+          introStatusByHid.set(hid, acked);
+        } else {
+          introStatusByHid.delete(hid);
+        }
       } catch {
-        // Local contact is already safely saved; Ack can be retried on next status check.
+        // Local contact is already safely saved; Ack can be retried on next bulk refresh.
       }
     }
   }
 
-  async function fetchIntroStatusForPeer(ctx, peer, { force = false } = {}) {
-    if (!ctx?.session || !ctx?.config || !ctx?.identity || !ctx?.targetEpoch || !peer?.pkHex) return;
-    let roleInfo;
-    let hid;
-    try {
-      roleInfo = resolveIntroRoleAndKeys({
-        viewerPkHex: ctx.identity.personaPk0Hex,
-        peerPkHex: peer.pkHex,
-      });
-      hid = deriveIntroHid({
-        deploymentId: ctx.config.deploymentId,
-        epoch: BigInt(ctx.targetEpoch),
-        reqPkHex: roleInfo.reqPkHex,
-        respPkHex: roleInfo.respPkHex,
-      });
-    } catch {
+  async function refreshAllIntros(ctx, { unwrappedKeys = null } = {}) {
+    if (!ctx?.session || !ctx?.config || !ctx?.identity?.personaPk0Hex || !ctx?.identity?.personaSeed0 || !ctx?.targetEpoch) {
       return;
     }
-    if (!force && (introFetchedHids.has(hid) || introInFlightHids.has(hid))) return;
-    introInFlightHids.add(hid);
-    try {
-      const status = await ctx.session.fetchIntroStatus({
-        epoch: BigInt(ctx.targetEpoch),
-        hid,
-        credential: makeReadToken(ctx),
-      });
-      await processIntroStatus({ ctx, peer, roleInfo, hid, status });
-    } catch {
-      // Keep UI responsive if escrow endpoint is temporarily unavailable.
-    } finally {
-      introInFlightHids.delete(hid);
-      render();
+    const liveEp = BigInt(ctx.targetEpoch);
+    const initialEp = BigInt(ctx.config?.genesis?.initial_epoch ?? 1);
+    const epochsToCheck = [liveEp];
+    if (liveEp > initialEp) {
+      epochsToCheck.push(liveEp - 1n);
+    }
+    const viewerPkHex = ctx.identity.personaPk0Hex.toLowerCase();
+    const seenLiveHids = new Set();
+    for (const ep of epochsToCheck) {
+      const keyBytes = ep === liveEp
+        ? hexToBytes(ctx.boardKeyHex)
+        : (unwrappedKeys?.get(ep) ?? (ctx.vaultRecord?.boardKeys?.[String(ep)] ? hexToBytes(ctx.vaultRecord.boardKeys[String(ep)]) : null));
+      if (!keyBytes) continue;
+      const epCred = {
+        kind: 'read-token',
+        token: deriveReadToken(keyBytes, ctx.config.deploymentId, ep),
+      };
+      let resp;
+      try {
+        resp = await ctx.session.listIntros({
+          epoch: ep,
+          personaSeed: ctx.identity.personaSeed0,
+          credential: epCred,
+        });
+      } catch {
+        continue;
+      }
+      const list = Array.isArray(resp?.intros) ? resp.intros : [];
+      for (const status of list) {
+        if (!status?.exists || typeof status.hid !== 'string') continue;
+        const reqPk = typeof status.req_pk === 'string' ? status.req_pk.toLowerCase() : '';
+        const respPk = typeof status.resp_pk === 'string' ? status.resp_pk.toLowerCase() : '';
+        if (reqPk !== viewerPkHex && respPk !== viewerPkHex) continue;
+        const peerPkHex = reqPk === viewerPkHex ? respPk : reqPk;
+        let roleInfo;
+        try {
+          roleInfo = resolveIntroRoleAndKeys({ viewerPkHex, peerPkHex });
+        } catch {
+          continue;
+        }
+        seenLiveHids.add(status.hid.toLowerCase());
+        await processIntroStatus({
+          ctx,
+          epoch: ep,
+          peerPkHex,
+          roleInfo,
+          hid: status.hid.toLowerCase(),
+          status,
+        });
+      }
+    }
+    for (const cachedHid of [...introStatusByHid.keys()]) {
+      if (!seenLiveHids.has(cachedHid)) {
+        introStatusByHid.delete(cachedHid);
+      }
     }
   }
 
   function buildRevealSection({ ctx, activePeer, peerLabel, disabled, writeDisabled }) {
     if (!activePeer?.kemPubE || !ctx?.identity?.personaPk0Hex) return null;
+    const liveEp = BigInt(ctx.targetEpoch);
+    const initialEp = BigInt(ctx.config?.genesis?.initial_epoch ?? 1);
     let roleInfo;
-    let hid;
+    let liveHid;
+    let prevHid = null;
     try {
       roleInfo = resolveIntroRoleAndKeys({
         viewerPkHex: ctx.identity.personaPk0Hex,
         peerPkHex: activePeer.pkHex,
       });
-      hid = deriveIntroHid({
+      liveHid = deriveIntroHid({
         deploymentId: ctx.config.deploymentId,
-        epoch: BigInt(ctx.targetEpoch),
+        epoch: liveEp,
         reqPkHex: roleInfo.reqPkHex,
         respPkHex: roleInfo.respPkHex,
       });
+      if (liveEp > initialEp) {
+        prevHid = deriveIntroHid({
+          deploymentId: ctx.config.deploymentId,
+          epoch: liveEp - 1n,
+          reqPkHex: roleInfo.reqPkHex,
+          respPkHex: roleInfo.respPkHex,
+        });
+      }
     } catch {
       return null;
     }
-    if (!introFetchedHids.has(hid) && !introInFlightHids.has(hid)) {
-      queueMicrotask(() => void fetchIntroStatusForPeer(ctx, activePeer));
-    }
 
-    const status = introStatusByHid.get(hid) ?? null;
-    const savedContact = ctx.vaultRecord?.revealedContacts?.[hid] ?? null;
+    // Never issue per-thread GETs on open (breaks bulk-read discipline); reuse bulk-fetched state
+    // and fall back to a previous-term revealed or uncommitted intro if one survived rollover.
+    const liveStatus = introStatusByHid.get(liveHid) ?? null;
+    const liveSaved = ctx.vaultRecord?.revealedContacts?.[liveHid] ?? null;
+    const prevStatus = prevHid ? (introStatusByHid.get(prevHid) ?? null) : null;
+    const prevSaved = prevHid ? (ctx.vaultRecord?.revealedContacts?.[prevHid] ?? null) : null;
+    const usePrevEpoch = Boolean(
+      prevHid && !liveStatus && !liveSaved && (prevStatus || prevSaved || introDecryptErrorByHid.has(prevHid)),
+    );
+    const activeEp = usePrevEpoch ? (liveEp - 1n) : liveEp;
+    const hid = usePrevEpoch ? prevHid : liveHid;
+    const status = usePrevEpoch ? prevStatus : liveStatus;
+    const savedContact = usePrevEpoch ? prevSaved : liveSaved;
+    const decryptErr = introDecryptErrorByHid.get(hid) ?? null;
     const view = deriveIntroView({ status, role: roleInfo.role, savedContact });
-    const summaryLabel = view.committed
-      ? 'Exchange real contact · Committed'
-      : (view.hasActivity ? 'Exchange real contact · In progress' : 'Exchange real contact (double opt-in)');
+    const summaryLabel = decryptErr
+      ? 'Exchange real contact · Verification failed'
+      : (view.committed
+        ? 'Exchange real contact · Committed'
+        : (view.hasActivity ? 'Exchange real contact · In progress' : 'Exchange real contact (double opt-in)'));
 
     const meter = el('span', { className: 'meter', 'aria-hidden': 'true' }, view.stages.map((stage, idx) => (
       el('i', { className: stage.done ? 'done' : (idx === view.currentStageIndex && view.hasActivity ? 'active' : '') })
@@ -389,13 +456,13 @@ export function mountMessagesController({
           disabled: writeDisabled,
           textContent: 'Seal & deposit into escrow',
           onClick: () => void runBusy('Encrypting & sealing your contact details in escrow…', async () => {
-            const ep = BigInt(ctx.targetEpoch);
+            const ep = liveEp;
             const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
+            // Stage 1 (Deposit): seal under depositor's private handshake key K (not yet wrapped to peer).
             const { ciphertext } = await sealIntroContact({
-              recipientKemPub: decodeBase64(activePeer.kemPubE),
               deploymentId: ctx.config.deploymentId,
               epoch: ep,
-              hid,
+              hid: liveHid,
               role: roleInfo.role,
               contact: {
                 name: nameInput.value,
@@ -406,7 +473,7 @@ export function mountMessagesController({
             });
             const nextStatus = await ctx.session.depositIntro({
               epoch: ep,
-              hid,
+              hid: liveHid,
               role: roleInfo.role,
               reqPkHex: roleInfo.reqPkHex,
               respPkHex: roleInfo.respPkHex,
@@ -417,8 +484,8 @@ export function mountMessagesController({
               credential: makeReadToken(ctx),
             });
             introDraft = { name: '', contact: '', note: '' };
-            introOpenHids.add(hid);
-            await processIntroStatus({ ctx, peer: activePeer, roleInfo, hid, status: nextStatus });
+            introOpenHids.add(liveHid);
+            await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid: liveHid, status: nextStatus });
             statusMessage = `Encrypted contact details deposited in escrow for ${peerLabel}.`;
           }),
         }),
@@ -437,7 +504,7 @@ export function mountMessagesController({
                 confirmLabel: 'Decline & erase',
                 tone: ConfirmTone.Danger,
                 run: () => runBusy('Canceling escrow & erasing deposit…', async () => {
-                  const ep = BigInt(ctx.targetEpoch);
+                  const ep = activeEp;
                   const sig = signIntroAction({
                     deploymentId: ctx.config.deploymentId,
                     epoch: ep,
@@ -446,14 +513,18 @@ export function mountMessagesController({
                     action: IntroAction.Cancel,
                     personaSeed: ctx.identity.personaSeed0,
                   });
+                  const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
+                  const cred = epKeyHex
+                    ? { kind: 'read-token', token: deriveReadToken(hexToBytes(epKeyHex), ctx.config.deploymentId, ep) }
+                    : makeReadToken(ctx);
                   const nextStatus = await ctx.session.applyIntroAction(IntroAction.Cancel, {
                     epoch: ep,
                     hid,
                     role: roleInfo.role,
                     signature: sig,
-                    credential: makeReadToken(ctx),
+                    credential: cred,
                   });
-                  await processIntroStatus({ ctx, peer: activePeer, roleInfo, hid, status: nextStatus });
+                  await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
                   statusMessage = 'Pending contact exchange canceled and erased from escrow.';
                 }),
               };
@@ -488,7 +559,9 @@ export function mountMessagesController({
             className: 'secondary compact',
             disabled,
             textContent: 'Check status',
-            onClick: () => void fetchIntroStatusForPeer(ctx, activePeer, { force: true }),
+            onClick: () => void runBusy('Checking contact exchange status…', async () => {
+              await refreshAllIntros(ctx);
+            }),
           }),
           el('button', {
             id: 'btn-intro-cancel',
@@ -504,7 +577,7 @@ export function mountMessagesController({
                 confirmLabel: 'Cancel & erase',
                 tone: ConfirmTone.Danger,
                 run: () => runBusy('Canceling escrow & erasing deposit…', async () => {
-                  const ep = BigInt(ctx.targetEpoch);
+                  const ep = activeEp;
                   const sig = signIntroAction({
                     deploymentId: ctx.config.deploymentId,
                     epoch: ep,
@@ -513,14 +586,18 @@ export function mountMessagesController({
                     action: IntroAction.Cancel,
                     personaSeed: ctx.identity.personaSeed0,
                   });
+                  const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
+                  const cred = epKeyHex
+                    ? { kind: 'read-token', token: deriveReadToken(hexToBytes(epKeyHex), ctx.config.deploymentId, ep) }
+                    : makeReadToken(ctx);
                   const nextStatus = await ctx.session.applyIntroAction(IntroAction.Cancel, {
                     epoch: ep,
                     hid,
                     role: roleInfo.role,
                     signature: sig,
-                    credential: makeReadToken(ctx),
+                    credential: cred,
                   });
-                  await processIntroStatus({ ctx, peer: activePeer, roleInfo, hid, status: nextStatus });
+                  await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
                   statusMessage = 'Contact exchange canceled and escrowed ciphertext erased.';
                 }),
               };
@@ -551,8 +628,24 @@ export function mountMessagesController({
                 finalNote: 'Once both parties confirm, both encrypted contact packages are released simultaneously and cannot be canceled.',
                 confirmLabel: 'Confirm mutual release',
                 tone: ConfirmTone.Normal,
-                run: () => runBusy('Signing mutual release commitment…', async () => {
-                  const ep = BigInt(ctx.targetEpoch);
+                run: () => runBusy('Wrapping decryption key & signing mutual release…', async () => {
+                  const ep = activeEp;
+                  // Stage 2 (Accept): wrap the depositor's private handshake key K to the peer's X-Wing key.
+                  const depositKey = deriveIntroDepositKey({
+                    personaSeed: ctx.identity.personaSeed0,
+                    deploymentId: ctx.config.deploymentId,
+                    epoch: ep,
+                    hid,
+                    role: roleInfo.role,
+                  });
+                  const { keyWrap, keyWrapHash } = await wrapIntroDepositKey({
+                    depositKey,
+                    recipientKemPub: decodeBase64(activePeer.kemPubE),
+                    deploymentId: ctx.config.deploymentId,
+                    epoch: ep,
+                    hid,
+                    role: roleInfo.role,
+                  });
                   const sig = signIntroAction({
                     deploymentId: ctx.config.deploymentId,
                     epoch: ep,
@@ -561,17 +654,19 @@ export function mountMessagesController({
                     action: IntroAction.Accept,
                     reqPkgHash: view.reqPkgHash,
                     respPkgHash: view.respPkgHash,
+                    keyWrapHash,
                     personaSeed: ctx.identity.personaSeed0,
                   });
                   const nextStatus = await ctx.session.applyIntroAction(IntroAction.Accept, {
                     epoch: ep,
                     hid,
                     role: roleInfo.role,
+                    keyWrap,
                     signature: sig,
                     credential: makeReadToken(ctx),
                   });
                   introOpenHids.add(hid);
-                  await processIntroStatus({ ctx, peer: activePeer, roleInfo, hid, status: nextStatus });
+                  await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
                   statusMessage = nextStatus.committed
                     ? `Mutual reveal committed! ${peerLabel}'s verified contact details are unlocked below.`
                     : `Release confirmed. Waiting for ${peerLabel} to confirm.`;
@@ -594,7 +689,7 @@ export function mountMessagesController({
                 confirmLabel: 'Cancel & erase',
                 tone: ConfirmTone.Danger,
                 run: () => runBusy('Canceling escrow & erasing deposits…', async () => {
-                  const ep = BigInt(ctx.targetEpoch);
+                  const ep = activeEp;
                   const sig = signIntroAction({
                     deploymentId: ctx.config.deploymentId,
                     epoch: ep,
@@ -603,14 +698,18 @@ export function mountMessagesController({
                     action: IntroAction.Cancel,
                     personaSeed: ctx.identity.personaSeed0,
                   });
+                  const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
+                  const cred = epKeyHex
+                    ? { kind: 'read-token', token: deriveReadToken(hexToBytes(epKeyHex), ctx.config.deploymentId, ep) }
+                    : makeReadToken(ctx);
                   const nextStatus = await ctx.session.applyIntroAction(IntroAction.Cancel, {
                     epoch: ep,
                     hid,
                     role: roleInfo.role,
                     signature: sig,
-                    credential: makeReadToken(ctx),
+                    credential: cred,
                   });
-                  await processIntroStatus({ ctx, peer: activePeer, roleInfo, hid, status: nextStatus });
+                  await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
                   statusMessage = 'Contact exchange canceled and escrowed deposits erased.';
                 }),
               };
@@ -633,7 +732,9 @@ export function mountMessagesController({
             className: 'secondary compact',
             disabled,
             textContent: 'Check status',
-            onClick: () => void fetchIntroStatusForPeer(ctx, activePeer, { force: true }),
+            onClick: () => void runBusy('Checking contact exchange status…', async () => {
+              await refreshAllIntros(ctx);
+            }),
           }),
           el('button', {
             id: 'btn-intro-cancel',
@@ -649,7 +750,7 @@ export function mountMessagesController({
                 confirmLabel: 'Cancel & erase',
                 tone: ConfirmTone.Danger,
                 run: () => runBusy('Canceling escrow & erasing deposits…', async () => {
-                  const ep = BigInt(ctx.targetEpoch);
+                  const ep = activeEp;
                   const sig = signIntroAction({
                     deploymentId: ctx.config.deploymentId,
                     epoch: ep,
@@ -658,14 +759,18 @@ export function mountMessagesController({
                     action: IntroAction.Cancel,
                     personaSeed: ctx.identity.personaSeed0,
                   });
+                  const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
+                  const cred = epKeyHex
+                    ? { kind: 'read-token', token: deriveReadToken(hexToBytes(epKeyHex), ctx.config.deploymentId, ep) }
+                    : makeReadToken(ctx);
                   const nextStatus = await ctx.session.applyIntroAction(IntroAction.Cancel, {
                     epoch: ep,
                     hid,
                     role: roleInfo.role,
                     signature: sig,
-                    credential: makeReadToken(ctx),
+                    credential: cred,
                   });
-                  await processIntroStatus({ ctx, peer: activePeer, roleInfo, hid, status: nextStatus });
+                  await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
                   statusMessage = 'Contact exchange canceled before commit and erased from escrow.';
                 }),
               };
@@ -763,6 +868,91 @@ export function mountMessagesController({
             },
           }));
         }
+      } else if (decryptErr) {
+        bodyNodes.push(
+          el('p', {
+            id: 'intro-decrypt-error',
+            className: 'notice error',
+            role: 'alert',
+            textContent: `${peerLabel} deposited an unreadable or invalid contact packet (${decryptErr.reason}). You can report this member to moderators below.`,
+          }),
+          el('div', { className: 'actions' }, [
+            el('button', {
+              id: 'btn-report-bad-intro',
+              type: 'button',
+              className: 'danger compact',
+              disabled: writeDisabled,
+              textContent: pendingReportHid === hid ? 'Close report' : `Report ${peerLabel}`,
+              onClick: () => {
+                pendingReportHid = pendingReportHid === hid ? null : hid;
+                render();
+              },
+            }),
+            el('button', {
+              id: 'btn-intro-clear-bad',
+              type: 'button',
+              className: 'ghost compact',
+              disabled,
+              textContent: 'Clear from server',
+              onClick: () => void runBusy('Clearing invalid deposit from server…', async () => {
+                const ep = activeEp;
+                const ackSig = signIntroAction({
+                  deploymentId: ctx.config.deploymentId,
+                  epoch: ep,
+                  hid,
+                  role: roleInfo.role,
+                  action: IntroAction.Ack,
+                  personaSeed: ctx.identity.personaSeed0,
+                });
+                const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
+                const ackCred = epKeyHex
+                  ? { kind: 'read-token', token: deriveReadToken(hexToBytes(epKeyHex), ctx.config.deploymentId, ep) }
+                  : makeReadToken(ctx);
+                await ctx.session.applyIntroAction(IntroAction.Ack, {
+                  epoch: ep,
+                  hid,
+                  role: roleInfo.role,
+                  signature: ackSig,
+                  credential: ackCred,
+                });
+                introDecryptErrorByHid.delete(hid);
+                introStatusByHid.delete(hid);
+                statusMessage = 'Cleared unreadable deposit from server.';
+              }),
+            }),
+          ]),
+        );
+        if (pendingReportHid === hid) {
+          bodyNodes.push(buildInlineReportForm({
+            targetLabel: `${peerLabel} (invalid contact deposit)`,
+            defaultReason: ReportReason.FakeContact,
+            allowAnonymous: false,
+            hasSignedEvidence: false,
+            disabled: writeDisabled,
+            onCancel: () => {
+              pendingReportHid = null;
+              render();
+            },
+            onSubmit: async ({ reason, note }) => {
+              await runBusy('Sending encrypted report to moderators…', async () => {
+                const prefix = `Deposited an unreadable/invalid contact exchange packet (${decryptErr.reason}) in Term ${decryptErr.epoch}.`;
+                const fullNote = note.trim() ? `${prefix}\n${note.trim()}` : prefix;
+                await submitAbuseReport({
+                  ctx,
+                  targetKind: ReportTargetKind.Member,
+                  targetId: activePeer.pkHex,
+                  targetEpoch: decryptErr.epoch,
+                  targetAuthorPkHex: activePeer.pkHex,
+                  reason,
+                  note: fullNote,
+                  anonymous: false,
+                });
+                pendingReportHid = null;
+                statusMessage = `Encrypted report about ${peerLabel} sent to community moderators.`;
+              });
+            },
+          }));
+        }
       } else if (view.needsDecrypt) {
         bodyNodes.push(
           el('div', { className: 'actions' }, [
@@ -773,7 +963,7 @@ export function mountMessagesController({
               disabled,
               textContent: 'Decrypt & save peer contact',
               onClick: () => void runBusy('Decrypting & verifying contact packet…', async () => {
-                await processIntroStatus({ ctx, peer: activePeer, roleInfo, hid, status });
+                await processIntroStatus({ ctx, epoch: activeEp, peerPkHex: activePeer.pkHex, roleInfo, hid, status });
               }),
             }),
           ]),
@@ -847,10 +1037,12 @@ export function mountMessagesController({
       const liveKey = hexToBytes(ctx.boardKeyHex);
       const credential = makeReadToken(ctx);
       let epochList = [liveEp];
+      let unwrappedKeys = null;
       try {
         if (typeof ctx.protocolState?.unwrapBackchainKeys === 'function') {
           const unwrapped = ctx.protocolState.unwrapBackchainKeys(liveEp, liveKey);
           if (unwrapped instanceof Map && unwrapped.size > 0) {
+            unwrappedKeys = unwrapped;
             epochList = [...unwrapped.keys()].sort((a, b) => (a > b ? 1 : (a < b ? -1 : 0)));
           }
         }
@@ -875,6 +1067,7 @@ export function mountMessagesController({
           if (opened.ok) openedItems.push(opened.item);
         }
       }
+      await refreshAllIntros(ctx, { unwrappedKeys });
       verifiedItems = openedItems;
       loadedKey = cacheKey;
       const proj = projectDmConversations({
@@ -945,7 +1138,7 @@ export function mountMessagesController({
     const viewerPkHex = ctx.identity?.personaPk0Hex ?? '';
     if (lastViewerPkHex && viewerPkHex && lastViewerPkHex !== viewerPkHex) {
       introStatusByHid.clear();
-      introFetchedHids.clear();
+      introDecryptErrorByHid.clear();
       introOpenHids.clear();
       introDraft = { name: '', contact: '', note: '' };
       pendingIntroConfirm = null;
@@ -1040,7 +1233,6 @@ export function mountMessagesController({
             disabled,
             textContent: 'Refresh',
             onClick: () => {
-              introFetchedHids.clear();
               void fetchMessages({ force: true });
             },
           }),
@@ -1417,7 +1609,6 @@ export function mountMessagesController({
     setActive(isActive) {
       active = Boolean(isActive);
       if (active) {
-        introFetchedHids.clear();
         void fetchMessages();
       } else {
         errorMessage = null;
@@ -1433,12 +1624,10 @@ export function mountMessagesController({
       showNewDm = false;
       pendingDeleteMsgId = null;
       pendingIntroConfirm = null;
-      introFetchedHids.clear();
       pendingFocusComposer = Boolean(focusComposer && selectedPeerPk);
       if (active) render();
     },
     refresh({ force = false } = {}) {
-      if (force) introFetchedHids.clear();
       if (active || force) {
         void fetchMessages({ force });
       } else {
@@ -1455,8 +1644,7 @@ export function mountMessagesController({
       verifiedItems = [];
       loadedKey = null;
       introStatusByHid.clear();
-      introFetchedHids.clear();
-      introInFlightHids.clear();
+      introDecryptErrorByHid.clear();
       introOpenHids.clear();
       introDraft = { name: '', contact: '', note: '' };
       updateMessagesBadge([]);

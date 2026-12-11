@@ -598,9 +598,29 @@ export async function readContentPage(options) {
   return { ...result, items: result.items.map(item => ({ ...item, visibility: hidden.has(item.object_id) ? 'hidden' : 'visible' })) };
 }
 
-export async function fetchIntroStatus(options) {
-  const { transport, epoch, hid } = options;
-  return transport.fetchIntroStatus(epoch, hid, await routeCredential(options, PowScope.ReadFetch));
+export async function listIntros(options) {
+  const { transport, state, epoch, personaSeed, timestamp = Math.floor(Date.now() / 1000) } = options;
+  const personaPkHex = bytesToHex(ed25519.getPublicKey(personaSeed)).toLowerCase();
+  const ts = Number(timestamp);
+  if (!Number.isSafeInteger(ts) || ts < 0) {
+    throw new Error('Invalid intro list timestamp');
+  }
+  const statement = [
+    'proxeny-intro-list-v3',
+    state.deploymentId,
+    String(epoch),
+    personaPkHex,
+    ts,
+  ];
+  return transport.listIntros(
+    epoch,
+    {
+      persona_pk: personaPkHex,
+      timestamp: ts,
+      signature: sign(personaSeed, statement),
+    },
+    await routeCredential(options, PowScope.ReadFetch),
+  );
 }
 
 export async function depositIntro(options) {
@@ -663,9 +683,16 @@ export async function depositIntro(options) {
 }
 
 export async function applyIntroAction(action, options) {
-  const { transport, epoch, hid, role, signature } = options;
+  const { transport, epoch, hid, role, signature, keyWrap = null } = options;
   const cred = await routeCredential(options, PowScope.BlobUpload);
-  const body = { hid, role, signature };
+  const body = {
+    hid,
+    role,
+    signature,
+    ...(keyWrap != null
+      ? { key_wrap: typeof keyWrap === 'string' ? keyWrap : bytesToHex(keyWrap) }
+      : {}),
+  };
   switch (action) {
     case 'accept': return transport.acceptIntro(epoch, body, cred);
     case 'ack': return transport.ackIntro(epoch, body, cred);

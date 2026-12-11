@@ -15,6 +15,7 @@ const GCM_TAG_LEN = 16;
 export const INTRO_PADDED_PLAINTEXT_BYTES = 2048;
 export const MIN_INTRO_CIPHERTEXT_BYTES = XWING_CT_LEN + GCM_IV_LEN + GCM_TAG_LEN + 1;
 export const MAX_INTRO_CIPHERTEXT_BYTES = 8192;
+export const INTRO_KEY_WRAP_BYTES = XWING_CT_LEN + GCM_IV_LEN + 32 + GCM_TAG_LEN;
 export const MAX_INTRO_NAME_LEN = 120;
 export const MAX_INTRO_CONTACT_LEN = 240;
 export const MAX_INTRO_NOTE_LEN = 400;
@@ -34,6 +35,7 @@ export const IntroRejectReason = Object.freeze({
   InvalidHex: 'invalid_hex',
   TooShort: 'too_short',
   TooLarge: 'too_large',
+  InvalidKeyWrap: 'invalid_key_wrap',
   HashMismatch: 'hash_mismatch',
   DecryptFailed: 'decrypt_failed',
   BadPayload: 'bad_payload',
@@ -127,6 +129,57 @@ export function deriveIntroHid({ deploymentId, epoch, reqPkHex, respPkHex }) {
 }
 
 /**
+ * Derives the depositor's per-handshake 32-byte symmetric key `K` from their private `personaSeed`.
+ * Because `K` is NOT wrapped to the peer until `Accept`, cancelling a deposit is cryptographically
+ * enforced even against a Coordinator colluding with the peer. Deterministic derivation ensures
+ * the depositor can still complete `Accept` after refreshing or switching devices.
+ */
+export function deriveIntroDepositKey({ personaSeed, deploymentId, epoch, hid, role }) {
+  assertRole(role);
+  const normHid = normalizePkHex(hid, 'hid');
+  if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
+    throw new Error('Expected 32-byte personaSeed');
+  }
+  const domain = canonical([
+    'proxeny-intro-deposit-key-v3',
+    deploymentId,
+    String(BigInt(epoch)),
+    normHid,
+    role,
+  ]);
+  const combined = new Uint8Array(personaSeed.length + domain.length);
+  combined.set(personaSeed, 0);
+  combined.set(domain, personaSeed.length);
+  return sha256(combined);
+}
+
+/**
+ * Canonical signing payload for party-authenticated bulk intro listing
+ * (`POST /v2/epochs/:epoch/intros/list`), matching `proxeny_core::v2::intro::intro_list_signing_value`.
+ */
+export function introListSigningValue({ deploymentId, epoch, personaPkHex, timestamp }) {
+  const normPk = normalizePkHex(personaPkHex, 'personaPkHex');
+  const ts = Number(timestamp);
+  if (!Number.isSafeInteger(ts) || ts < 0) {
+    throw new Error('Invalid intro list timestamp');
+  }
+  return ['proxeny-intro-list-v3', deploymentId, String(BigInt(epoch)), normPk, ts];
+}
+
+export function signIntroList({ deploymentId, epoch, personaSeed, timestamp }) {
+  if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
+    throw new Error('Expected 32-byte personaSeed');
+  }
+  const personaPkHex = bytesToHex(ed25519.getPublicKey(personaSeed)).toLowerCase();
+  const value = introListSigningValue({ deploymentId, epoch, personaPkHex, timestamp });
+  return {
+    personaPkHex,
+    timestamp: Number(timestamp),
+    signature: bytesToHex(ed25519.sign(canonical(value), personaSeed)),
+  };
+}
+
+/**
  * Canonical action signing payload matching `proxeny_core::v2::intro::intro_action_signing_value`.
  */
 export function introActionSigningValue({
@@ -137,6 +190,7 @@ export function introActionSigningValue({
   action,
   reqPkgHash = null,
   respPkgHash = null,
+  keyWrapHash = null,
 }) {
   assertRole(role);
   const normHid = normalizePkHex(hid, 'hid');
@@ -145,7 +199,8 @@ export function introActionSigningValue({
     case IntroAction.Accept: {
       const reqHash = normalizePkHex(reqPkgHash, 'reqPkgHash');
       const respHash = normalizePkHex(respPkgHash, 'respPkgHash');
-      return ['proxeny-intro-accept-v2', deploymentId, epStr, normHid, role, reqHash, respHash];
+      const wrapHash = normalizePkHex(keyWrapHash, 'keyWrapHash');
+      return ['proxeny-intro-accept-v3', deploymentId, epStr, normHid, role, reqHash, respHash, wrapHash];
     }
     case IntroAction.Ack:
       return ['proxeny-intro-ack-v2', deploymentId, epStr, normHid, role];
@@ -164,6 +219,7 @@ export function signIntroAction({
   action,
   reqPkgHash = null,
   respPkgHash = null,
+  keyWrapHash = null,
   personaSeed,
 }) {
   if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
@@ -177,13 +233,14 @@ export function signIntroAction({
     action,
     reqPkgHash,
     respPkgHash,
+    keyWrapHash,
   });
   return bytesToHex(ed25519.sign(canonical(value), personaSeed));
 }
 
-function introKdfKey(sharedSecret, { deploymentId, epoch, hid, role }) {
+function introKeyWrapKdf(sharedSecret, { deploymentId, epoch, hid, role }) {
   const domain = canonical([
-    'proxeny-intro-kdf-v2',
+    'proxeny-intro-keywrap-kdf-v3',
     deploymentId,
     String(BigInt(epoch)),
     hid.toLowerCase(),
@@ -193,6 +250,16 @@ function introKdfKey(sharedSecret, { deploymentId, epoch, hid, role }) {
   combined.set(sharedSecret, 0);
   combined.set(domain, sharedSecret.length);
   return sha256(combined);
+}
+
+function introKeyWrapAad({ deploymentId, epoch, hid, role }) {
+  return canonical([
+    'proxeny-intro-keywrap-aad-v3',
+    deploymentId,
+    String(BigInt(epoch)),
+    hid.toLowerCase(),
+    role,
+  ]);
 }
 
 function introAad({ deploymentId, epoch, hid, role }) {
@@ -263,27 +330,34 @@ export function verifyIntroContactEvidence({
 }
 
 /**
- * Encrypts and pads a real-contact packet to a fixed 2048-byte plaintext size using
- * post-quantum X-Wing KEM + AES-256-GCM bound to `(deploymentId, epoch, hid, role)`.
+ * Stage 1 (Deposit): pads and encrypts a real-contact packet to a fixed 2048-byte plaintext
+ * under the depositor's private handshake key `K` (NOT yet wrapped to the peer).
+ * A cancelled deposit cannot be decrypted even if the Coordinator colludes with the peer.
  */
 export async function sealIntroContact({
-  recipientKemPub,
   deploymentId,
   epoch,
   hid,
   role,
   contact,
   personaSeed,
+  depositKey = null,
   nonce = null,
-  coins = null,
 }) {
   assertRole(role);
   const normHid = normalizePkHex(hid, 'hid');
-  if (!(recipientKemPub instanceof Uint8Array) || recipientKemPub.length !== 1216) {
-    throw new Error('Expected 1216-byte X-Wing recipient public key');
-  }
   if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
     throw new Error('Expected 32-byte personaSeed');
+  }
+  const keyBytes = depositKey ?? deriveIntroDepositKey({
+    personaSeed,
+    deploymentId,
+    epoch,
+    hid: normHid,
+    role,
+  });
+  if (!(keyBytes instanceof Uint8Array) || keyBytes.length !== 32) {
+    throw new Error('Expected 32-byte intro depositKey');
   }
   const name = cleanText(contact?.name ?? '', 'Display name', { min: 1, max: MAX_INTRO_NAME_LEN });
   const detail = cleanText(contact?.contact ?? '', 'Contact details', { min: 1, max: MAX_INTRO_CONTACT_LEN });
@@ -313,12 +387,8 @@ export async function sealIntroContact({
   const padded = new Uint8Array(INTRO_PADDED_PLAINTEXT_BYTES).fill(0x20);
   padded.set(envelopeJson, 0);
 
-  const encap = coins
-    ? xwing.encapsulate(recipientKemPub, coins)
-    : xwing.encapsulate(recipientKemPub);
   const iv = nonce ?? randomBytes(GCM_IV_LEN);
-  const aesRaw = introKdfKey(encap.sharedSecret, { deploymentId, epoch, hid: normHid, role });
-  const aesKey = await globalThis.crypto.subtle.importKey('raw', aesRaw, 'AES-GCM', false, ['encrypt']);
+  const aesKey = await globalThis.crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
   const aad = introAad({ deploymentId, epoch, hid: normHid, role });
   const sealed = new Uint8Array(await globalThis.crypto.subtle.encrypt(
     { name: 'AES-GCM', iv, additionalData: aad },
@@ -326,24 +396,70 @@ export async function sealIntroContact({
     padded,
   ));
 
-  const ciphertext = new Uint8Array(encap.cipherText.length + iv.length + sealed.length);
-  ciphertext.set(encap.cipherText, 0);
-  ciphertext.set(iv, encap.cipherText.length);
-  ciphertext.set(sealed, encap.cipherText.length + iv.length);
+  const ciphertext = new Uint8Array(iv.length + sealed.length);
+  ciphertext.set(iv, 0);
+  ciphertext.set(sealed, iv.length);
   const packageHash = digest(ciphertext);
   return {
     ciphertext,
     packageHash,
+    depositKey: keyBytes,
     contact: { name, contact: detail, note },
   };
 }
 
 /**
- * Verifies the SHA-256 package hash committed during Accept, decapsulates X-Wing + AES-256-GCM
- * with strict context AAD, and verifies the peer's strict Ed25519 contact signature.
+ * Stage 2 (Accept): wraps the depositor's 32-byte deposit key `K` to the peer's post-quantum
+ * X-Wing public key, producing a fixed 1180-byte `keyWrap` bound to `(deploymentId, epoch, hid, role)`.
+ */
+export async function wrapIntroDepositKey({
+  depositKey,
+  recipientKemPub,
+  deploymentId,
+  epoch,
+  hid,
+  role,
+  nonce = null,
+  coins = null,
+}) {
+  assertRole(role);
+  const normHid = normalizePkHex(hid, 'hid');
+  if (!(depositKey instanceof Uint8Array) || depositKey.length !== 32) {
+    throw new Error('Expected 32-byte depositKey');
+  }
+  if (!(recipientKemPub instanceof Uint8Array) || recipientKemPub.length !== 1216) {
+    throw new Error('Expected 1216-byte X-Wing recipient public key');
+  }
+  const encap = coins
+    ? xwing.encapsulate(recipientKemPub, coins)
+    : xwing.encapsulate(recipientKemPub);
+  const iv = nonce ?? randomBytes(GCM_IV_LEN);
+  const wrapAesRaw = introKeyWrapKdf(encap.sharedSecret, { deploymentId, epoch, hid: normHid, role });
+  const wrapAesKey = await globalThis.crypto.subtle.importKey('raw', wrapAesRaw, 'AES-GCM', false, ['encrypt']);
+  const wrapAad = introKeyWrapAad({ deploymentId, epoch, hid: normHid, role });
+  const wrapped = new Uint8Array(await globalThis.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: wrapAad },
+    wrapAesKey,
+    depositKey,
+  ));
+  const keyWrap = new Uint8Array(encap.cipherText.length + iv.length + wrapped.length);
+  keyWrap.set(encap.cipherText, 0);
+  keyWrap.set(iv, encap.cipherText.length);
+  keyWrap.set(wrapped, encap.cipherText.length + iv.length);
+  return {
+    keyWrap,
+    keyWrapHash: digest(keyWrap),
+  };
+}
+
+/**
+ * Verifies the SHA-256 package hash committed during Accept, decapsulates the peer's Accept `keyWrap`
+ * via X-Wing to recover `K`, decrypts the padded deposit ciphertext with strict context AAD, and
+ * verifies the peer's strict Ed25519 contact signature.
  */
 export async function openAndVerifyIntroContact({
   ciphertextHex,
+  keyWrapHex,
   expectedPackageHash,
   recipientSecretKey,
   senderPkHex,
@@ -359,6 +475,9 @@ export async function openAndVerifyIntroContact({
   if (typeof ciphertextHex !== 'string' || !/^[0-9a-f]+$/u.test(ciphertextHex.toLowerCase()) || ciphertextHex.length % 2 !== 0) {
     return { ok: false, reason: IntroRejectReason.InvalidHex };
   }
+  if (typeof keyWrapHex !== 'string' || !/^[0-9a-f]+$/u.test(keyWrapHex.toLowerCase()) || keyWrapHex.length % 2 !== 0) {
+    return { ok: false, reason: IntroRejectReason.InvalidKeyWrap };
+  }
   const bytes = hexToBytes(ciphertextHex.toLowerCase());
   if (bytes.length < MIN_INTRO_CIPHERTEXT_BYTES) {
     return { ok: false, reason: IntroRejectReason.TooShort };
@@ -366,18 +485,40 @@ export async function openAndVerifyIntroContact({
   if (bytes.length > MAX_INTRO_CIPHERTEXT_BYTES) {
     return { ok: false, reason: IntroRejectReason.TooLarge };
   }
+  const wrapBytes = hexToBytes(keyWrapHex.toLowerCase());
+  if (wrapBytes.length !== INTRO_KEY_WRAP_BYTES) {
+    return { ok: false, reason: IntroRejectReason.InvalidKeyWrap };
+  }
   if (digest(bytes) !== expectedHash) {
     return { ok: false, reason: IntroRejectReason.HashMismatch };
   }
 
+  let depositKey;
+  try {
+    const kemCt = wrapBytes.slice(0, XWING_CT_LEN);
+    const wrapIv = wrapBytes.slice(XWING_CT_LEN, XWING_CT_LEN + GCM_IV_LEN);
+    const wrapCt = wrapBytes.slice(XWING_CT_LEN + GCM_IV_LEN);
+    const sharedSecret = xwing.decapsulate(kemCt, recipientSecretKey);
+    const wrapAesRaw = introKeyWrapKdf(sharedSecret, { deploymentId, epoch, hid: normHid, role: senderRole });
+    const wrapAesKey = await globalThis.crypto.subtle.importKey('raw', wrapAesRaw, 'AES-GCM', false, ['decrypt']);
+    const wrapAad = introKeyWrapAad({ deploymentId, epoch, hid: normHid, role: senderRole });
+    depositKey = new Uint8Array(await globalThis.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: wrapIv, additionalData: wrapAad },
+      wrapAesKey,
+      wrapCt,
+    ));
+    if (depositKey.length !== 32) {
+      return { ok: false, reason: IntroRejectReason.DecryptFailed };
+    }
+  } catch {
+    return { ok: false, reason: IntroRejectReason.DecryptFailed };
+  }
+
   let plaintext;
   try {
-    const kemCt = bytes.slice(0, XWING_CT_LEN);
-    const iv = bytes.slice(XWING_CT_LEN, XWING_CT_LEN + GCM_IV_LEN);
-    const gcmCt = bytes.slice(XWING_CT_LEN + GCM_IV_LEN);
-    const sharedSecret = xwing.decapsulate(kemCt, recipientSecretKey);
-    const aesRaw = introKdfKey(sharedSecret, { deploymentId, epoch, hid: normHid, role: senderRole });
-    const aesKey = await globalThis.crypto.subtle.importKey('raw', aesRaw, 'AES-GCM', false, ['decrypt']);
+    const iv = bytes.slice(0, GCM_IV_LEN);
+    const gcmCt = bytes.slice(GCM_IV_LEN);
+    const aesKey = await globalThis.crypto.subtle.importKey('raw', depositKey, 'AES-GCM', false, ['decrypt']);
     const aad = introAad({ deploymentId, epoch, hid: normHid, role: senderRole });
     plaintext = new Uint8Array(await globalThis.crypto.subtle.decrypt(
       { name: 'AES-GCM', iv, additionalData: aad },
@@ -463,6 +604,9 @@ export function deriveIntroView({ status = null, role, savedContact = null }) {
   const peerCiphertextHex = (status?.committed && !ownAcked)
     ? (isReq ? (status.resp_ciphertext ?? null) : (status.req_ciphertext ?? null))
     : null;
+  const peerKeyWrapHex = (status?.committed && !ownAcked)
+    ? (isReq ? (status.resp_key_wrap ?? null) : (status.req_key_wrap ?? null))
+    : null;
   const peerPkgHash = isReq ? (status?.resp_pkg_hash ?? null) : (status?.req_pkg_hash ?? null);
 
   let phase = IntroPhase.Idle;
@@ -497,8 +641,9 @@ export function deriveIntroView({ status = null, role, savedContact = null }) {
     ownAcked,
     peerAcked,
     canCancel: Boolean(status?.exists && !status?.committed && (ownDeposited || peerDeposited)),
-    needsDecrypt: Boolean(status?.committed && peerCiphertextHex && !savedContact),
+    needsDecrypt: Boolean(status?.committed && peerCiphertextHex && peerKeyWrapHex && !savedContact),
     peerCiphertextHex,
+    peerKeyWrapHex,
     peerPkgHash,
     reqPkgHash: status?.req_pkg_hash ?? null,
     respPkgHash: status?.resp_pkg_hash ?? null,

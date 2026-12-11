@@ -30,6 +30,7 @@ Proxeny (`epoch-derived-v2`) separates member devices, the Coordinator (`serve-v
 - **Same-session timing correlation:** `RolloverSeparation` enforces separate app-opens between enrollment and persona claim; communities enabling `open_epoch_lead_secs_min = 0` allow manual zero-lead overrides with an explicit timing-correlation warning.
 - **External URLs:** Copying and opening URLs posted in boards or DMs exposes IP/cookies to third-party servers; client-side link guardrails mitigate accidental leaks but cannot enforce URL bans server-side because payloads are encrypted.
 - **No phrase reset:** Losing the 12-word recovery phrase permanently loses access to that membership identity; no operator or admin can reset it.
+- **Contact-exchange fair-exchange boundary:** Deposits are encrypted under a depositor-private key `K` and only wrapped to the peer inside the signed `Accept`, so `Cancel` before `Accept` is cryptographically enforced even against a colluding Coordinator. Once the first party submits `Accept`, however, a Coordinator actively colluding with the peer could hand over the first party's key wrap without forcing the peer to accept; similarly, an operator-blind Coordinator cannot validate that a deposit decrypts to truthful contact details, so junk or fake deposits are addressed via moderator reporting.
 
 ## Verification evidence
 

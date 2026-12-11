@@ -12,7 +12,8 @@ use proxeny_core::{
             IntroAction, IntroActionOutcome, IntroDepositBinding, IntroDepositDecision, IntroParty,
             IntroRecord, IntroRole, decide_intro_action, decide_intro_deposit, derive_intro_hid,
             format_intro_status, hash_intro_ciphertext, intro_action_signing_value,
-            intro_deposit_proof_statement, intro_deposit_signing_value, validate_intro_keys,
+            intro_deposit_proof_statement, intro_deposit_signing_value, intro_list_signing_value,
+            validate_intro_keys, validate_intro_list_timestamp,
         },
         payloads::{canonical_json_bytes, quantize_timestamp_60s},
         pow::{CallerCredential, PowScope, RouteBodyClass},
@@ -23,8 +24,8 @@ use proxeny_core::{
         },
     },
 };
-use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
+use rusqlite::{Connection, Row, params};
+use serde_json::{Value, json};
 
 pub struct IntroDepositSubmission<'a> {
     pub epoch: Epoch,
@@ -40,11 +41,62 @@ pub struct IntroDepositSubmission<'a> {
     pub proof: &'a V2Groth16Proof,
 }
 
-pub struct IntroActionSubmission {
+pub struct IntroActionSubmission<'a> {
     pub epoch: Epoch,
     pub hid: Sha256Digest,
     pub role: IntroRole,
+    pub key_wrap: Option<&'a [u8]>,
     pub signature: Ed25519SigBytes,
+}
+
+pub struct IntroListRequest {
+    pub epoch: Epoch,
+    pub persona_pk: Ed25519PubKeyBytes,
+    pub timestamp: u64,
+    pub signature: Ed25519SigBytes,
+}
+
+const INTRO_SELECT_COLS: &str = "hid, req_pk, resp_pk, req_pkg_hash, resp_pkg_hash,
+    req_ciphertext, resp_ciphertext, req_key_wrap, resp_key_wrap,
+    req_accepted, resp_accepted, committed, req_acked, resp_acked";
+
+fn decode_intro_row(epoch: Epoch, r: &Row<'_>) -> super::Result<IntroRecord> {
+    let hid = Sha256Digest::from_hex(&r.get::<_, String>(0)?)?;
+    let req_pk = Ed25519PubKeyBytes::from_hex(&r.get::<_, String>(1)?)?;
+    let resp_pk = Ed25519PubKeyBytes::from_hex(&r.get::<_, String>(2)?)?;
+    let req_hash = r
+        .get::<_, Option<String>>(3)?
+        .as_deref()
+        .map(Sha256Digest::from_hex)
+        .transpose()?;
+    let resp_hash = r
+        .get::<_, Option<String>>(4)?
+        .as_deref()
+        .map(Sha256Digest::from_hex)
+        .transpose()?;
+    Ok(IntroRecord {
+        epoch,
+        hid,
+        parties: [
+            IntroParty {
+                public_key: req_pk,
+                package_hash: req_hash,
+                ciphertext: r.get(5)?,
+                key_wrap: r.get(7)?,
+                accepted: r.get::<_, i64>(9)? != 0,
+                acked: r.get::<_, i64>(12)? != 0,
+            },
+            IntroParty {
+                public_key: resp_pk,
+                package_hash: resp_hash,
+                ciphertext: r.get(6)?,
+                key_wrap: r.get(8)?,
+                accepted: r.get::<_, i64>(10)? != 0,
+                acked: r.get::<_, i64>(13)? != 0,
+            },
+        ],
+        committed: r.get::<_, i64>(11)? != 0,
+    })
 }
 
 fn load_intro(
@@ -52,72 +104,33 @@ fn load_intro(
     epoch: Epoch,
     hid: Sha256Digest,
 ) -> super::Result<Option<IntroRecord>> {
-    let row = db
-        .query_row(
-            "SELECT req_pk, resp_pk, req_pkg_hash, resp_pkg_hash, req_ciphertext, resp_ciphertext,
-                    req_accepted, resp_accepted, committed, req_acked, resp_acked
-             FROM v2_intros WHERE epoch=? AND hid=?",
-            params![epoch.get(), hid.to_hex()],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<Vec<u8>>>(4)?,
-                    r.get::<_, Option<Vec<u8>>>(5)?,
-                    r.get::<_, i64>(6)? != 0,
-                    r.get::<_, i64>(7)? != 0,
-                    r.get::<_, i64>(8)? != 0,
-                    r.get::<_, i64>(9)? != 0,
-                    r.get::<_, i64>(10)? != 0,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((
-        req_pk,
-        resp_pk,
-        req_hash,
-        resp_hash,
-        req_ct,
-        resp_ct,
-        req_accepted,
-        resp_accepted,
-        committed,
-        req_acked,
-        resp_acked,
-    )) = row
-    else {
-        return Ok(None);
-    };
-    Ok(Some(IntroRecord {
-        epoch,
-        hid,
-        parties: [
-            IntroParty {
-                public_key: Ed25519PubKeyBytes::from_hex(&req_pk)?,
-                package_hash: req_hash
-                    .as_deref()
-                    .map(Sha256Digest::from_hex)
-                    .transpose()?,
-                ciphertext: req_ct,
-                accepted: req_accepted,
-                acked: req_acked,
-            },
-            IntroParty {
-                public_key: Ed25519PubKeyBytes::from_hex(&resp_pk)?,
-                package_hash: resp_hash
-                    .as_deref()
-                    .map(Sha256Digest::from_hex)
-                    .transpose()?,
-                ciphertext: resp_ct,
-                accepted: resp_accepted,
-                acked: resp_acked,
-            },
-        ],
-        committed,
-    }))
+    let sql = format!("SELECT {INTRO_SELECT_COLS} FROM v2_intros WHERE epoch=? AND hid=?");
+    let mut stmt = db.prepare(&sql)?;
+    let mut rows = stmt.query(params![epoch.get(), hid.to_hex()])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(decode_intro_row(epoch, row)?)),
+        None => Ok(None),
+    }
+}
+
+fn load_intros_for_persona(
+    db: &Connection,
+    epoch: Epoch,
+    persona_pk: Ed25519PubKeyBytes,
+) -> super::Result<Vec<IntroRecord>> {
+    let sql = format!(
+        "SELECT {INTRO_SELECT_COLS} FROM v2_intros
+         WHERE epoch=? AND (req_pk=? OR resp_pk=?)
+         ORDER BY created_at DESC, hid ASC"
+    );
+    let pk_hex = persona_pk.to_hex();
+    let mut stmt = db.prepare(&sql)?;
+    let mut rows = stmt.query(params![epoch.get(), pk_hex, pk_hex])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(decode_intro_row(epoch, row)?);
+    }
+    Ok(out)
 }
 
 fn verify_intro_deposit(
@@ -244,17 +257,78 @@ fn store_intro_deposit(
     }
 }
 
+fn persist_intro_outcome(
+    db: &Connection,
+    epoch: Epoch,
+    hid: Sha256Digest,
+    outcome: IntroActionOutcome,
+) -> super::Result<Value> {
+    match outcome {
+        IntroActionOutcome::Cancelled | IntroActionOutcome::Erased => {
+            db.execute(
+                "DELETE FROM v2_intros WHERE epoch=? AND hid=?",
+                params![epoch.get(), hid.to_hex()],
+            )?;
+            Ok(format_intro_status(epoch, hid, None))
+        }
+        IntroActionOutcome::Updated(row) => {
+            let [req, resp] = &row.parties;
+            db.execute(
+                "UPDATE v2_intros
+                 SET req_accepted=?, resp_accepted=?, committed=?,
+                     req_acked=?, resp_acked=?,
+                     req_ciphertext=?, resp_ciphertext=?,
+                     req_key_wrap=?, resp_key_wrap=?
+                 WHERE epoch=? AND hid=?",
+                params![
+                    i64::from(req.accepted),
+                    i64::from(resp.accepted),
+                    i64::from(row.committed),
+                    i64::from(req.acked),
+                    i64::from(resp.acked),
+                    req.ciphertext.as_deref(),
+                    resp.ciphertext.as_deref(),
+                    req.key_wrap.as_deref(),
+                    resp.key_wrap.as_deref(),
+                    epoch.get(),
+                    hid.to_hex(),
+                ],
+            )?;
+            Ok(format_intro_status(epoch, hid, Some(&row)))
+        }
+    }
+}
+
 impl V2Node {
-    pub fn intro_status(
+    pub fn list_intros(
         &self,
-        epoch: Epoch,
-        hid: Sha256Digest,
+        body: &[u8],
+        s: &IntroListRequest,
         credential: CallerCredential<'_>,
     ) -> super::Result<Value> {
+        gate::cap(RouteBodyClass::Standard, body.len())?;
         let mut rt = self.lock();
-        rt.pre_gate_read(epoch, PowScope::ReadFetch, credential, |db, _, _| {
-            let record = load_intro(db, epoch, hid)?;
-            let value = format_intro_status(epoch, hid, record.as_ref());
+        rt.pre_gate_read(s.epoch, PowScope::ReadFetch, credential, |db, rt, now| {
+            validate_intro_list_timestamp(now, s.timestamp)?;
+            let signing_val = intro_list_signing_value(
+                rt.image.state.deployment_id(),
+                s.epoch,
+                s.persona_pk,
+                s.timestamp,
+            );
+            if !verify_ed25519_strict_value(
+                *s.persona_pk.as_bytes(),
+                &signing_val,
+                *s.signature.as_bytes(),
+            ) {
+                return Err(Rejection::new(403, "Invalid introduction list signature").into());
+            }
+            let rows = load_intros_for_persona(db, s.epoch, s.persona_pk)?;
+            let items: Vec<Value> = rows
+                .iter()
+                .map(|row| format_intro_status(s.epoch, row.hid, Some(row)))
+                .collect();
+            let value = json!({ "epoch": s.epoch, "intros": items });
             let bytes = u64::try_from(canonical_json_bytes(&value)?.len()).unwrap_or(u64::MAX);
             Ok((bytes, value))
         })
@@ -296,7 +370,7 @@ impl V2Node {
         &self,
         action: IntroAction,
         body: &[u8],
-        s: &IntroActionSubmission,
+        s: &IntroActionSubmission<'_>,
         credential: CallerCredential<'_>,
     ) -> super::Result<Value> {
         gate::cap(RouteBodyClass::Standard, body.len())?;
@@ -310,14 +384,13 @@ impl V2Node {
         }
         .reserve_verification(&mut rt)?;
 
+        // Both Ack and Cancel perform local erasure and remain permitted after epoch rollover.
         let write_policy = match action {
-            IntroAction::Ack => WritePolicy::LocalErasure,
-            IntroAction::Accept | IntroAction::Cancel => WritePolicy::ActiveOnly,
+            IntroAction::Ack | IntroAction::Cancel => WritePolicy::LocalErasure,
+            IntroAction::Accept => WritePolicy::ActiveOnly,
         };
-        rt.sql(write_policy, |db, state, _| {
-            if matches!(action, IntroAction::Accept | IntroAction::Cancel)
-                && state.live_epoch() != Some(s.epoch)
-            {
+        let status = rt.sql(write_policy, |db, state, _| {
+            if action == IntroAction::Accept && state.live_epoch() != Some(s.epoch) {
                 return Err(invalid("Epoch is not live"));
             }
             let existing = load_intro(db, s.epoch, s.hid)?;
@@ -332,54 +405,33 @@ impl V2Node {
                     return Err(invalid("Persona muted by moderation"));
                 }
             }
-            let outcome = decide_intro_action(existing, s.role, action, |row| {
-                let Ok(value) =
-                    intro_action_signing_value(state.deployment_id(), s.role, action, row)
-                else {
-                    return false;
-                };
-                verify_ed25519_strict_value(
-                    *row.parties[s.role.index()].public_key.as_bytes(),
-                    &value,
-                    *s.signature.as_bytes(),
-                )
-            })?;
-            match outcome {
-                IntroActionOutcome::Cancelled => {
-                    db.execute(
-                        "DELETE FROM v2_intros WHERE epoch=? AND hid=?",
-                        params![s.epoch.get(), s.hid.to_hex()],
-                    )?;
-                    Ok(format_intro_status(s.epoch, s.hid, None))
-                }
-                IntroActionOutcome::Updated(row) => {
-                    let [req, resp] = &row.parties;
-                    db.execute(
-                        "UPDATE v2_intros
-                         SET req_accepted=?, resp_accepted=?, committed=?,
-                             req_acked=?, resp_acked=?,
-                             req_ciphertext=?, resp_ciphertext=?
-                         WHERE epoch=? AND hid=?",
-                        params![
-                            i64::from(req.accepted),
-                            i64::from(resp.accepted),
-                            i64::from(row.committed),
-                            i64::from(req.acked),
-                            i64::from(resp.acked),
-                            req.ciphertext.as_deref(),
-                            resp.ciphertext.as_deref(),
-                            s.epoch.get(),
-                            s.hid.to_hex(),
-                        ],
-                    )?;
-                    Ok(format_intro_status(s.epoch, s.hid, Some(&row)))
-                }
-            }
-        })
+            let outcome = decide_intro_action(
+                existing,
+                s.role,
+                action,
+                s.key_wrap.map(<[u8]>::to_vec),
+                |row, wrap_hash| {
+                    let Ok(value) = intro_action_signing_value(
+                        state.deployment_id(),
+                        s.role,
+                        action,
+                        row,
+                        wrap_hash,
+                    ) else {
+                        return false;
+                    };
+                    verify_ed25519_strict_value(
+                        *row.parties[s.role.index()].public_key.as_bytes(),
+                        &value,
+                        *s.signature.as_bytes(),
+                    )
+                },
+            )?;
+            persist_intro_outcome(db, s.epoch, s.hid, outcome)
+        })?;
+        if matches!(action, IntroAction::Ack | IntroAction::Cancel) {
+            rt.scrub_wal()?;
+        }
+        Ok(status)
     }
-}
-
-pub fn parse_intro_hid(raw: &str) -> super::Result<Sha256Digest> {
-    Sha256Digest::from_hex(raw)
-        .map_err(|_| Rejection::bad("Invalid introduction handshake ID").into())
 }

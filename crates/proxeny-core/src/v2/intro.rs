@@ -13,11 +13,17 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
-/// Minimum size for an X-Wing (1120B) + AES-256-GCM (12B IV + 16B tag) encrypted contact packet.
+/// Minimum size for an AES-256-GCM padded escrowed contact packet ciphertext.
 pub const MIN_INTRO_CIPHERTEXT_BYTES: usize = 1120 + 12 + 16 + 1;
 
 /// Maximum size for a padded escrowed contact packet ciphertext.
 pub const MAX_INTRO_CIPHERTEXT_BYTES: usize = 8192;
+
+/// Exact byte length of an X-Wing (1120B) + AES-256-GCM (12B IV + 32B deposit key + 16B tag) key wrap.
+pub const INTRO_KEY_WRAP_BYTES: usize = 1120 + 12 + 32 + 16;
+
+/// Maximum allowed clock skew / replay window (seconds) for party-authenticated intro list requests.
+pub const INTRO_LIST_FRESHNESS_SECS: u64 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -94,6 +100,7 @@ pub struct IntroParty {
     pub public_key: Ed25519PubKeyBytes,
     pub package_hash: Option<Sha256Digest>,
     pub ciphertext: Option<Vec<u8>>,
+    pub key_wrap: Option<Vec<u8>>,
     pub accepted: bool,
     pub acked: bool,
 }
@@ -110,6 +117,8 @@ pub struct IntroRecord {
 pub enum IntroActionOutcome {
     Updated(Box<IntroRecord>),
     Cancelled,
+    /// Returned once both parties have acknowledged delivery so the entire row is deleted and scrubbed.
+    Erased,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -170,6 +179,48 @@ pub fn hash_intro_ciphertext(ciphertext: &[u8]) -> Result<Sha256Digest, Rejectio
     Ok(Sha256Digest::from_bytes(Sha256::digest(ciphertext).into()))
 }
 
+/// Validates exact length of an `Accept` key wrap and returns its SHA-256 digest.
+///
+/// # Errors
+/// Rejects key wraps that do not match `INTRO_KEY_WRAP_BYTES`.
+pub fn hash_intro_key_wrap(key_wrap: &[u8]) -> Result<Sha256Digest, Rejection> {
+    if key_wrap.len() != INTRO_KEY_WRAP_BYTES {
+        return Err(Rejection::bad("Invalid introduction key wrap length"));
+    }
+    Ok(Sha256Digest::from_bytes(Sha256::digest(key_wrap).into()))
+}
+
+/// Validates freshness of a party-authenticated intro list request timestamp.
+///
+/// # Errors
+/// Rejects timestamps outside the `INTRO_LIST_FRESHNESS_SECS` window.
+pub const fn validate_intro_list_timestamp(
+    now_secs: u64,
+    timestamp_secs: u64,
+) -> Result<(), Rejection> {
+    if now_secs.abs_diff(timestamp_secs) > INTRO_LIST_FRESHNESS_SECS {
+        return Err(Rejection::bad("Expired introduction list timestamp"));
+    }
+    Ok(())
+}
+
+/// Canonical signing payload for party-authenticated bulk intro listing (`POST /v2/epochs/:epoch/intros/list`).
+#[must_use]
+pub fn intro_list_signing_value(
+    deployment_id: &DeploymentId,
+    epoch: Epoch,
+    persona_pk: Ed25519PubKeyBytes,
+    timestamp_secs: u64,
+) -> Value {
+    json!([
+        "proxeny-intro-list-v3",
+        deployment_id,
+        epoch,
+        persona_pk,
+        timestamp_secs,
+    ])
+}
+
 /// Canonical signing value for `POST /v2/epochs/:epoch/intros/deposit`.
 #[must_use]
 pub fn intro_deposit_signing_value(b: &IntroDepositBinding<'_>) -> Value {
@@ -206,12 +257,13 @@ pub fn intro_deposit_proof_statement(b: &IntroDepositBinding<'_>) -> (String, St
 /// Canonical signing payload for `Accept`, `Ack`, and `Cancel` escrow actions.
 ///
 /// # Errors
-/// Rejects `Accept` if either party's package hash is missing.
+/// Rejects `Accept` if either party's package hash or the acceptor's `key_wrap_hash` is missing.
 pub fn intro_action_signing_value(
     deployment_id: &DeploymentId,
     role: IntroRole,
     action: IntroAction,
     row: &IntroRecord,
+    key_wrap_hash: Option<Sha256Digest>,
 ) -> Result<Value, Rejection> {
     match action {
         IntroAction::Accept => {
@@ -221,14 +273,17 @@ pub fn intro_action_signing_value(
             let resp_hash = row.parties[1]
                 .package_hash
                 .ok_or_else(|| Rejection::new(409, "Both parties must deposit first"))?;
+            let wrap_hash =
+                key_wrap_hash.ok_or_else(|| Rejection::bad("Missing introduction key wrap"))?;
             Ok(json!([
-                "proxeny-intro-accept-v2",
+                "proxeny-intro-accept-v3",
                 deployment_id,
                 row.epoch,
                 row.hid,
                 role.label(),
                 req_hash,
                 resp_hash,
+                wrap_hash,
             ]))
         }
         IntroAction::Ack => Ok(json!([
@@ -281,12 +336,14 @@ pub fn decide_intro_deposit(
 /// Pure escrow state transition for `Accept`, `Ack`, and `Cancel`.
 ///
 /// # Errors
-/// Enforces deposit-before-accept, accept-before-ack, cancel-before-commit, and signature validity.
+/// Enforces deposit-before-accept, accept-before-ack, cancel-before-commit, key-wrap presence on
+/// `Accept`, and signature validity.
 pub fn decide_intro_action(
     existing: Option<IntroRecord>,
     role: IntroRole,
     action: IntroAction,
-    signature_valid: impl FnOnce(&IntroRecord) -> bool,
+    accept_key_wrap: Option<Vec<u8>>,
+    signature_valid: impl FnOnce(&IntroRecord, Option<Sha256Digest>) -> bool,
 ) -> Result<IntroActionOutcome, Rejection> {
     let Some(mut row) = existing else {
         return match action {
@@ -304,7 +361,7 @@ pub fn decide_intro_action(
                     "Cannot cancel a committed introduction",
                 ));
             }
-            if !signature_valid(&row) {
+            if !signature_valid(&row, None) {
                 return Err(Rejection::new(403, "Invalid introduction signature"));
             }
             Ok(IntroActionOutcome::Cancelled)
@@ -313,11 +370,23 @@ pub fn decide_intro_action(
             if !row.parties.iter().all(|p| p.package_hash.is_some()) {
                 return Err(Rejection::new(409, "Both parties must deposit first"));
             }
-            if !signature_valid(&row) {
+            let key_wrap =
+                accept_key_wrap.ok_or_else(|| Rejection::bad("Missing introduction key wrap"))?;
+            let wrap_hash = hash_intro_key_wrap(&key_wrap)?;
+            if !signature_valid(&row, Some(wrap_hash)) {
                 return Err(Rejection::new(403, "Invalid introduction signature"));
             }
             let own = role.index();
             let peer = role.peer().index();
+            if let Some(existing_wrap) = row.parties[own].key_wrap.as_deref()
+                && existing_wrap != key_wrap.as_slice()
+            {
+                return Err(Rejection::new(
+                    409,
+                    "Introduction already accepted with a different key wrap",
+                ));
+            }
+            row.parties[own].key_wrap = Some(key_wrap);
             row.parties[own].accepted = true;
             row.committed = row.parties[peer].accepted;
             Ok(IntroActionOutcome::Updated(Box::new(row)))
@@ -326,20 +395,25 @@ pub fn decide_intro_action(
             if !row.committed {
                 return Err(Rejection::new(409, "Both parties must accept first"));
             }
-            if !signature_valid(&row) {
+            if !signature_valid(&row, None) {
                 return Err(Rejection::new(403, "Invalid introduction signature"));
             }
             let own = role.index();
             let peer = role.peer().index();
             row.parties[own].acked = true;
-            // Erase the peer's escrowed ciphertext immediately once the recipient acknowledges delivery.
+            // Erase the peer's escrowed ciphertext and key wrap immediately once delivery is acknowledged.
             row.parties[peer].ciphertext = None;
+            row.parties[peer].key_wrap = None;
+            if row.parties[0].acked && row.parties[1].acked {
+                return Ok(IntroActionOutcome::Erased);
+            }
             Ok(IntroActionOutcome::Updated(Box::new(row)))
         }
     }
 }
 
-/// Fail-closed JSON projection of escrow status: NEVER exposes either ciphertext unless `committed == true`.
+/// Fail-closed JSON projection of escrow status: NEVER exposes either ciphertext or key wrap
+/// unless `committed == true`.
 #[must_use]
 pub fn format_intro_status(
     epoch: Epoch,
@@ -364,18 +438,20 @@ pub fn format_intro_status(
             "resp_acked": false,
             "req_ciphertext": Value::Null,
             "resp_ciphertext": Value::Null,
+            "req_key_wrap": Value::Null,
+            "resp_key_wrap": Value::Null,
         });
     };
     let [req, resp] = &row.parties;
-    let req_ct = if row.committed {
-        req.ciphertext.as_deref().map(hex::encode)
+    let (req_ct, resp_ct, req_wrap, resp_wrap) = if row.committed {
+        (
+            req.ciphertext.as_deref().map(hex::encode),
+            resp.ciphertext.as_deref().map(hex::encode),
+            req.key_wrap.as_deref().map(hex::encode),
+            resp.key_wrap.as_deref().map(hex::encode),
+        )
     } else {
-        None
-    };
-    let resp_ct = if row.committed {
-        resp.ciphertext.as_deref().map(hex::encode)
-    } else {
-        None
+        (None, None, None, None)
     };
     json!({
         "exists": true,
@@ -394,6 +470,8 @@ pub fn format_intro_status(
         "resp_acked": resp.acked,
         "req_ciphertext": req_ct,
         "resp_ciphertext": resp_ct,
+        "req_key_wrap": req_wrap,
+        "resp_key_wrap": resp_wrap,
     })
 }
 
@@ -425,6 +503,10 @@ mod tests {
         vec![byte; MIN_INTRO_CIPHERTEXT_BYTES + 64]
     }
 
+    fn sample_wrap(byte: u8) -> Vec<u8> {
+        vec![byte; INTRO_KEY_WRAP_BYTES]
+    }
+
     fn base_record(keys: [Ed25519PubKeyBytes; 2]) -> IntroRecord {
         let dep: DeploymentId = "intro-test".parse().unwrap();
         let epoch = Epoch::new(1).unwrap();
@@ -437,6 +519,7 @@ mod tests {
                     public_key: keys[0],
                     package_hash: None,
                     ciphertext: None,
+                    key_wrap: None,
                     accepted: false,
                     acked: false,
                 },
@@ -444,6 +527,7 @@ mod tests {
                     public_key: keys[1],
                     package_hash: None,
                     ciphertext: None,
+                    key_wrap: None,
                     accepted: false,
                     acked: false,
                 },
@@ -453,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn escrow_enforces_key_ordering_ciphertext_bounds_and_simultaneous_release() {
+    fn escrow_enforces_key_ordering_key_wraps_simultaneous_release_and_erasure() {
         let keys = ordered_keys();
         let reversed = [keys[1], keys[0]];
         assert_eq!(
@@ -464,6 +548,11 @@ mod tests {
             validate_intro_keys([keys[0], keys[0]]),
             Err(Rejection::bad("Invalid introduction keys"))
         );
+        assert_eq!(
+            validate_intro_list_timestamp(1000, 1000 + INTRO_LIST_FRESHNESS_SECS + 1),
+            Err(Rejection::bad("Expired introduction list timestamp"))
+        );
+        assert_eq!(validate_intro_list_timestamp(1000, 1060), Ok(()));
 
         assert_eq!(
             hash_intro_ciphertext(&vec![1; MIN_INTRO_CIPHERTEXT_BYTES - 1]),
@@ -473,9 +562,15 @@ mod tests {
             hash_intro_ciphertext(&vec![1; MAX_INTRO_CIPHERTEXT_BYTES + 1]),
             Err(Rejection::bad("Introduction ciphertext too large"))
         );
+        assert_eq!(
+            hash_intro_key_wrap(&vec![1; INTRO_KEY_WRAP_BYTES - 1]),
+            Err(Rejection::bad("Invalid introduction key wrap length"))
+        );
 
         let ct_req = sample_ct(0xaa);
         let ct_resp = sample_ct(0xbb);
+        let wrap_req = sample_wrap(0x11);
+        let wrap_resp = sample_wrap(0x22);
         let hash_req = hash_intro_ciphertext(&ct_req).unwrap();
         let hash_resp = hash_intro_ciphertext(&ct_resp).unwrap();
 
@@ -501,13 +596,15 @@ mod tests {
             ))
         );
 
-        // Uncommitted status NEVER leaks ciphertext
+        // Uncommitted status NEVER leaks ciphertext or key wraps
         let st1 = format_intro_status(rec.epoch, rec.hid, Some(&rec));
         assert_eq!(st1["has_req_deposit"], true);
         assert_eq!(st1["has_resp_deposit"], false);
         assert_eq!(st1["committed"], false);
         assert!(st1["req_ciphertext"].is_null());
         assert!(st1["resp_ciphertext"].is_null());
+        assert!(st1["req_key_wrap"].is_null());
+        assert!(st1["resp_key_wrap"].is_null());
 
         // Accept before both deposit -> 409
         assert_eq!(
@@ -515,7 +612,8 @@ mod tests {
                 Some(rec.clone()),
                 IntroRole::Requester,
                 IntroAction::Accept,
-                |_| true
+                Some(wrap_req.clone()),
+                |_, _| true
             ),
             Err(Rejection::new(409, "Both parties must deposit first"))
         );
@@ -528,13 +626,26 @@ mod tests {
         rec.parties[1].package_hash = Some(hash_resp);
         rec.parties[1].ciphertext = Some(ct_resp.clone());
 
+        // Accept without key_wrap -> 400
+        assert_eq!(
+            decide_intro_action(
+                Some(rec.clone()),
+                IntroRole::Requester,
+                IntroAction::Accept,
+                None,
+                |_, _| true
+            ),
+            Err(Rejection::bad("Missing introduction key wrap"))
+        );
+
         // Ack before commit -> 409
         assert_eq!(
             decide_intro_action(
                 Some(rec.clone()),
                 IntroRole::Requester,
                 IntroAction::Ack,
-                |_| true
+                None,
+                |_, _| true
             ),
             Err(Rejection::new(409, "Both parties must accept first"))
         );
@@ -545,18 +656,21 @@ mod tests {
                 Some(rec.clone()),
                 IntroRole::Requester,
                 IntroAction::Accept,
-                |_| false
+                Some(wrap_req.clone()),
+                |_, _| false
             ),
             Err(Rejection::new(403, "Invalid introduction signature"))
         );
 
-        // First Accept -> still uncommitted, STILL zero ciphertext leak!
-        let IntroActionOutcome::Updated(rec) =
-            decide_intro_action(Some(rec), IntroRole::Requester, IntroAction::Accept, |_| {
-                true
-            })
-            .unwrap()
-        else {
+        // First Accept -> still uncommitted, STILL zero ciphertext or key_wrap leak!
+        let IntroActionOutcome::Updated(rec) = decide_intro_action(
+            Some(rec),
+            IntroRole::Requester,
+            IntroAction::Accept,
+            Some(wrap_req.clone()),
+            |_, _| true,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         let rec = *rec;
@@ -565,6 +679,8 @@ mod tests {
         let st2 = format_intro_status(rec.epoch, rec.hid, Some(&rec));
         assert!(st2["req_ciphertext"].is_null());
         assert!(st2["resp_ciphertext"].is_null());
+        assert!(st2["req_key_wrap"].is_null());
+        assert!(st2["resp_key_wrap"].is_null());
 
         // Cancel BEFORE commit succeeds; invalid sig fails 403
         assert_eq!(
@@ -572,7 +688,8 @@ mod tests {
                 Some(rec.clone()),
                 IntroRole::Responder,
                 IntroAction::Cancel,
-                |_| false
+                None,
+                |_, _| false
             ),
             Err(Rejection::new(403, "Invalid introduction signature"))
         );
@@ -581,18 +698,21 @@ mod tests {
                 Some(rec.clone()),
                 IntroRole::Responder,
                 IntroAction::Cancel,
-                |_| true
+                None,
+                |_, _| true
             ),
             Ok(IntroActionOutcome::Cancelled)
         );
 
-        // Second Accept -> commits atomically & releases BOTH ciphertexts simultaneously!
-        let IntroActionOutcome::Updated(rec) =
-            decide_intro_action(Some(rec), IntroRole::Responder, IntroAction::Accept, |_| {
-                true
-            })
-            .unwrap()
-        else {
+        // Second Accept -> commits atomically & releases BOTH ciphertexts + key wraps simultaneously!
+        let IntroActionOutcome::Updated(rec) = decide_intro_action(
+            Some(rec),
+            IntroRole::Responder,
+            IntroAction::Accept,
+            Some(wrap_resp.clone()),
+            |_, _| true,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         let rec = *rec;
@@ -601,6 +721,8 @@ mod tests {
         assert_eq!(st3["committed"], true);
         assert_eq!(st3["req_ciphertext"], hex::encode(&ct_req));
         assert_eq!(st3["resp_ciphertext"], hex::encode(&ct_resp));
+        assert_eq!(st3["req_key_wrap"], hex::encode(&wrap_req));
+        assert_eq!(st3["resp_key_wrap"], hex::encode(&wrap_resp));
 
         // Cancel AFTER commit -> 409
         assert_eq!(
@@ -608,7 +730,8 @@ mod tests {
                 Some(rec.clone()),
                 IntroRole::Requester,
                 IntroAction::Cancel,
-                |_| true
+                None,
+                |_, _| true
             ),
             Err(Rejection::new(
                 409,
@@ -616,30 +739,39 @@ mod tests {
             ))
         );
 
-        // Requester Ack erases Responder's ciphertext immediately while keeping Requester's for Responder!
-        let IntroActionOutcome::Updated(rec) =
-            decide_intro_action(Some(rec), IntroRole::Requester, IntroAction::Ack, |_| true)
-                .unwrap()
-        else {
+        // Requester Ack erases Responder's ciphertext AND key_wrap while keeping Requester's for Responder!
+        let IntroActionOutcome::Updated(rec) = decide_intro_action(
+            Some(rec),
+            IntroRole::Requester,
+            IntroAction::Ack,
+            None,
+            |_, _| true,
+        )
+        .unwrap() else {
             panic!("expected Updated");
         };
         let rec = *rec;
         assert!(rec.parties[0].acked);
         assert!(rec.parties[1].ciphertext.is_none());
+        assert!(rec.parties[1].key_wrap.is_none());
         assert!(rec.parties[0].ciphertext.is_some());
+        assert!(rec.parties[0].key_wrap.is_some());
         let st4 = format_intro_status(rec.epoch, rec.hid, Some(&rec));
         assert_eq!(st4["req_ciphertext"], hex::encode(&ct_req));
+        assert_eq!(st4["req_key_wrap"], hex::encode(&wrap_req));
         assert!(st4["resp_ciphertext"].is_null());
+        assert!(st4["resp_key_wrap"].is_null());
 
-        // Responder Ack erases Requester's ciphertext too -> both erased!
-        let IntroActionOutcome::Updated(rec) =
-            decide_intro_action(Some(rec), IntroRole::Responder, IntroAction::Ack, |_| true)
-                .unwrap()
-        else {
-            panic!("expected Updated");
-        };
-        let rec = *rec;
-        assert!(rec.parties[0].ciphertext.is_none());
-        assert!(rec.parties[1].ciphertext.is_none());
+        // Responder Ack -> both acked -> Erased (entire row deleted + WAL scrubbed)!
+        assert_eq!(
+            decide_intro_action(
+                Some(rec),
+                IntroRole::Responder,
+                IntroAction::Ack,
+                None,
+                |_, _| true
+            ),
+            Ok(IntroActionOutcome::Erased)
+        );
     }
 }

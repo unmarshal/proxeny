@@ -100,6 +100,8 @@ CREATE TABLE IF NOT EXISTS v2_intros (
     resp_pkg_hash TEXT,
     req_ciphertext BLOB,
     resp_ciphertext BLOB,
+    req_key_wrap BLOB,
+    resp_key_wrap BLOB,
     req_accepted INTEGER NOT NULL DEFAULT 0 CHECK(req_accepted IN (0, 1)),
     resp_accepted INTEGER NOT NULL DEFAULT 0 CHECK(resp_accepted IN (0, 1)),
     committed INTEGER NOT NULL DEFAULT 0 CHECK(committed IN (0, 1)),
@@ -108,3 +110,5 @@ CREATE TABLE IF NOT EXISTS v2_intros (
     created_at INTEGER NOT NULL CHECK(created_at % 60 = 0),
     PRIMARY KEY(epoch,hid)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS v2_intros_req ON v2_intros(epoch, req_pk);
+CREATE INDEX IF NOT EXISTS v2_intros_resp ON v2_intros(epoch, resp_pk);

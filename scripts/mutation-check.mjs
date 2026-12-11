@@ -2274,9 +2274,17 @@ const MUTANTS = [
     id: 'IN03',
     file: 'pwa/v2/intro.mjs',
     suite: 'tests/v2/intro.mjs',
-    target: 'function introKdfKey(sharedSecret, { deploymentId, epoch, hid, role }) {\n  const domain = canonical([\n    \'proxeny-intro-kdf-v2\',\n    deploymentId,\n    String(BigInt(epoch)),\n    hid.toLowerCase(),\n    role,\n  ]);\n  const combined = new Uint8Array(sharedSecret.length + domain.length);\n  combined.set(sharedSecret, 0);\n  combined.set(domain, sharedSecret.length);\n  return sha256(combined);\n}\n\nfunction introAad({ deploymentId, epoch, hid, role }) {\n  return canonical([\n    \'proxeny-intro-aead-v2\',\n    deploymentId,\n    String(BigInt(epoch)),\n    hid.toLowerCase(),\n    role,\n  ]);\n}',
-    replacement: 'function introKdfKey(sharedSecret, { deploymentId }) {\n  const domain = canonical([\'proxeny-intro-kdf-v2\', deploymentId]);\n  const combined = new Uint8Array(sharedSecret.length + domain.length);\n  combined.set(sharedSecret, 0);\n  combined.set(domain, sharedSecret.length);\n  return sha256(combined);\n}\n\nfunction introAad({ deploymentId }) {\n  return canonical([\'proxeny-intro-aead-v2\', deploymentId]);\n}',
-    description: 'intro KDF and AEAD AAD omit epoch, hid, and role allowing cross-handshake ciphertext transplant',
+    target: 'function introKeyWrapKdf(sharedSecret, { deploymentId, epoch, hid, role }) {\n  const domain = canonical([\n    \'proxeny-intro-keywrap-kdf-v3\',\n    deploymentId,\n    String(BigInt(epoch)),\n    hid.toLowerCase(),\n    role,\n  ]);\n  const combined = new Uint8Array(sharedSecret.length + domain.length);\n  combined.set(sharedSecret, 0);\n  combined.set(domain, sharedSecret.length);\n  return sha256(combined);\n}\n\nfunction introKeyWrapAad({ deploymentId, epoch, hid, role }) {\n  return canonical([\n    \'proxeny-intro-keywrap-aad-v3\',\n    deploymentId,\n    String(BigInt(epoch)),\n    hid.toLowerCase(),\n    role,\n  ]);\n}\n\nfunction introAad({ deploymentId, epoch, hid, role }) {\n  return canonical([\n    \'proxeny-intro-aead-v2\',\n    deploymentId,\n    String(BigInt(epoch)),\n    hid.toLowerCase(),\n    role,\n  ]);\n}',
+    replacement: 'function introKeyWrapKdf(sharedSecret, { deploymentId }) {\n  const domain = canonical([\'proxeny-intro-keywrap-kdf-v3\', deploymentId]);\n  const combined = new Uint8Array(sharedSecret.length + domain.length);\n  combined.set(sharedSecret, 0);\n  combined.set(domain, sharedSecret.length);\n  return sha256(combined);\n}\n\nfunction introKeyWrapAad({ deploymentId }) {\n  return canonical([\'proxeny-intro-keywrap-aad-v3\', deploymentId]);\n}\n\nfunction introAad({ deploymentId }) {\n  return canonical([\'proxeny-intro-aead-v2\', deploymentId]);\n}',
+    description: 'intro key-wrap KDF and AEAD AAD omit epoch, hid, and role allowing cross-handshake ciphertext transplant',
+  },
+  {
+    id: 'IN04',
+    file: 'pwa/v2/intro.mjs',
+    suite: 'tests/v2/intro.mjs',
+    target: '  const wrapBytes = hexToBytes(keyWrapHex.toLowerCase());\n  if (wrapBytes.length !== INTRO_KEY_WRAP_BYTES) {\n    return { ok: false, reason: IntroRejectReason.InvalidKeyWrap };\n  }',
+    replacement: '  const wrapBytes = hexToBytes(keyWrapHex.toLowerCase());',
+    description: 'openAndVerifyIntroContact skips exact INTRO_KEY_WRAP_BYTES validation on Accept key wraps',
   },
 
   // --- pwa/v2/reports.mjs ---

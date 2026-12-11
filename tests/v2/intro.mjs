@@ -4,17 +4,22 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import {
+  deriveIntroDepositKey,
   deriveIntroHid,
   deriveIntroView,
+  INTRO_KEY_WRAP_BYTES,
   IntroAction,
   IntroPhase,
   IntroRejectReason,
   IntroRole,
   introActionSigningValue,
+  introListSigningValue,
   openAndVerifyIntroContact,
   resolveIntroRoleAndKeys,
   sealIntroContact,
   signIntroAction,
+  signIntroList,
+  wrapIntroDepositKey,
 } from '../../pwa/v2/intro.mjs';
 import { parseTabSession, serializeTabSession } from '../../pwa/v2/unread.mjs';
 import { createMemoryVaultKeyring, openVaultRecord, sealVaultRecord } from '../../pwa/v2/vault.mjs';
@@ -60,8 +65,8 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   );
 
   // Short and long contact packets MUST produce identical fixed ciphertext length (zero length leak)
+  // and Stage 1 Deposit does NOT require or use the peer's KEM public key.
   const shortSealed = await sealIntroContact({
-    recipientKemPub: actorB.kem.publicKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
     hid: hidA,
@@ -70,7 +75,6 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
     personaSeed: actorA.seed,
   });
   const longSealed = await sealIntroContact({
-    recipientKemPub: actorB.kem.publicKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
     hid: hidA,
@@ -83,13 +87,34 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
     personaSeed: actorA.seed,
   });
   assert.equal(shortSealed.ciphertext.length, longSealed.ciphertext.length, 'Padded escrow ciphertexts must be identical size');
-  assert.equal(shortSealed.ciphertext.length, 1120 + 12 + 2048 + 16);
+  assert.equal(shortSealed.ciphertext.length, 12 + 2048 + 16);
+
+  // Stage 2 (Accept): deterministically re-derive K and wrap it to actorB's X-Wing key.
+  const rederivedK = deriveIntroDepositKey({
+    personaSeed: actorA.seed,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    role: fromA.role,
+  });
+  assert.deepEqual(rederivedK, longSealed.depositKey);
+  const { keyWrap, keyWrapHash } = await wrapIntroDepositKey({
+    depositKey: rederivedK,
+    recipientKemPub: actorB.kem.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    role: fromA.role,
+  });
+  assert.equal(keyWrap.length, INTRO_KEY_WRAP_BYTES);
 
   const ctHex = bytesToHex(longSealed.ciphertext);
+  const wrapHex = bytesToHex(keyWrap);
 
-  // Happy path: recipient decrypts and verifies exact hash + Ed25519 signature
+  // Happy path: recipient unwraps K, decrypts, and verifies exact hash + Ed25519 signature
   const opened = await openAndVerifyIntroContact({
     ciphertextHex: ctHex,
+    keyWrapHex: wrapHex,
     expectedPackageHash: longSealed.packageHash,
     recipientSecretKey: actorB.kem.secretKey,
     senderPkHex: actorA.pkHex,
@@ -102,9 +127,39 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   assert.equal(opened.contact.name, 'Alice Example-Longer-Name');
   assert.equal(opened.contact.contact, 'signal:+1-555-0199 / alice@example.org');
 
+  // Guard 0: Missing or malformed keyWrap fails closed -> InvalidKeyWrap (cancelled deposit cannot be decrypted!)
+  const missingWrap = await openAndVerifyIntroContact({
+    ciphertextHex: ctHex,
+    keyWrapHex: null,
+    expectedPackageHash: longSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(missingWrap.ok, false);
+  assert.equal(missingWrap.reason, IntroRejectReason.InvalidKeyWrap);
+
+  const shortWrap = await openAndVerifyIntroContact({
+    ciphertextHex: ctHex,
+    keyWrapHex: 'aa'.repeat(32),
+    expectedPackageHash: longSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(shortWrap.ok, false);
+  assert.equal(shortWrap.reason, IntroRejectReason.InvalidKeyWrap);
+
   // Guard 1: Coordinator substitutes a ciphertext that does not match committed packageHash -> HashMismatch
   const wrongHash = await openAndVerifyIntroContact({
     ciphertextHex: ctHex,
+    keyWrapHex: wrapHex,
     expectedPackageHash: shortSealed.packageHash,
     recipientSecretKey: actorB.kem.secretKey,
     senderPkHex: actorA.pkHex,
@@ -119,6 +174,7 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   // Guard 2: Wrong recipient KEM key -> DecryptFailed
   const wrongKem = await openAndVerifyIntroContact({
     ciphertextHex: ctHex,
+    keyWrapHex: wrapHex,
     expectedPackageHash: longSealed.packageHash,
     recipientSecretKey: actorC.kem.secretKey,
     senderPkHex: actorA.pkHex,
@@ -133,6 +189,7 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   // Guard 3: Cross-role / cross-hid / cross-epoch AAD transplant -> DecryptFailed
   const wrongRole = await openAndVerifyIntroContact({
     ciphertextHex: ctHex,
+    keyWrapHex: wrapHex,
     expectedPackageHash: longSealed.packageHash,
     recipientSecretKey: actorB.kem.secretKey,
     senderPkHex: actorA.pkHex,
@@ -146,6 +203,7 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
 
   const wrongEpoch = await openAndVerifyIntroContact({
     ciphertextHex: ctHex,
+    keyWrapHex: wrapHex,
     expectedPackageHash: longSealed.packageHash,
     recipientSecretKey: actorB.kem.secretKey,
     senderPkHex: actorA.pkHex,
@@ -160,6 +218,7 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   // Guard 4: Wrong sender public key (spoofed identity) -> InvalidSenderSig
   const wrongSender = await openAndVerifyIntroContact({
     ciphertextHex: ctHex,
+    keyWrapHex: wrapHex,
     expectedPackageHash: longSealed.packageHash,
     recipientSecretKey: actorB.kem.secretKey,
     senderPkHex: actorC.pkHex,
@@ -174,6 +233,7 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   // Guard 5: Malformed / short hex fails closed
   const badHex = await openAndVerifyIntroContact({
     ciphertextHex: 'zz-not-hex',
+    keyWrapHex: wrapHex,
     expectedPackageHash: longSealed.packageHash,
     recipientSecretKey: actorB.kem.secretKey,
     senderPkHex: actorA.pkHex,
@@ -187,6 +247,7 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
 
   const tooShort = await openAndVerifyIntroContact({
     ciphertextHex: 'aa'.repeat(32),
+    keyWrapHex: wrapHex,
     expectedPackageHash: longSealed.packageHash,
     recipientSecretKey: actorB.kem.secretKey,
     senderPkHex: actorA.pkHex,
@@ -198,7 +259,7 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   assert.equal(tooShort.ok, false);
   assert.equal(tooShort.reason, IntroRejectReason.TooShort);
 
-  // Action signing payloads match canonical Rust format
+  // Action & List signing payloads match canonical Rust format
   const acceptVal = introActionSigningValue({
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -207,16 +268,25 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
     action: IntroAction.Accept,
     reqPkgHash: shortSealed.packageHash,
     respPkgHash: longSealed.packageHash,
+    keyWrapHash,
   });
   assert.deepEqual(acceptVal, [
-    'proxeny-intro-accept-v2',
+    'proxeny-intro-accept-v3',
     DEPLOYMENT,
     '1',
     hidA,
     'requester',
     shortSealed.packageHash,
     longSealed.packageHash,
+    keyWrapHash,
   ]);
+  assert.deepEqual(
+    introListSigningValue({ deploymentId: DEPLOYMENT, epoch: 1n, personaPkHex: actorA.pkHex, timestamp: 120 }),
+    ['proxeny-intro-list-v3', DEPLOYMENT, '1', actorA.pkHex, 120],
+  );
+  const signedList = signIntroList({ deploymentId: DEPLOYMENT, epoch: 1n, personaSeed: actorA.seed, timestamp: 120 });
+  assert.equal(signedList.personaPkHex, actorA.pkHex);
+  assert.match(signedList.signature, /^[0-9a-f]{128}$/u);
   const sig = signIntroAction({
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -278,6 +348,8 @@ test('intro: deriveIntroView projects all 6 phases, vault persists revealedConta
       resp_pkg_hash: respHash,
       req_ciphertext: 'aa'.repeat(64),
       resp_ciphertext: 'bb'.repeat(64),
+      req_key_wrap: 'cc'.repeat(64),
+      resp_key_wrap: 'dd'.repeat(64),
     },
     role: IntroRole.Requester,
     savedContact: null,
@@ -285,6 +357,7 @@ test('intro: deriveIntroView projects all 6 phases, vault persists revealedConta
   assert.equal(committedView.phase, IntroPhase.Committed);
   assert.equal(committedView.needsDecrypt, true);
   assert.equal(committedView.peerCiphertextHex, 'bb'.repeat(64));
+  assert.equal(committedView.peerKeyWrapHex, 'dd'.repeat(64));
   assert.equal(committedView.canCancel, false);
 
   // Vault persistence + strict negative rejection of bad revealedContacts

@@ -7,7 +7,7 @@ use proxeny_core::v2::{
     types::{Ed25519PubKeyBytes, Ed25519SigBytes, PersonaSlot},
 };
 use service::content::{ContentKind, ContentSubmission};
-use service::intros::{IntroActionSubmission, IntroDepositSubmission, parse_intro_hid};
+use service::intros::{IntroActionSubmission, IntroDepositSubmission, IntroListRequest};
 
 pub(super) fn pow(n: &V2Node, c: &Call) -> Result<Response> {
     let p = n.pow_params(c.epoch()?)?;
@@ -155,10 +155,18 @@ pub(super) fn vote(n: &V2Node, c: &Call) -> Result<Response> {
     Ok(ok())
 }
 
-pub(super) fn intro_status(n: &V2Node, c: &Call) -> Result<Response> {
-    let hid = parse_intro_hid(c.param("hid"))?;
-    let status = n.intro_status(c.epoch()?, hid, c.credential()?.borrow())?;
-    Ok(json_reply(&status))
+pub(super) fn intro_list(n: &V2Node, c: &Call) -> Result<Response> {
+    let credential = c.credential()?;
+    let epoch = c.epoch()?;
+    let v = c.json()?;
+    let request = IntroListRequest {
+        epoch,
+        persona_pk: from_value(v["persona_pk"].clone())?,
+        timestamp: from_value(v["timestamp"].clone())?,
+        signature: from_value(v["signature"].clone())?,
+    };
+    let listed = n.list_intros(&c.body, &request, credential.borrow())?;
+    Ok(json_reply(&listed))
 }
 
 pub(super) fn intro_deposit(n: &V2Node, c: &Call) -> Result<Response> {
@@ -186,10 +194,16 @@ fn run_intro_action(n: &V2Node, c: &Call, action: IntroAction) -> Result<Respons
     let credential = c.credential()?;
     let epoch = c.epoch()?;
     let v = c.json()?;
+    let key_wrap_bytes = if v.get("key_wrap").is_some_and(|w| !w.is_null()) {
+        Some(wire::bytes(&v["key_wrap"])?)
+    } else {
+        None
+    };
     let submission = IntroActionSubmission {
         epoch,
         hid: from_value(v["hid"].clone())?,
         role: from_value(v["role"].clone())?,
+        key_wrap: key_wrap_bytes.as_deref(),
         signature: from_value(v["signature"].clone())?,
     };
     let status = n.apply_intro_action(action, &c.body, &submission, credential.borrow())?;

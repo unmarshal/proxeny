@@ -346,6 +346,7 @@ fn intro_record_for_signing(
                 public_key: keys[0],
                 package_hash: req_hash,
                 ciphertext: None,
+                key_wrap: None,
                 accepted: false,
                 acked: false,
             },
@@ -353,6 +354,7 @@ fn intro_record_for_signing(
                 public_key: keys[1],
                 package_hash: resp_hash,
                 ciphertext: None,
+                key_wrap: None,
                 accepted: false,
                 acked: false,
             },
@@ -361,11 +363,49 @@ fn intro_record_for_signing(
     }
 }
 
+fn signed_intro_list_body(g: &GenesisConfig, seed: u8, timestamp: u64) -> Value {
+    use proxeny_core::v2::intro::intro_list_signing_value;
+    let pk_val = pk(seed);
+    let msg = intro_list_signing_value(&g.deployment_id, epoch(), pk_val, timestamp);
+    json!({
+        "persona_pk": pk_val,
+        "timestamp": timestamp,
+        "signature": sign_value(&key(seed), &msg),
+    })
+}
+
+fn seed_intro_row(
+    dir: &Dir,
+    g: &GenesisConfig,
+    hid: Sha256Digest,
+    keys: [Ed25519PubKeyBytes; 2],
+    req: Option<(Sha256Digest, &[u8])>,
+    resp: Option<(Sha256Digest, &[u8])>,
+) {
+    dir.db(&g.deployment_id)
+        .execute(
+            "INSERT INTO v2_intros(epoch,hid,req_pk,resp_pk,req_pkg_hash,resp_pkg_hash,req_ciphertext,resp_ciphertext,created_at)
+             VALUES(?,?,?,?,?,?,?,?,120)",
+            rusqlite::params![
+                epoch().get(),
+                hid.to_hex(),
+                keys[0].to_hex(),
+                keys[1].to_hex(),
+                req.map(|(h, _)| h.to_hex()),
+                resp.map(|(h, _)| h.to_hex()),
+                req.map(|(_, c)| c),
+                resp.map(|(_, c)| c),
+            ],
+        )
+        .unwrap();
+}
+
 #[test]
-fn intro_escrow_http_rejects_bad_inputs_and_cancels_before_commit() {
+fn intro_escrow_http_authenticates_list_rejects_bad_inputs_and_cancels() {
     use proxeny_core::v2::intro::{
-        IntroAction, IntroRole, MIN_INTRO_CIPHERTEXT_BYTES, derive_intro_hid,
-        hash_intro_ciphertext, intro_action_signing_value,
+        INTRO_LIST_FRESHNESS_SECS, IntroAction, IntroRole, MIN_INTRO_CIPHERTEXT_BYTES,
+        derive_intro_hid, hash_intro_ciphertext, intro_action_signing_value,
+        intro_list_signing_value,
     };
     static TIME: AtomicU64 = AtomicU64::new(120);
     let dir = Dir::new();
@@ -375,30 +415,39 @@ fn intro_escrow_http_rejects_bad_inputs_and_cancels_before_commit() {
     let (req_seed, resp_seed, keys) = ordered_intro_seeds();
     let hid = derive_intro_hid(&g.deployment_id, epoch(), keys).unwrap();
     let ep_path = format!("epochs/{}/intros", epoch().get());
+    let now = TIME.load(Ordering::SeqCst);
 
-    let empty = app
-        .get(&format!("{ep_path}/{}", hid.to_hex()), &[TOKEN], 200)
-        .json();
-    assert_eq!(empty["exists"], false);
-    assert!(empty["req_ciphertext"].is_null());
-    assert!(empty["resp_ciphertext"].is_null());
+    let bad_list_msg = intro_list_signing_value(&g.deployment_id, epoch(), keys[0], now);
     assert_eq!(
-        app.get(&format!("{ep_path}/not-a-hid"), &[TOKEN], 400)
-            .json()["error"],
-        "Invalid introduction handshake ID"
+        app.post(
+            &format!("{ep_path}/list"),
+            &json!({"persona_pk": keys[0], "timestamp": now, "signature": sign_value(&key(resp_seed), &bad_list_msg)}),
+            &[TOKEN],
+            403
+        )["error"],
+        "Invalid introduction list signature"
     );
+    assert_eq!(
+        app.post(
+            &format!("{ep_path}/list"),
+            &signed_intro_list_body(&g, req_seed, now + INTRO_LIST_FRESHNESS_SECS + 1),
+            &[TOKEN],
+            400
+        )["error"],
+        "Expired introduction list timestamp"
+    );
+    let empty_list = app.post(
+        &format!("{ep_path}/list"),
+        &signed_intro_list_body(&g, req_seed, now),
+        &[TOKEN],
+        200,
+    );
+    assert_eq!(empty_list["intros"].as_array().unwrap().len(), 0);
 
     let bad_deposit = json!({
-        "hid": hex::encode([0xaa; 32]),
-        "role": "requester",
-        "req_pk": keys[0],
-        "resp_pk": keys[1],
-        "ciphertext": hex::encode([1u8; 32]),
-        "claim_seq": "0",
-        "persona_sig": hex::encode([0u8; 64]),
-        "merkle_root": root("commitmentRoot"),
-        "nullifier": "1",
-        "proof": PROOFS["content"]["post"]["proof"],
+        "hid": hex::encode([0xaa; 32]), "role": "requester", "req_pk": keys[0], "resp_pk": keys[1],
+        "ciphertext": hex::encode([1u8; 32]), "claim_seq": "0", "persona_sig": hex::encode([0u8; 64]),
+        "merkle_root": root("commitmentRoot"), "nullifier": "1", "proof": PROOFS["content"]["post"]["proof"],
     });
     assert_eq!(
         app.post(&format!("{ep_path}/deposit"), &bad_deposit, &[TOKEN], 400)["error"],
@@ -407,27 +456,25 @@ fn intro_escrow_http_rejects_bad_inputs_and_cancels_before_commit() {
 
     let ct_req = vec![0xab; MIN_INTRO_CIPHERTEXT_BYTES + 32];
     let hash_req = hash_intro_ciphertext(&ct_req).unwrap();
-    dir.db(&g.deployment_id)
-        .execute(
-            "INSERT INTO v2_intros(epoch,hid,req_pk,resp_pk,req_pkg_hash,req_ciphertext,created_at)
-             VALUES(?,?,?,?,?,?,120)",
-            rusqlite::params![
-                epoch().get(),
-                hid.to_hex(),
-                keys[0].to_hex(),
-                keys[1].to_hex(),
-                hash_req.to_hex(),
-                &ct_req,
-            ],
-        )
-        .unwrap();
+    seed_intro_row(&dir, &g, hid, keys, Some((hash_req, &ct_req)), None);
 
-    let one_dep = app
-        .get(&format!("{ep_path}/{}", hid.to_hex()), &[TOKEN], 200)
-        .json();
-    assert_eq!(one_dep["has_req_deposit"], true);
-    assert_eq!(one_dep["committed"], false);
-    assert!(one_dep["req_ciphertext"].is_null());
+    let bystander_list = app.post(
+        &format!("{ep_path}/list"),
+        &signed_intro_list_body(&g, 0x55, now),
+        &[TOKEN],
+        200,
+    );
+    assert_eq!(bystander_list["intros"].as_array().unwrap().len(), 0);
+    let req_list = app.post(
+        &format!("{ep_path}/list"),
+        &signed_intro_list_body(&g, req_seed, now),
+        &[TOKEN],
+        200,
+    );
+    assert_eq!(req_list["intros"][0]["has_req_deposit"], true);
+    assert_eq!(req_list["intros"][0]["committed"], false);
+    assert!(req_list["intros"][0]["req_ciphertext"].is_null());
+    assert!(req_list["intros"][0]["req_key_wrap"].is_null());
 
     let row = intro_record_for_signing(hid, keys, Some(hash_req), None);
     let cancel_msg = intro_action_signing_value(
@@ -435,6 +482,7 @@ fn intro_escrow_http_rejects_bad_inputs_and_cancels_before_commit() {
         IntroRole::Requester,
         IntroAction::Cancel,
         &row,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -455,11 +503,44 @@ fn intro_escrow_http_rejects_bad_inputs_and_cancels_before_commit() {
     assert_eq!(cancelled["exists"], false);
 }
 
+struct IntroTestActor<'a> {
+    app: &'a Client,
+    g: &'a GenesisConfig,
+    row: proxeny_core::v2::intro::IntroRecord,
+}
+
+impl IntroTestActor<'_> {
+    fn send(
+        &self,
+        action: proxeny_core::v2::intro::IntroAction,
+        role: proxeny_core::v2::intro::IntroRole,
+        seed: u8,
+        wrap: Option<&[u8]>,
+        status: u16,
+    ) -> Value {
+        use proxeny_core::v2::intro::{hash_intro_key_wrap, intro_action_signing_value};
+        let wrap_hash = wrap.map(|w| hash_intro_key_wrap(w).unwrap());
+        let msg =
+            intro_action_signing_value(&self.g.deployment_id, role, action, &self.row, wrap_hash)
+                .unwrap();
+        let mut body = json!({
+            "hid": self.row.hid,
+            "role": role.label(),
+            "signature": sign_value(&key(seed), &msg),
+        });
+        if let Some(w) = wrap {
+            body["key_wrap"] = json!(hex::encode(w));
+        }
+        let path = format!("epochs/{}/intros/{}", epoch().get(), action.label());
+        self.app.post(&path, &body, &[TOKEN], status)
+    }
+}
+
 #[test]
-fn intro_escrow_http_releases_simultaneously_and_erases_on_ack() {
+fn intro_escrow_http_requires_key_wraps_releases_simultaneously_and_deletes_row_on_double_ack() {
     use proxeny_core::v2::intro::{
-        IntroAction, IntroRole, MIN_INTRO_CIPHERTEXT_BYTES, derive_intro_hid,
-        hash_intro_ciphertext, intro_action_signing_value,
+        INTRO_KEY_WRAP_BYTES, IntroAction, IntroRole, MIN_INTRO_CIPHERTEXT_BYTES, derive_intro_hid,
+        hash_intro_ciphertext,
     };
     static TIME: AtomicU64 = AtomicU64::new(120);
     let dir = Dir::new();
@@ -468,88 +549,86 @@ fn intro_escrow_http_releases_simultaneously_and_erases_on_ack() {
     let _claim = enroll_primary(&app, &dir, &g, &TIME);
     let (req_seed, resp_seed, keys) = ordered_intro_seeds();
     let hid = derive_intro_hid(&g.deployment_id, epoch(), keys).unwrap();
-    let ep_path = format!("epochs/{}/intros", epoch().get());
 
     let ct_req = vec![0xab; MIN_INTRO_CIPHERTEXT_BYTES + 32];
     let ct_resp = vec![0xcd; MIN_INTRO_CIPHERTEXT_BYTES + 32];
+    let wrap_req = vec![0x11; INTRO_KEY_WRAP_BYTES];
+    let wrap_resp = vec![0x22; INTRO_KEY_WRAP_BYTES];
     let hash_req = hash_intro_ciphertext(&ct_req).unwrap();
     let hash_resp = hash_intro_ciphertext(&ct_resp).unwrap();
-    dir.db(&g.deployment_id)
-        .execute(
-            "INSERT INTO v2_intros(epoch,hid,req_pk,resp_pk,req_pkg_hash,resp_pkg_hash,req_ciphertext,resp_ciphertext,created_at)
-             VALUES(?,?,?,?,?,?,?,?,120)",
-            rusqlite::params![
-                epoch().get(),
-                hid.to_hex(),
-                keys[0].to_hex(),
-                keys[1].to_hex(),
-                hash_req.to_hex(),
-                hash_resp.to_hex(),
-                &ct_req,
-                &ct_resp,
-            ],
-        )
-        .unwrap();
-
-    let row = intro_record_for_signing(hid, keys, Some(hash_req), Some(hash_resp));
-    let sign_act = |role, action, seed| {
-        let msg = intro_action_signing_value(&g.deployment_id, role, action, &row).unwrap();
-        sign_value(&key(seed), &msg)
+    seed_intro_row(
+        &dir,
+        &g,
+        hid,
+        keys,
+        Some((hash_req, &ct_req)),
+        Some((hash_resp, &ct_resp)),
+    );
+    let actor = IntroTestActor {
+        app: &app,
+        g: &g,
+        row: intro_record_for_signing(hid, keys, Some(hash_req), Some(hash_resp)),
     };
 
-    let half = app.post(
-        &format!("{ep_path}/accept"),
-        &json!({"hid": hid, "role": "requester", "signature": sign_act(IntroRole::Requester, IntroAction::Accept, req_seed)}),
-        &[TOKEN],
+    assert_eq!(
+        app.post(
+            &format!("epochs/{}/intros/accept", epoch().get()),
+            &json!({"hid": hid, "role": "requester", "signature": hex::encode([0u8; 64])}),
+            &[TOKEN],
+            400
+        )["error"],
+        "Missing introduction key wrap"
+    );
+    let half = actor.send(
+        IntroAction::Accept,
+        IntroRole::Requester,
+        req_seed,
+        Some(&wrap_req),
         200,
     );
     assert_eq!(half["committed"], false);
-    assert!(half["req_ciphertext"].is_null());
-    assert!(half["resp_ciphertext"].is_null());
+    assert!(half["req_ciphertext"].is_null() && half["req_key_wrap"].is_null());
     assert_eq!(
-        app.post(
-            &format!("{ep_path}/ack"),
-            &json!({"hid": hid, "role": "requester", "signature": sign_act(IntroRole::Requester, IntroAction::Ack, req_seed)}),
-            &[TOKEN],
-            409
-        )["error"],
+        actor.send(IntroAction::Ack, IntroRole::Requester, req_seed, None, 409)["error"],
         "Both parties must accept first"
     );
 
-    let committed = app.post(
-        &format!("{ep_path}/accept"),
-        &json!({"hid": hid, "role": "responder", "signature": sign_act(IntroRole::Responder, IntroAction::Accept, resp_seed)}),
-        &[TOKEN],
+    let committed = actor.send(
+        IntroAction::Accept,
+        IntroRole::Responder,
+        resp_seed,
+        Some(&wrap_resp),
         200,
     );
     assert_eq!(committed["committed"], true);
     assert_eq!(committed["req_ciphertext"], hex::encode(&ct_req));
     assert_eq!(committed["resp_ciphertext"], hex::encode(&ct_resp));
+    assert_eq!(committed["req_key_wrap"], hex::encode(&wrap_req));
+    assert_eq!(committed["resp_key_wrap"], hex::encode(&wrap_resp));
     assert_eq!(
-        app.post(
-            &format!("{ep_path}/cancel"),
-            &json!({"hid": hid, "role": "requester", "signature": sign_act(IntroRole::Requester, IntroAction::Cancel, req_seed)}),
-            &[TOKEN],
+        actor.send(
+            IntroAction::Cancel,
+            IntroRole::Requester,
+            req_seed,
+            None,
             409
         )["error"],
         "Cannot cancel a committed introduction"
     );
 
-    let after_req = app.post(
-        &format!("{ep_path}/ack"),
-        &json!({"hid": hid, "role": "requester", "signature": sign_act(IntroRole::Requester, IntroAction::Ack, req_seed)}),
-        &[TOKEN],
-        200,
-    );
+    let after_req = actor.send(IntroAction::Ack, IntroRole::Requester, req_seed, None, 200);
     assert_eq!(after_req["req_ciphertext"], hex::encode(&ct_req));
-    assert!(after_req["resp_ciphertext"].is_null());
+    assert!(after_req["resp_ciphertext"].is_null() && after_req["resp_key_wrap"].is_null());
 
-    let after_both = app.post(
-        &format!("{ep_path}/ack"),
-        &json!({"hid": hid, "role": "responder", "signature": sign_act(IntroRole::Responder, IntroAction::Ack, resp_seed)}),
-        &[TOKEN],
-        200,
-    );
-    assert!(after_both["req_ciphertext"].is_null());
-    assert!(after_both["resp_ciphertext"].is_null());
+    let after_both = actor.send(IntroAction::Ack, IntroRole::Responder, resp_seed, None, 200);
+    assert_eq!(after_both["exists"], false);
+    let remaining: i64 = dir
+        .db(&g.deployment_id)
+        .query_row(
+            "SELECT COUNT(*) FROM v2_intros WHERE epoch=? AND hid=?",
+            rusqlite::params![epoch().get(), hid.to_hex()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
 }

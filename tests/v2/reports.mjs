@@ -13,6 +13,7 @@ import {
   openAndVerifyIntroContact,
   resolveIntroRoleAndKeys,
   sealIntroContact,
+  wrapIntroDepositKey,
 } from '../../pwa/v2/intro.mjs';
 import {
   buildVerifiedTargetsIndex,
@@ -97,7 +98,6 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   const roleInfo = resolveIntroRoleAndKeys({ viewerPkHex: reporter.pkHex, peerPkHex: offender.pkHex });
   const hid = deriveIntroHid({ deploymentId: DEPLOYMENT, epoch: 1n, reqPkHex: roleInfo.reqPkHex, respPkHex: roleInfo.respPkHex });
   const sealedFake = await sealIntroContact({
-    recipientKemPub: reporter.epochKem.publicKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
     hid,
@@ -105,8 +105,17 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
     contact: { name: 'Fake Name', contact: 'lol-gotcha@invalid', note: 'troll' },
     personaSeed: offender.personaSeed,
   });
+  const wrappedFake = await wrapIntroDepositKey({
+    depositKey: sealedFake.depositKey,
+    recipientKemPub: reporter.epochKem.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid,
+    role: roleInfo.peerRole,
+  });
   const openedFake = await openAndVerifyIntroContact({
     ciphertextHex: bytesToHex(sealedFake.ciphertext),
+    keyWrapHex: bytesToHex(wrappedFake.keyWrap),
     expectedPackageHash: sealedFake.packageHash,
     recipientSecretKey: reporter.epochKem.secretKey,
     senderPkHex: offender.pkHex,
@@ -344,7 +353,6 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
     respPkHex: throwawayRole.respPkHex,
   });
   const throwawaySealed = await sealIntroContact({
-    recipientKemPub: reporter.epochKem.publicKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
     hid: throwawayHid,
@@ -352,8 +360,17 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
     contact: { name: 'Fabricated Victim', contact: 'framed@example.com', note: 'fake threat' },
     personaSeed: throwaway.personaSeed,
   });
+  const throwawayWrapped = await wrapIntroDepositKey({
+    depositKey: throwawaySealed.depositKey,
+    recipientKemPub: reporter.epochKem.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: throwawayHid,
+    role: throwawayRole.peerRole,
+  });
   const throwawayOpened = await openAndVerifyIntroContact({
     ciphertextHex: bytesToHex(throwawaySealed.ciphertext),
+    keyWrapHex: bytesToHex(throwawayWrapped.keyWrap),
     expectedPackageHash: throwawaySealed.packageHash,
     recipientSecretKey: reporter.epochKem.secretKey,
     senderPkHex: throwaway.pkHex,

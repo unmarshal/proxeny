@@ -11,9 +11,9 @@ import {
   depositIntro,
   directAdmit,
   fetchDirectAdmit,
-  fetchIntroStatus,
   fetchWrapForClaim,
   joinEpoch,
+  listIntros,
   openEpoch,
   postContent,
   publishPersonaName,
@@ -1709,9 +1709,9 @@ export async function bootV2Session({
       return withStateLease(liveState => votePoll({ transport, state: liveState, artifacts: proverArtifacts, ...options }));
     },
 
-    fetchIntroStatus(options) {
+    listIntros(options) {
       requireReady();
-      return withStateLease(liveState => fetchIntroStatus({ transport, state: liveState, ...options }));
+      return withStateLease(liveState => listIntros({ transport, state: liveState, ...options }));
     },
 
     depositIntro(options) {

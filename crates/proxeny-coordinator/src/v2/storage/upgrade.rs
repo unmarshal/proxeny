@@ -41,8 +41,14 @@ pub(in crate::v2) fn upgrade(db: &Connection) -> Result<SchemaUpgrade> {
             )?;
         }
         relax_poll_author(db)?;
-        // Ensure newer additive v2 tables (e.g. v2_intros) exist on existing databases.
+        // Ensure newer additive v2 tables & columns (e.g. v2_intros key wraps) exist on existing databases.
         db.execute_batch(SCHEMA)?;
+        if !has_column(db, "v2_intros", "req_key_wrap")? {
+            db.execute_batch(
+                "ALTER TABLE v2_intros ADD COLUMN req_key_wrap BLOB;
+                 ALTER TABLE v2_intros ADD COLUMN resp_key_wrap BLOB;",
+            )?;
+        }
         return Ok(SchemaUpgrade::Current);
     }
 

@@ -117,7 +117,7 @@ export function createDirectTransport({ baseUrl, deploymentId, fetchImpl = globa
     readContent: (e, kind, page, cred) => get(at(e, 'content/' + contentKind(kind) + '?page=' + integer(page)), 'bytes', cred),
     postContent: (kind, body, cred) => post('content/' + contentKind(kind), body, cred),
     votePoll: (body, cred) => post('content/polls/vote', body, cred),
-    fetchIntroStatus: (e, hid, cred) => get(at(e, 'intros/' + hex(hid, 32)), 'json', cred),
+    listIntros: (e, body, cred) => post(at(e, 'intros/list'), body, cred),
     depositIntro: (e, body, cred) => post(at(e, 'intros/deposit'), body, cred),
     acceptIntro: (e, body, cred) => post(at(e, 'intros/accept'), body, cred),
     ackIntro: (e, body, cred) => post(at(e, 'intros/ack'), body, cred),
