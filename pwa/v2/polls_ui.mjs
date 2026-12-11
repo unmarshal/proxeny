@@ -364,7 +364,7 @@ export function mountPollsController({
           pendingConfirm = {
             key: `poll:${poll.pollId}`,
             title: 'Hide poll',
-            does: 'Hides this poll from members via a signed moderation leaf.',
+            does: 'Hides this poll from all members. Moderators can restore it later.',
             confirmLabel: 'Hide poll',
             tone: ConfirmTone.Danger,
             run: () => runBusy('Hiding poll…', () => toggleHidePoll(poll.pollId, true)),
@@ -492,7 +492,7 @@ export function mountPollsController({
       : [el('p', { className: 'hint', textContent: loading ? 'Loading polls…' : 'No polls in this term yet.' })];
 
     const listCard = el('section', { className: 'card' }, [
-      el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Active polls' })]),
+      el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Community polls' })]),
       el('div', { className: 'panel-body' }, [
         el('div', { className: 'feed' }, pollNodes),
       ]),

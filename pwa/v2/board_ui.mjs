@@ -539,8 +539,8 @@ export function mountBoardController({
               key: `global`,
               title: targetServerMuted ? `Server unmute ${label}` : `Server mute ${label}`,
               does: targetServerMuted
-                ? `Publishes a signed UnmutePersona leaf for ${label}.`
-                : `Publishes a signed MutePersona leaf for ${label} visible to all members.`,
+                ? `Restores ${label}’s ability to post and send messages.`
+                : `Mutes ${label} across the community. They can still read, but cannot post or message until unmuted.`,
               confirmLabel: targetServerMuted ? 'Confirm unmute' : 'Confirm server mute',
               tone: targetServerMuted ? ConfirmTone.Normal : ConfirmTone.Danger,
               run: () => runBusy(
@@ -567,8 +567,8 @@ export function mountBoardController({
             pendingConfirm = {
               key: `global`,
               title: `Ban ${label}`,
-              does: `Publishes a cryptographic BanHandleTag leaf for ${label}. They will be excluded from the next term’s roll and receive zero future community keys.`,
-              finalNote: 'Reversing a ban requires an administrator quorum RevokeBan governance action.',
+              does: `Bans ${label} from the community. They become read-only for the rest of this term and will be excluded from future terms.`,
+              finalNote: 'Only community administrators can reverse a ban later.',
               confirmLabel: `Ban ${label}`,
               tone: ConfirmTone.Danger,
               run: () => runBusy(
@@ -896,7 +896,7 @@ export function mountBoardController({
             pendingConfirm = {
               key: `comment:${comment.objectId}`,
               title: 'Hide reply',
-              does: 'Hides this reply from the board for all members via a signed moderation leaf.',
+              does: 'Hides this reply from all members. Moderators can restore it later.',
               confirmLabel: 'Hide reply',
               tone: ConfirmTone.Danger,
               run: () => runBusy('Hiding reply…', () => toggleModerationHide({
@@ -1136,7 +1136,7 @@ export function mountBoardController({
             pendingConfirm = {
               key: `post:${post.objectId}`,
               title: 'Hide post',
-              does: 'Hides this post from the board for all members via a signed moderation leaf.',
+              does: 'Hides this post from all members. Moderators can restore it later.',
               confirmLabel: 'Hide post',
               tone: ConfirmTone.Danger,
               run: () => runBusy('Hiding post…', () => toggleModerationHide({

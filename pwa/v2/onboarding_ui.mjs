@@ -27,7 +27,9 @@ import {
   checkHandleAvailability,
   deriveOnboardingView,
   HandleAvailability,
+  isRetryablePeerWrapBatchError,
   OnboardingStep,
+  resolveClaimRolloverMode,
 } from './onboarding.mjs';
 import {
   classifyPasskeyFailure,
@@ -528,8 +530,11 @@ export function mountOnboardingController({
         });
         return { wrappedCount: claimSeqs.length, reason: 'uploaded' };
       } catch (err) {
-        if (err?.status === 409 && usedSlots.size < 16) {
-          continue;
+        if (isRetryablePeerWrapBatchError(err)) {
+          if (usedSlots.size < 16) {
+            continue;
+          }
+          return { wrappedCount: 0, reason: 'slots_exhausted' };
         }
         throw err;
       }
@@ -647,7 +652,7 @@ export function mountOnboardingController({
     const modStatusLabel = modStatus.isActive
       ? 'Active moderator'
       : (modStatus.isAccepted
-        ? 'Eligible (ModAccept confirmed)'
+        ? 'Eligible to moderate'
         : (modAcceptPending ? 'Confirming (~15s)…' : 'Not registered'));
 
     const unlockPolicy = resolveAllowedUnlockMethods(config?.unlockMethods);
@@ -721,7 +726,7 @@ export function mountOnboardingController({
                   className: 'secondary compact',
                   disabled,
                   textContent: 'Register as eligible moderator',
-                  onClick: () => void runBusy('Publishing hybrid ModAccept binding…', async () => {
+                  onClick: () => void runBusy('Registering moderator eligibility…', async () => {
                     const entropy = hexToBytes(vaultRecord.entropyHex);
                     const modKeys = deriveModeratorSigningKeypairs(entropy, config.deploymentId);
                     await runtime.session.submitModAccept({
@@ -736,9 +741,9 @@ export function mountOnboardingController({
                     });
                     if (freshModStatus.isAccepted || freshModStatus.isActive) {
                       pendingModAcceptPkHex = null;
-                      membershipMessage = 'Moderator eligibility published (ModAccept confirmed). An administrator can now appoint you.';
+                      membershipMessage = 'You are now registered as an eligible moderator. An administrator can appoint you.';
                     } else {
-                      membershipMessage = 'Moderator eligibility submitted. Confirming in the next checkpoint (~15s)…';
+                      membershipMessage = 'Moderator eligibility submitted. Confirming shortly (~15s)…';
                     }
                   }),
                 }),
@@ -747,7 +752,7 @@ export function mountOnboardingController({
                 ? el('p', {
                   id: 'mod-accept-pending-hint',
                   className: 'hint',
-                  textContent: 'Waiting for the next checkpoint (~15s) to confirm your ModAccept leaf…',
+                  textContent: 'Confirming your moderator eligibility (~15s)…',
                 })
                 : null),
           ]),
@@ -1010,7 +1015,7 @@ export function mountOnboardingController({
             className: 'secondary compact',
             disabled,
             textContent: 'Check now',
-            onClick: () => void runBusy('Verifying latest state log…', async () => {
+            onClick: () => void runBusy('Checking for updates…', async () => {
               await runtime.sync();
               await ensureResolvedHandles(runtime, { force: true });
             }),
@@ -1021,15 +1026,17 @@ export function mountOnboardingController({
               type: 'button',
               className: 'secondary compact',
               disabled,
-              textContent: 'Deliver key wraps to peers',
-              onClick: () => void runBusy('Checking unwrapped peers & proving membership…', async () => {
+              textContent: 'Deliver term key to new members',
+              onClick: () => void runBusy('Checking new members & preparing encrypted term key…', async () => {
                 const res = await deliverPeerWrapsForEpoch(runtime, view, vaultRecord);
                 if (res.wrappedCount > 0) {
-                  membershipMessage = `Delivered encrypted community key wraps to ${res.wrappedCount} peer${res.wrappedCount === 1 ? '' : 's'}.`;
+                  membershipMessage = `Delivered this term’s encrypted community key to ${res.wrappedCount} member${res.wrappedCount === 1 ? '' : 's'}.`;
                 } else if (res.reason === 'session_cap_reached') {
-                  membershipMessage = `Already delivered the maximum ${MAX_WRAPS_PER_OPEN} peer wraps for this session.`;
+                  membershipMessage = `Already delivered the maximum ${MAX_WRAPS_PER_OPEN} term keys for this session.`;
+                } else if (res.reason === 'slots_exhausted') {
+                  membershipMessage = 'All term-key delivery slots for this term have already been used.';
                 } else {
-                  membershipMessage = 'All active members in this term already have community key wraps.';
+                  membershipMessage = 'All active members in this term already have the community key.';
                 }
               }),
             })
@@ -1211,7 +1218,7 @@ export function mountOnboardingController({
       });
       if (currentModStatus.isAccepted || currentModStatus.isActive) {
         pendingModAcceptPkHex = null;
-        membershipMessage = 'Moderator eligibility published (ModAccept confirmed). An administrator can now appoint you.';
+        membershipMessage = 'You are now registered as an eligible moderator. An administrator can appoint you.';
       } else {
         modAcceptAwaitingCheckpoint = true;
       }
@@ -1930,7 +1937,7 @@ export function mountOnboardingController({
                   className: 'secondary compact',
                   disabled,
                   textContent: 'Check now',
-                  onClick: () => void runBusy('Checking latest state log…', () => runtime.sync()),
+                  onClick: () => void runBusy('Checking for updates…', () => runtime.sync()),
                 }),
               ]),
             ]),
@@ -2217,7 +2224,7 @@ export function mountOnboardingController({
                       className: 'ghost compact',
                       disabled,
                       textContent: 'Check status now',
-                      onClick: () => void runBusy('Checking state log…', () => runtime.sync()),
+                      onClick: () => void runBusy('Checking for updates…', () => runtime.sync()),
                     }),
                   ]),
                 ]),
@@ -2355,7 +2362,8 @@ export function mountOnboardingController({
 
       case OnboardingStep.ClaimRolloverPersona: {
         const initialEp = BigInt(config?.genesis?.initial_epoch ?? 1);
-        const canRotateHandle = BigInt(view.targetEpoch) > initialEp && Boolean(view.standing?.hasPublishedName);
+        const isInitialEpoch = BigInt(view.targetEpoch) === initialEp;
+        const canRotateHandle = !isInitialEpoch && Boolean(view.standing?.hasPublishedName);
         const activeHandleLabel = view.verifiedHandle?.handle
           ? `@${view.verifiedHandle.handle}`
           : (view.handle ? `@${view.handle}` : 'your current handle');
@@ -2420,12 +2428,17 @@ export function mountOnboardingController({
           if (override) {
             runtime?.setLeaseRenewalPaused?.(false);
           }
+          const modeOverride = resolveClaimRolloverMode({
+            targetEpoch: view.targetEpoch,
+            initialEpoch: initialEp,
+            emergencyOverride: override,
+          });
           await session.claimPersona({
             epoch: BigInt(view.targetEpoch),
             slot: 0,
             entropy,
             personaSeed,
-            ...(override ? { modeOverride: RolloverMode.EmergencyZeroLead } : {}),
+            ...(modeOverride ? { modeOverride } : {}),
           });
           if (choice === RolloverHandleChoice.RotateFresh) {
             draftHandle = '';
@@ -2502,7 +2515,7 @@ export function mountOnboardingController({
           el('div', { className: 'panel-head' }, [el('h3', { textContent: `Term ${view.targetEpoch} pass` })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch} rollover` }),
+              el('span', { className: 'eyebrow', textContent: isInitialEpoch ? `Term ${view.targetEpoch}` : `Term ${view.targetEpoch} rollover` }),
               el('h2', { textContent: `Claim your Term ${view.targetEpoch} pass` }),
               el('p', {
                 className: 'hint',
@@ -2535,10 +2548,10 @@ export function mountOnboardingController({
               el('h2', { textContent: 'Pass verified — waiting for community key' }),
               el('p', {
                 className: 'hint',
-                textContent: `Your Term ${view.targetEpoch} pass is on the roll. Checking wrap batches every few seconds for an administrator or peer to deliver this term’s encrypted community key…`,
+                textContent: `Your Term ${view.targetEpoch} pass is confirmed. Checking every few seconds for an administrator or member to deliver this term’s encrypted community key…`,
               }),
             ]),
-            buildStatusRow('Checking wrap batches for your community key…'),
+            buildStatusRow('Waiting for this term’s encrypted community key…'),
             el('div', { className: 'actions' }, [
               el('button', {
                 id: 'btn-fetch-board-key',
@@ -2546,10 +2559,10 @@ export function mountOnboardingController({
                 className: 'secondary compact',
                 disabled,
                 textContent: 'Check now',
-                onClick: () => void runBusy('Checking wrap batches for your community key…', async () => {
+                onClick: () => void runBusy('Checking for this term’s community key…', async () => {
                   const found = await tryRecoverBoardKeyFromWrap(runtime, view, vaultRecord);
                   if (!found) {
-                    throw new Error('No key wrap uploaded for your claim yet. Try again shortly.');
+                    throw new Error('This term’s community key hasn’t been delivered for your pass yet. Try again shortly.');
                   }
                 }),
               }),
@@ -2604,7 +2617,7 @@ export function mountOnboardingController({
                 className: 'secondary',
                 disabled,
                 textContent: 'Check status',
-                onClick: () => void runBusy('Checking state log…', () => runtime.sync()),
+                onClick: () => void runBusy('Checking for updates…', () => runtime.sync()),
               }),
               pc.retriesRemaining > 0
                 ? el('button', {
@@ -2939,7 +2952,7 @@ export function mountOnboardingController({
               el('h2', { textContent: 'Membership verified — waiting for community key' }),
               el('p', {
                 className: 'hint',
-                textContent: 'Your 12-word phrase verified your standing on the roll. Waiting for an administrator or peer key wrap to decrypt handles and boards on this device.',
+                textContent: 'Your 12-word phrase verified your standing on the roll. Waiting for an administrator or member to deliver this term’s encrypted community key so this device can decrypt handles and boards.',
               }),
             ]),
             el('div', { className: 'actions' }, [
@@ -2949,10 +2962,10 @@ export function mountOnboardingController({
                 className: 'compact',
                 disabled,
                 textContent: 'Check for community key',
-                onClick: () => void runBusy('Checking wrap batches for your community key…', async () => {
+                onClick: () => void runBusy('Checking for this term’s community key…', async () => {
                   const found = await tryRecoverBoardKeyFromWrap(runtime, view, vaultRecord);
                   if (!found) {
-                    throw new Error('No key wrap uploaded for your claim yet. Try again shortly.');
+                    throw new Error('This term’s community key hasn’t been delivered for your pass yet. Try again shortly.');
                   }
                 }),
               }),
@@ -2962,7 +2975,7 @@ export function mountOnboardingController({
                 className: 'secondary compact',
                 disabled,
                 textContent: 'Check now',
-                onClick: () => void runBusy('Checking state log…', () => runtime.sync()),
+                onClick: () => void runBusy('Checking for updates…', () => runtime.sync()),
               }),
             ]),
           ]),

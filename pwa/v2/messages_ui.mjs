@@ -388,7 +388,7 @@ export function mountMessagesController({
           className: 'compact',
           disabled: writeDisabled,
           textContent: 'Seal & deposit into escrow',
-          onClick: () => void runBusy('Encrypting contact (X-Wing) & depositing into escrow…', async () => {
+          onClick: () => void runBusy('Encrypting & sealing your contact details in escrow…', async () => {
             const ep = BigInt(ctx.targetEpoch);
             const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
             const { ciphertext } = await sealIntroContact({
@@ -470,7 +470,7 @@ export function mountMessagesController({
           actions,
           el('p', {
             className: 'hint',
-            textContent: `Sealed with post-quantum X-Wing directly to ${peerLabel}. Held in server escrow until both of you confirm release — neither party can peek early.`,
+            textContent: `End-to-end encrypted to ${peerLabel} and held in escrow until both of you confirm — neither person can see the other’s contact early.`,
           }),
         ]),
       );
@@ -697,8 +697,8 @@ export function mountMessagesController({
           el('p', {
             className: 'hint',
             textContent: view.ownAcked
-              ? `Ed25519 signature verified from ${peerLabel}. Saved in your encrypted vault; escrowed copy erased from server.`
-              : `Ed25519 signature verified from ${peerLabel}. Saved in your encrypted vault.`,
+              ? `Verified from ${peerLabel}. Saved privately on this device; temporary server copy erased.`
+              : `Verified from ${peerLabel}. Saved privately on this device.`,
           }),
           el('div', { className: 'actions' }, [
             el('button', {
@@ -1091,7 +1091,7 @@ export function mountMessagesController({
           type: 'button',
           disabled: disabled || activePeers.length === 0,
           textContent: 'Send encrypted message',
-          onClick: () => void runBusy('Encrypting direct message (X-Wing) & proving membership…', async () => {
+          onClick: () => void runBusy('Encrypting & sending direct message…', async () => {
             const peer = peerByPk.get(peerSelect.value);
             if (!peer) throw new Error('Choose a recipient @handle first.');
             await sendDm({ peer, op: DmOp.Message, body: msgInput.value, guard: dmGuard });
@@ -1107,7 +1107,7 @@ export function mountMessagesController({
         actionsRow,
         el('p', {
           className: 'hint audience',
-          textContent: 'Encrypted with post-quantum X-Wing KEM so only you and the recipient can read it.',
+          textContent: 'End-to-end encrypted so only you and the recipient can read it.',
         }),
       ]);
       const dmGuard = attachLinkGuard({
@@ -1275,7 +1275,7 @@ export function mountMessagesController({
         el('div', { className: 'chat-empty' }, [
           el('p', {
             className: 'hint',
-            textContent: 'Select a conversation on the left, or click "+ New message" to message another member.',
+            textContent: 'Select a conversation on the left, or click "+ New message" to start a private thread. Inside any thread, you can also exchange real contact details via double-opt-in escrow.',
           }),
         ]),
       ];
@@ -1290,7 +1290,7 @@ export function mountMessagesController({
       const header = el('div', { className: 'chat-header' }, [
         el('div', {}, [
           el('h3', { textContent: peerLabel }),
-          el('span', { className: 'muted', textContent: 'End-to-end encrypted (X-Wing)' }),
+          el('span', { className: 'muted', textContent: 'End-to-end encrypted' }),
         ]),
         el('div', { className: 'actions' }, [
           el('button', {

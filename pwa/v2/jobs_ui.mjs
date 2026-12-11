@@ -825,10 +825,10 @@ export function mountJobsController({
                       pendingConfirm = {
                         key: `unhide:${listing.objectId}`,
                         title: 'Restore hidden listing',
-                        does: 'Publishes a signed UnhideObject moderation leaf so this listing is visible to members again.',
+                        does: 'Restores this listing so all members can see it again.',
                         tone: ConfirmTone.Normal,
                         confirmLabel: 'Restore listing',
-                        run: () => runBusy('Submitting UnhideObject moderation leaf…', async () => {
+                        run: () => runBusy('Restoring listing…', async () => {
                           const modOpts = isAdmin
                             ? { admin: ctx.admin.actor }
                             : { moderator: ctx.moderator.actor };
@@ -973,10 +973,10 @@ export function mountJobsController({
                 pendingConfirm = {
                   key: `hide:${listing.objectId}`,
                   title: 'Hide listing for all members',
-                  does: `Publishes a signed HideObject moderation leaf for “${listing.title}”.`,
+                  does: `Hides “${listing.title}” from all members. Moderators can restore it later.`,
                   tone: ConfirmTone.Danger,
                   confirmLabel: 'Hide listing',
-                  run: () => runBusy('Submitting HideObject moderation leaf…', async () => {
+                  run: () => runBusy('Hiding listing…', async () => {
                     const modOpts = isAdmin
                       ? { admin: ctx.admin.actor }
                       : { moderator: ctx.moderator.actor };
@@ -1069,7 +1069,7 @@ export function mountJobsController({
                   resume: revealResume.value,
                 });
               }
-              void runBusy('Encrypting private reply (X-Wing)…', async () => {
+              void runBusy('Encrypting & sending private reply…', async () => {
                 await publishJobReply({
                   listing,
                   body: replyBody.value,
@@ -1080,7 +1080,7 @@ export function mountJobsController({
               });
             },
           }, [
-            el('label', {}, ['Private reply (X-Wing E2E encrypted)', replyBody]),
+            el('label', {}, ['Private reply (end-to-end encrypted)', replyBody]),
             el('details', {}, [
               el('summary', { textContent: 'Optionally share contact / background packet' }),
               el('div', { className: 'stack details-body' }, [

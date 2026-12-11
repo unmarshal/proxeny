@@ -10,9 +10,17 @@ import {
   detectMemberStanding,
   findOwnedHandle,
   HandleAvailability,
+  isRetryablePeerWrapBatchError,
   OnboardingStep,
+  resolveClaimRolloverMode,
 } from '../../pwa/v2/onboarding.mjs';
-import { ClaimSlotStatus, emptyRolloverProgress, JoinStatus, MAX_PENDING_CLAIM_RETRIES } from '../../pwa/v2/rollover.mjs';
+import {
+  ClaimSlotStatus,
+  emptyRolloverProgress,
+  JoinStatus,
+  MAX_PENDING_CLAIM_RETRIES,
+  RolloverMode,
+} from '../../pwa/v2/rollover.mjs';
 import { createMemoryBlobCache, wrapTransportWithBlobCache } from '../../pwa/v2/blob_cache.mjs';
 import {
   classifyPasskeyFailure,
@@ -847,4 +855,36 @@ test('passkey PRF wrap, PBKDF2-600k passphrase wrap, protected vault lock/fencin
   assert.equal(detectInAppBrowser({ userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605 Safari/604.1' }), InAppBrowserKind.None);
   assert.equal(classifyPasskeyFailure({ errorName: 'NotAllowedError' }).kind, PasskeyFailureKind.Cancelled);
   assert.match(generateRandomHandle(), /^[a-z]+-[a-z]+-\d{2}$/u);
+});
+
+test('onboarding helpers: Term 1 claim mode bypasses rollover separation & peer-wrap retries only repeated-nullifier errors', () => {
+  // Term 1 (initialEpoch) always uses Day1Onboarding so direct-admitted members without K_board can claim immediately.
+  assert.equal(
+    resolveClaimRolloverMode({ targetEpoch: '1', initialEpoch: 1n, emergencyOverride: false }),
+    RolloverMode.Day1Onboarding,
+  );
+  assert.equal(
+    resolveClaimRolloverMode({ targetEpoch: 5n, initialEpoch: 5n, emergencyOverride: false }),
+    RolloverMode.Day1Onboarding,
+  );
+  // Term 2+ fails closed (strict separation) unless emergencyOverride is explicitly requested.
+  assert.equal(
+    resolveClaimRolloverMode({ targetEpoch: '2', initialEpoch: 1n, emergencyOverride: false }),
+    undefined,
+  );
+  assert.equal(
+    resolveClaimRolloverMode({ targetEpoch: '2', initialEpoch: 1n, emergencyOverride: true }),
+    RolloverMode.EmergencyZeroLead,
+  );
+
+  // Peer wrap batch retries ONLY on 409 or 400 "Repeated wrap batch nullifier", never on unrelated errors.
+  assert.equal(isRetryablePeerWrapBatchError({ status: 409, message: 'Conflict' }), true);
+  assert.equal(
+    isRetryablePeerWrapBatchError({ status: 400, message: 'HTTP 400: Repeated wrap batch nullifier' }),
+    true,
+  );
+  assert.equal(isRetryablePeerWrapBatchError({ status: 400, message: 'Invalid proof' }), false);
+  assert.equal(isRetryablePeerWrapBatchError({ status: 401, message: 'Repeated wrap batch nullifier' }), false);
+  assert.equal(isRetryablePeerWrapBatchError({ status: 500, message: 'Internal error' }), false);
+  assert.equal(isRetryablePeerWrapBatchError(null), false);
 });

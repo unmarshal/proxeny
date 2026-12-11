@@ -324,7 +324,7 @@ export function mountAdminController({
           className: 'ghost compact',
           disabled,
           textContent: 'Refresh',
-          onClick: () => void runBusy('Syncing state log…', async () => {
+          onClick: () => void runBusy('Syncing community updates…', async () => {
             await ctx.runtime.sync();
             await onSynced();
           }),
@@ -433,8 +433,8 @@ export function mountAdminController({
             type: 'button',
             className: 'secondary compact',
             disabled: disabled || primaryClaims.length === 0,
-            textContent: `Upload board-key wraps (${primaryClaims.length})`,
-            onClick: () => void runBusy('Uploading encrypted board-key wraps…', async () => {
+            textContent: `Deliver term key to members (${primaryClaims.length})`,
+            onClick: () => void runBusy('Delivering this term’s encrypted community key…', async () => {
               const headCp = await ctx.session.getRawHeadCheckpoint();
               const claimSeqs = primaryClaims.map(c => BigInt(c.claimSeq));
               for (let i = 0; i < claimSeqs.length; i += 16) {
@@ -447,7 +447,7 @@ export function mountAdminController({
                   credential: makeReadToken(ctx),
                 });
               }
-              statusMessage = `Uploaded board-key wraps for ${claimSeqs.length} member claim(s).`;
+              statusMessage = `Delivered this term’s encrypted community key to ${claimSeqs.length} member${claimSeqs.length === 1 ? '' : 's'}.`;
             }),
           }),
           canSoloOpen && !isNextEpochPending
@@ -902,7 +902,7 @@ export function mountAdminController({
           } else if (c.isAcceptedMod && !canSoloOpen) {
             actionNode = el('span', { className: 'hint', textContent: `Requires ${thresholdM}-of-${totalAdmins} quorum` });
           } else {
-            actionNode = el('span', { className: 'hint', textContent: 'Needs ModAccept (Membership)' });
+            actionNode = el('span', { className: 'hint', textContent: 'Not opted in yet (Membership)' });
           }
         }
         return el('div', { className: 'field-row' }, [
@@ -1085,7 +1085,7 @@ export function mountAdminController({
                 render();
                 return;
               }
-              void runBusy('Submitting signed HideObject moderation leaf…', async () => {
+              void runBusy('Hiding item…', async () => {
                 await ctx.session.submitModeration({
                   action: {
                     kind: 'HideObject',

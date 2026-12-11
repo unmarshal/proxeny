@@ -1514,6 +1514,26 @@ test('walkthrough regressions: 60s-quantized same-minute edits/deletes, renderGu
   });
   assert.equal(readyUnwitnessed.telemetryNote, 'Unwitnessed (k = 0)');
   assert.equal(readyUnwitnessed.bannerText, '');
+  // Routine FirstTrustOrPinReset and SpecCheckFallback also stay out of #message on Ready
+  const readyRoutineDiagnostics = formatV2PostureStatus({
+    gate: SessionGate.Ready,
+    banners: [
+      { kind: UiBannerKind.WitnessUnwitnessedDisclosure, message: 'Unwitnessed static mode (k = 0)' },
+      { kind: UiBannerKind.FirstTrustOrPinReset, message: 'No stored checkpoint pin found on this device' },
+      { kind: UiBannerKind.SpecCheckFallback, message: 'Browser WebCrypto Ed25519 failed strict verification self-test' },
+    ],
+  });
+  assert.equal(readyRoutineDiagnostics.bannerText, '');
+  assert.ok(readyRoutineDiagnostics.telemetryNoteTitle.includes('No stored checkpoint pin'));
+  // Actionable warnings (like StorageNotPersistent) and Compromise alarms MUST still surface in bannerText
+  const readyStorageWarn = formatV2PostureStatus({
+    gate: SessionGate.Ready,
+    banners: [
+      { kind: UiBannerKind.FirstTrustOrPinReset, message: 'No stored checkpoint pin' },
+      { kind: UiBannerKind.StorageNotPersistent, message: 'Storage persistence denied' },
+    ],
+  });
+  assert.equal(readyStorageWarn.bannerText, 'Storage persistence denied');
   // Compromise alarms MUST still surface prominently in bannerText
   const alarmWithUnwitnessed = formatV2PostureStatus({
     gate: SessionGate.HaltedCompromise,

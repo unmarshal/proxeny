@@ -1,7 +1,7 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { deploymentHash, derivePersonaTag } from '../../sdk/v2/crypto.mjs';
 import { SessionGate } from './alarm.mjs';
-import { ClaimSlotStatus, JoinStatus, MAX_PENDING_CLAIM_RETRIES } from './rollover.mjs';
+import { ClaimSlotStatus, JoinStatus, MAX_PENDING_CLAIM_RETRIES, RolloverMode } from './rollover.mjs';
 import { deriveMemberIdentity } from './vault.mjs';
 
 export const HandleAvailability = Object.freeze({
@@ -11,6 +11,44 @@ export const HandleAvailability = Object.freeze({
   Invalid: 'invalid',
   Unknown: 'unknown',
 });
+
+/**
+ * Selects the session rollover mode for claiming a persona in `targetEpoch`.
+ * Term 1 (`targetEpoch === initialEpoch`) always runs in `Day1Onboarding` mode so
+ * direct-admitted or restored members who claim without holding `K_board` yet are
+ * never falsely blocked by cross-term rollover separation.
+ */
+export function resolveClaimRolloverMode({
+  targetEpoch,
+  initialEpoch = 1n,
+  emergencyOverride = false,
+}) {
+  if (BigInt(targetEpoch) === BigInt(initialEpoch)) {
+    return RolloverMode.Day1Onboarding;
+  }
+  if (emergencyOverride) {
+    return RolloverMode.EmergencyZeroLead;
+  }
+  return undefined;
+}
+
+/**
+ * Returns true only when a peer key-wrap batch upload failed because that
+ * random batch slot's nullifier was already spent (e.g. after locking and
+ * restoring on the same device), so the caller can safely pick another slot.
+ */
+export function isRetryablePeerWrapBatchError(err) {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  if (err.status === 409) {
+    return true;
+  }
+  if (err.status === 400 && /Repeated wrap batch nullifier/iu.test(String(err.message ?? ''))) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Pure, fail-closed handle availability check against the WASM-verified handle registry.

@@ -192,14 +192,23 @@ export function evaluateOriginProtocolStickiness({
   return OriginBootDecision.BootV2;
 }
 
+const QUIET_READY_BANNER_KINDS = new Set([
+  UiBannerKind.WitnessUnwitnessedDisclosure,
+  UiBannerKind.FirstTrustOrPinReset,
+  UiBannerKind.SpecCheckFallback,
+]);
+
 /** Pure posture-to-chrome projection for the PWA header badge, telemetry note, and notice banner. */
 export function formatV2PostureStatus(posture) {
   const banners = Array.isArray(posture?.banners) ? posture.banners : [];
   const unwitnessedBanner = banners.find(b => b?.kind === UiBannerKind.WitnessUnwitnessedDisclosure) ?? null;
+  const quietDiagnostics = banners
+    .filter(b => QUIET_READY_BANNER_KINDS.has(b?.kind) && typeof b?.message === 'string' && b.message)
+    .map(b => b.message);
   const topBanner = banners[0] ?? null;
-  const topActionableBanner = banners.find(b => b?.kind !== UiBannerKind.WitnessUnwitnessedDisclosure) ?? null;
+  const topActionableBanner = banners.find(b => !QUIET_READY_BANNER_KINDS.has(b?.kind)) ?? null;
   const telemetryNote = unwitnessedBanner ? 'Unwitnessed (k = 0)' : '';
-  const telemetryNoteTitle = unwitnessedBanner?.message ?? '';
+  const telemetryNoteTitle = quietDiagnostics.join(' · ');
 
   switch (posture?.gate) {
     case SessionGate.Parked:

@@ -181,11 +181,11 @@ export function buildInlineReportForm({
     hasSignedEvidence
       ? el('p', {
         className: 'hint',
-        textContent: 'Includes the peer’s Ed25519-signed contact packet so moderators can cryptographically verify what they sent. Encrypted end-to-end to Admins & active Moderators.',
+        textContent: 'Includes the peer’s signed contact packet so moderators can verify what they sent. End-to-end encrypted to administrators and active moderators.',
       })
       : el('p', {
         className: 'hint',
-        textContent: 'Encrypted end-to-end with post-quantum X-Wing so only community Admins and active Moderators can read it.',
+        textContent: 'End-to-end encrypted so only community administrators and active moderators can read it.',
       }),
     el('label', {}, ['Reason', reasonSelect]),
     el('label', {}, ['Details (optional)', noteInput]),
@@ -446,7 +446,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
             pendingConfirm = {
               key: `rep:${report.objectId}`,
               title: `Hide reported ${reportTargetKindLabel(report.targetKind).toLowerCase()}`,
-              does: `Publishes a signed HideObject leaf for ${authorLabel}’s ${reportTargetKindLabel(report.targetKind).toLowerCase()} and marks this report resolved.`,
+              does: `Hides ${authorLabel}’s ${reportTargetKindLabel(report.targetKind).toLowerCase()} from all members and marks this report resolved.`,
               confirmLabel: 'Hide & resolve',
               tone: ConfirmTone.Danger,
               run: () => runBusy('Hiding reported item & resolving…', async () => {
@@ -487,7 +487,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
             pendingConfirm = {
               key: `rep:${report.objectId}`,
               title: `Server mute ${authorLabel}`,
-              does: `Publishes a signed MutePersona leaf blocking ${authorLabel} from posting until unmuted, and marks this report resolved.`,
+              does: `Mutes ${authorLabel} across the community until unmuted, and marks this report resolved.`,
               confirmLabel: `Mute ${authorLabel}`,
               tone: ConfirmTone.Danger,
               run: () => runBusy(`Server muting ${authorLabel}…`, async () => {
@@ -526,7 +526,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
             pendingConfirm = {
               key: `rep:${report.objectId}`,
               title: `Ban ${authorLabel} from community`,
-              does: `Publishes a signed BanHandleTag moderation leaf suspending ${authorLabel} and blocking future term enrollments, then marks this report resolved.`,
+              does: `Bans ${authorLabel} from the community (read-only for this term and excluded from future terms), then marks this report resolved.`,
               finalNote: 'Only an administrator can later reverse a ban.',
               confirmLabel: `Ban ${authorLabel}`,
               tone: ConfirmTone.Danger,
