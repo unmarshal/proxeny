@@ -215,11 +215,16 @@ test('ModAccept, SetModeratorRoster, and bound_moderator signing enforce fail-cl
   const { bytesToHex } = await import('@noble/hashes/utils.js');
   const { e } = await import('./fixtures.mjs');
 
-  const modEntropy = fill(16, 41);
   const personaSeed = fill(32, 42);
+  const rotatedPersonaSeed = fill(32, 43);
   const personaPkHex = bytesToHex(ed25519.getPublicKey(personaSeed)).toLowerCase();
   const personaHashHex = sdk.digest(ed25519.getPublicKey(personaSeed));
-  const modKeys = deriveModeratorSigningKeypairs(modEntropy, d);
+  const modKeys = deriveModeratorSigningKeypairs(personaSeed, d);
+  const rotatedModKeys = deriveModeratorSigningKeypairs(rotatedPersonaSeed, d);
+  // Rotating to a fresh personaSeed MUST derive a fresh unlinkable moderator signing keypair.
+  assert.notEqual(modKeys.ed25519PkHex, rotatedModKeys.ed25519PkHex);
+  assert.notEqual(modKeys.mldsa65PkHex, rotatedModKeys.mldsa65PkHex);
+  assert.throws(() => deriveModeratorSigningKeypairs(fill(16, 41), d), /32-byte personaSeed/u);
 
   // 1. submitModAccept produces verifiable Ed25519 persona_sig + hybrid moderator signature.
   let modAcceptBody = null;

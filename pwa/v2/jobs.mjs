@@ -9,7 +9,7 @@ import { deriveHkdf } from '../../sdk/v2/crypto.mjs';
 import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { decodeBase64, encodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
-import { deriveBoardContentKey, XWING_CIPHERTEXT_BYTES, XWING_PUBKEY_BYTES } from './board.mjs';
+import { AuthorModerationPolicy, deriveBoardContentKey, XWING_CIPHERTEXT_BYTES, XWING_PUBKEY_BYTES } from './board.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
 import { isModeratedAuthor } from './unread.mjs';
 
@@ -493,6 +493,7 @@ export async function openAndVerifyJobListing({
   epoch,
   protocolState,
   resolvedHandles = null,
+  authorModerationPolicy = AuthorModerationPolicy.DropModerated,
   subtle = globalThis.crypto?.subtle,
 }) {
   if (!rawItem || typeof rawItem !== 'object') {
@@ -624,7 +625,10 @@ export async function openAndVerifyJobListing({
   }
 
   const authorPkHex = claim.pk.toLowerCase();
-  if (isModeratedAuthor({ protocolState, personaPkHex: authorPkHex })) {
+  if (
+    authorModerationPolicy !== AuthorModerationPolicy.IncludeForStewardAudit
+    && isModeratedAuthor({ protocolState, personaPkHex: authorPkHex })
+  ) {
     return { ok: false, reason: JobsRejectReason.AuthorModerated };
   }
   const sigPreimage = jobAuthorSigPreimage({

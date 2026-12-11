@@ -706,6 +706,23 @@ impl V2ProtocolState {
         muted
     }
 
+    #[must_use]
+    pub fn is_muted_persona_hash(&self, target_hash: &Sha256Digest) -> bool {
+        let mut muted = false;
+        for payload in self.moderation_log.values() {
+            match payload {
+                ModerationPayload::MutePersona {
+                    target_persona_pk, ..
+                } if pk_hash(target_persona_pk) == *target_hash => muted = true,
+                ModerationPayload::UnmutePersona {
+                    target_persona_pk, ..
+                } if pk_hash(target_persona_pk) == *target_hash => muted = false,
+                _ => {}
+            }
+        }
+        muted
+    }
+
     /// # Errors
     /// Rejects an unknown epoch.
     pub fn current_r_root(&self, epoch: Epoch) -> Result<Bn254Scalar, Rejection> {
@@ -2143,6 +2160,9 @@ impl V2ProtocolState {
                 if !self.live_primary(bound.bound_persona_pk_hash) {
                     return Err(Rejection::bad("Missing live moderator claim"));
                 }
+                if self.is_muted_persona_hash(&bound.bound_persona_pk_hash) {
+                    return Err(Rejection::bad("Moderator persona muted"));
+                }
                 sig.verify(&bound.key, &value)?;
                 pk
             }
@@ -2172,6 +2192,23 @@ impl V2ProtocolState {
                     .ed25519
             }
         })
+    }
+
+    const fn require_quorum_for_bound_mod(
+        &self,
+        auth: ModerationAuthorization<'_>,
+        message: &'static str,
+    ) -> Result<(), Rejection> {
+        use ModerationAuthorization as A;
+        let authorized = match auth {
+            A::Quorum { .. } => true,
+            A::Admin(_) => self.admin_set.threshold_m() == 1,
+            A::Moderator(..) => false,
+        };
+        if !authorized {
+            return Err(Rejection::bad(message));
+        }
+        Ok(())
     }
 
     fn moderate(
@@ -2225,15 +2262,10 @@ impl V2ProtocolState {
                     .active_mods
                     .values()
                     .find(|m| m.bound_persona_pk_hash == *target_persona_pk_hash);
-                if bound.is_some() || self.accepted_mods.contains_key(target_persona_pk_hash) {
-                    let authorized = match auth {
-                        A::Quorum { .. } => true,
-                        A::Admin(_) => self.admin_set.threshold_m() == 1,
-                        A::Moderator(..) => false,
-                    };
-                    if !authorized {
-                        return Err(Rejection::bad("Bound moderator ban requires quorum"));
-                    }
+                // Only Admin-appointed active moderators require quorum to ban; self-registered
+                // ModAccept entries MUST NOT grant ban immunity against community moderators.
+                if bound.is_some() {
+                    self.require_quorum_for_bound_mod(auth, "Bound moderator ban requires quorum")?;
                 }
                 if let Some(pk) = bound.map(|m| m.key.ed25519) {
                     self.active_mods.remove(&pk);
@@ -2258,6 +2290,17 @@ impl V2ProtocolState {
                     .ok_or(Rejection::bad("Unknown mute target"))?;
                 if claim.persona_pk != *target_persona_pk {
                     return Err(Rejection::bad("Mute target mismatch"));
+                }
+                let target_hash = pk_hash(target_persona_pk);
+                let target_is_active_mod = self
+                    .active_mods
+                    .values()
+                    .any(|m| m.bound_persona_pk_hash == target_hash);
+                if target_is_active_mod {
+                    self.require_quorum_for_bound_mod(
+                        auth,
+                        "Bound moderator mute requires quorum",
+                    )?;
                 }
             }
             P::SetHandleBadge {

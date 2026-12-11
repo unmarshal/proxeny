@@ -5,6 +5,7 @@ import {
   deriveReadToken,
 } from '../../sdk/v2/crypto.mjs';
 import {
+  AuthorModerationPolicy,
   BoardContentKind,
   openAndVerifyBoardItem,
   projectBoardThreads,
@@ -111,6 +112,7 @@ export async function submitAbuseReport({
   const recipients = collectStewardRecipients({
     protocolState: ctx.protocolState,
     targetEpoch: ep,
+    excludePersonaPkHex: targetAuthorPkHex,
   });
   if (recipients.length === 0) {
     throw new Error('No administrator or moderator encryption keys are available to receive this report.');
@@ -186,7 +188,7 @@ export function buildInlineReportForm({
     ? el('input', { id: 'report-anon-checkbox', type: 'checkbox', disabled })
     : null;
 
-  return el('div', { className: 'confirm-card stack', id: 'inline-report-form', role: 'region', 'aria-label': 'Report abuse' }, [
+  return el('div', { className: 'notice stack inline-confirmation', id: 'inline-report-form', role: 'region', 'aria-label': 'Report abuse' }, [
     el('strong', { textContent: `Report ${targetLabel}` }),
     hasSignedEvidence
       ? el('p', {
@@ -321,43 +323,82 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
     onChange();
     try {
       const liveEp = BigInt(ctx.targetEpoch);
+      const initialEp = BigInt(ctx.config?.genesis?.initial_epoch ?? 1);
       const liveBoardKey = hexToBytes(ctx.boardKeyHex);
       const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
-      const credential = makeReadToken(ctx);
       const adminKem = ctx.admin?.isAdmin ? deriveAdminKemKeypair(entropy, ctx.config.deploymentId) : null;
-      const rawItems = await ctx.session.readAllContent({ epoch: liveEp, kind: 'responses', credential }).catch(() => []);
-      const stewardKeys = [];
-      if (adminKem && ctx.admin.index >= 0) {
-        stewardKeys.push({ id: `admin:${ctx.admin.index}`, secretKey: adminKem.secretKey });
+
+      let unwrappedKeys = null;
+      try {
+        if (typeof ctx.protocolState?.unwrapBackchainKeys === 'function') {
+          unwrappedKeys = ctx.protocolState.unwrapBackchainKeys(liveEp, liveBoardKey);
+        }
+      } catch {
+        unwrappedKeys = null;
       }
-      if (ctx.moderator?.isActive && ctx.identity?.personaPk0Hex) {
-        const epochKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, liveEp);
-        stewardKeys.push({ id: `mod:${ctx.identity.personaPk0Hex.toLowerCase()}`, secretKey: epochKem.secretKey });
+
+      // Check both liveEp and liveEp - 1n so open reports submitted right before rollover stay in triage.
+      const reportEpochs = [liveEp];
+      if (liveEp > initialEp) {
+        reportEpochs.push(liveEp - 1n);
       }
+      const boardKeysMap = ctx.vaultRecord?.boardKeys ?? {};
+      const keyBytesForEpoch = targetEp => {
+        if (targetEp === liveEp) return liveBoardKey;
+        if (unwrappedKeys instanceof Map && unwrappedKeys.has(targetEp)) {
+          return unwrappedKeys.get(targetEp);
+        }
+        const hex = boardKeysMap[String(targetEp)];
+        return hex ? hexToBytes(hex) : null;
+      };
+
       const initialItems = [];
       const contentEpochs = new Set();
-      for (const rawItem of rawItems) {
-        const opened = await openAndVerifyReportItem({
-          rawItem,
-          boardKey: liveBoardKey,
-          stewardKeys,
-          deploymentId: ctx.config.deploymentId,
-          epoch: liveEp,
-          protocolState: ctx.protocolState,
-          resolvedHandles: ctx.resolvedHandles,
-        });
-        if (opened.ok) {
-          initialItems.push(opened.item);
-          if (
-            opened.item.op === ReportOp.SubmitReport
-            && (
-              opened.item.targetKind === ReportTargetKind.Post
-              || opened.item.targetKind === ReportTargetKind.Comment
-              || opened.item.targetKind === ReportTargetKind.Poll
-              || opened.item.targetKind === ReportTargetKind.Listing
-            )
-          ) {
-            contentEpochs.add(String(opened.item.targetEpoch || liveEp));
+      for (const repEp of reportEpochs) {
+        const repBoardKey = keyBytesForEpoch(repEp);
+        if (!repBoardKey) continue;
+        const repCred = {
+          kind: 'read-token',
+          token: deriveReadToken(repBoardKey, ctx.config.deploymentId, repEp),
+        };
+        const rawItems = await ctx.session.readAllContent({ epoch: repEp, kind: 'responses', credential: repCred }).catch(() => []);
+        const stewardKeys = [];
+        if (adminKem && ctx.admin.index >= 0) {
+          stewardKeys.push({ id: `admin:${ctx.admin.index}`, secretKey: adminKem.secretKey });
+        }
+        if (ctx.moderator?.isActive && ctx.identity?.personaPk0Hex) {
+          const epochKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, repEp);
+          stewardKeys.push({ id: `mod:${ctx.identity.personaPk0Hex.toLowerCase()}`, secretKey: epochKem.secretKey });
+        }
+        for (const rawItem of rawItems) {
+          // Isolate each report row so one malformed/throwing item can never blank the steward queue.
+          let opened;
+          try {
+            opened = await openAndVerifyReportItem({
+              rawItem,
+              boardKey: repBoardKey,
+              stewardKeys,
+              deploymentId: ctx.config.deploymentId,
+              epoch: repEp,
+              protocolState: ctx.protocolState,
+              resolvedHandles: ctx.resolvedHandles,
+            });
+          } catch {
+            continue;
+          }
+          if (opened?.ok) {
+            initialItems.push(opened.item);
+            if (
+              opened.item.op === ReportOp.SubmitReport
+              && (
+                opened.item.targetKind === ReportTargetKind.Post
+                || opened.item.targetKind === ReportTargetKind.Comment
+                || opened.item.targetKind === ReportTargetKind.Poll
+                || opened.item.targetKind === ReportTargetKind.Listing
+              )
+            ) {
+              contentEpochs.add(String(opened.item.targetEpoch || repEp));
+            }
           }
         }
       }
@@ -367,12 +408,15 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
       const verifiedComments = [];
       const verifiedPolls = [];
       const verifiedListings = [];
-      const boardKeysMap = ctx.vaultRecord?.boardKeys ?? {};
       for (const epStr of contentEpochs) {
-        const keyHex = epStr === String(liveEp) ? ctx.boardKeyHex : boardKeysMap[epStr];
-        if (!keyHex) continue;
-        const targetEp = BigInt(epStr);
-        const targetBoardKey = hexToBytes(keyHex);
+        let targetEp;
+        try {
+          targetEp = BigInt(epStr);
+        } catch {
+          continue;
+        }
+        const targetBoardKey = keyBytesForEpoch(targetEp);
+        if (!targetBoardKey) continue;
         const epCred = {
           kind: 'read-token',
           token: deriveReadToken(targetBoardKey, ctx.config.deploymentId, targetEp),
@@ -385,41 +429,48 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
         const openedBoard = [];
         const openedJobs = [];
         for (const item of rawBoard) {
-          const b = await openAndVerifyBoardItem({
-            rawItem: item,
-            kind: BoardContentKind.Board,
-            boardKey: targetBoardKey,
-            deploymentId: ctx.config.deploymentId,
-            epoch: targetEp,
-            protocolState: ctx.protocolState,
-            resolvedHandles: ctx.resolvedHandles,
-          });
-          if (b.ok) {
-            openedBoard.push(b.item);
-            continue;
-          }
-          const j = await openAndVerifyJobListing({
-            rawItem: item,
-            boardKey: targetBoardKey,
-            deploymentId: ctx.config.deploymentId,
-            epoch: targetEp,
-            protocolState: ctx.protocolState,
-            resolvedHandles: ctx.resolvedHandles,
-          });
-          if (j.ok) openedJobs.push(j.item);
+          try {
+            const b = await openAndVerifyBoardItem({
+              rawItem: item,
+              kind: BoardContentKind.Board,
+              boardKey: targetBoardKey,
+              deploymentId: ctx.config.deploymentId,
+              epoch: targetEp,
+              protocolState: ctx.protocolState,
+              resolvedHandles: ctx.resolvedHandles,
+              authorModerationPolicy: AuthorModerationPolicy.IncludeForStewardAudit,
+            });
+            if (b.ok) {
+              openedBoard.push(b.item);
+              continue;
+            }
+            const j = await openAndVerifyJobListing({
+              rawItem: item,
+              boardKey: targetBoardKey,
+              deploymentId: ctx.config.deploymentId,
+              epoch: targetEp,
+              protocolState: ctx.protocolState,
+              resolvedHandles: ctx.resolvedHandles,
+              authorModerationPolicy: AuthorModerationPolicy.IncludeForStewardAudit,
+            });
+            if (j.ok) openedJobs.push(j.item);
+          } catch { /* Skip malformed item. */ }
         }
         const openedComments = [];
         for (const item of rawComments) {
-          const c = await openAndVerifyBoardItem({
-            rawItem: item,
-            kind: BoardContentKind.Comments,
-            boardKey: targetBoardKey,
-            deploymentId: ctx.config.deploymentId,
-            epoch: targetEp,
-            protocolState: ctx.protocolState,
-            resolvedHandles: ctx.resolvedHandles,
-          });
-          if (c.ok) openedComments.push(c.item);
+          try {
+            const c = await openAndVerifyBoardItem({
+              rawItem: item,
+              kind: BoardContentKind.Comments,
+              boardKey: targetBoardKey,
+              deploymentId: ctx.config.deploymentId,
+              epoch: targetEp,
+              protocolState: ctx.protocolState,
+              resolvedHandles: ctx.resolvedHandles,
+              authorModerationPolicy: AuthorModerationPolicy.IncludeForStewardAudit,
+            });
+            if (c.ok) openedComments.push(c.item);
+          } catch { /* Skip malformed item. */ }
         }
         const threads = projectBoardThreads({
           postItems: openedBoard,
@@ -433,15 +484,18 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
           }
         }
         for (const item of rawPolls) {
-          const p = await openAndVerifyPollItem({
-            rawItem: item,
-            boardKey: targetBoardKey,
-            deploymentId: ctx.config.deploymentId,
-            epoch: targetEp,
-            protocolState: ctx.protocolState,
-            resolvedHandles: ctx.resolvedHandles,
-          });
-          if (p.ok) verifiedPolls.push({ ...p.poll, epoch: epStr });
+          try {
+            const p = await openAndVerifyPollItem({
+              rawItem: item,
+              boardKey: targetBoardKey,
+              deploymentId: ctx.config.deploymentId,
+              epoch: targetEp,
+              protocolState: ctx.protocolState,
+              resolvedHandles: ctx.resolvedHandles,
+              authorModerationPolicy: AuthorModerationPolicy.IncludeForStewardAudit,
+            });
+            if (p.ok) verifiedPolls.push({ ...p.poll, epoch: epStr });
+          } catch { /* Skip malformed item. */ }
         }
         const listings = projectJobListings({ items: openedJobs, mutedPks: [] });
         for (const l of listings) {
@@ -455,9 +509,14 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
         polls: verifiedPolls,
         listings: verifiedListings,
       });
-      const openedList = initialItems.map(item => (
-        item.op === ReportOp.SubmitReport
-          ? {
+      const openedList = [];
+      for (const item of initialItems) {
+        if (item.op !== ReportOp.SubmitReport) {
+          openedList.push(item);
+          continue;
+        }
+        try {
+          openedList.push({
             ...item,
             ...resolveVerifiedReportTarget({
               report: item,
@@ -465,9 +524,9 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
               protocolState: ctx.protocolState,
               resolvedHandles: ctx.resolvedHandles,
             }),
-          }
-          : item
-      ));
+          });
+        } catch { /* Skip malformed target resolution. */ }
+      }
       verifiedItems = openedList;
       loadedKey = cacheKey;
     } catch (err) {
@@ -478,14 +537,18 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
     }
   }
 
-  async function publishResolution({ reportObjectId, resolution, note = '' }) {
+  async function publishResolution({ reportObjectId, resolution, note = '', excludePersonaPkHex = null }) {
     const ctx = getContext();
     const steward = resolveStewardAuth(ctx);
     if (!ctx?.session || !ctx?.config || !ctx?.protocolState || !steward) {
       throw new Error('Steward session is not ready to resolve report.');
     }
     const ep = BigInt(ctx.targetEpoch);
-    const recipients = collectStewardRecipients({ protocolState: ctx.protocolState, targetEpoch: ep });
+    const recipients = collectStewardRecipients({
+      protocolState: ctx.protocolState,
+      targetEpoch: ep,
+      excludePersonaPkHex,
+    });
     const objectId = randomHex32();
     const ciphertext = await sealReportResolution({
       boardKey: hexToBytes(ctx.boardKeyHex),
@@ -596,6 +659,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
                   reportObjectId: report.objectId,
                   resolution: ReportResolution.ActionTaken,
                   note: 'Hidden by moderation',
+                  excludePersonaPkHex: report.targetAuthorPkHex,
                 });
                 await onModerationApplied();
                 statusMessage = 'Reported item hidden and report marked resolved.';
@@ -616,7 +680,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
             pendingConfirm = {
               key: `rep:${report.objectId}`,
               title: `Server mute ${authorLabel}`,
-              does: `Mutes ${authorLabel} across the community until unmuted, and marks this report resolved.`,
+              does: `Mutes ${authorLabel} for the current term (or until unmuted), and marks this report resolved. Use Ban to exclude a member across future terms.`,
               confirmLabel: `Mute ${authorLabel}`,
               tone: ConfirmTone.Danger,
               run: () => runBusy(`Server muting ${authorLabel}…`, async () => {
@@ -635,6 +699,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
                   reportObjectId: report.objectId,
                   resolution: ReportResolution.ActionTaken,
                   note: `Server muted ${authorLabel}`,
+                  excludePersonaPkHex: report.targetAuthorPkHex,
                 });
                 await onModerationApplied();
                 statusMessage = `${authorLabel} server muted and report resolved.`;
@@ -678,6 +743,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
                   reportObjectId: report.objectId,
                   resolution: ReportResolution.ActionTaken,
                   note: `Banned ${authorLabel}`,
+                  excludePersonaPkHex: report.targetAuthorPkHex,
                 });
                 await onModerationApplied();
                 statusMessage = `${authorLabel} banned and report resolved.`;
@@ -698,6 +764,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
             reportObjectId: report.objectId,
             resolution: ReportResolution.Dismissed,
             note: 'Dismissed by moderation',
+            excludePersonaPkHex: report.targetAuthorPkHex,
           });
           statusMessage = 'Report dismissed.';
         }),
@@ -738,7 +805,14 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
       report.resolved
         ? el('p', {
           className: 'hint',
-          textContent: `Resolved (${report.resolution === ReportResolution.ActionTaken ? 'action taken' : 'dismissed'})${report.resolutionNote ? ` · ${report.resolutionNote}` : ''}`,
+          textContent: (() => {
+            const resolverLabel = report.resolvedByKind === 'admin'
+              ? (report.resolvedByAdminIndex != null ? `Admin #${Number(report.resolvedByAdminIndex) + 1}` : 'Admin')
+              : (report.resolvedByHandle
+                ? `@${report.resolvedByHandle}`
+                : (report.resolvedByPkHex ? `mod:${report.resolvedByPkHex.slice(0, 8)}…` : 'Moderator'));
+            return `Resolved by ${resolverLabel} (${report.resolution === ReportResolution.ActionTaken ? 'action taken' : 'dismissed'})${report.resolutionNote ? ` · ${report.resolutionNote}` : ''}`;
+          })(),
         })
         : el('div', { className: 'actions' }, actions),
       pendingConfirm?.key === `rep:${report.objectId}`

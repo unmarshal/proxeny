@@ -540,7 +540,7 @@ export function mountBoardController({
               title: targetServerMuted ? `Server unmute ${label}` : `Server mute ${label}`,
               does: targetServerMuted
                 ? `Restores ${label}’s ability to post and send messages.`
-                : `Mutes ${label} across the community. They can still read, but cannot post or message until unmuted.`,
+                : `Mutes ${label} for the current term (or until unmuted). They can still read, but cannot post or message. Use Ban to exclude a member across future terms.`,
               confirmLabel: targetServerMuted ? 'Confirm unmute' : 'Confirm server mute',
               tone: targetServerMuted ? ConfirmTone.Normal : ConfirmTone.Danger,
               run: () => runBusy(
@@ -1504,7 +1504,7 @@ export function mountBoardController({
         id: 'board-server-muted-banner',
         className: 'notice error',
         role: 'status',
-        textContent: 'Your handle is muted by moderation. You can read posts, but posting and replying are disabled until unmuted.',
+        textContent: 'Your handle is muted by moderation for this term. You can read posts, but posting and replying are disabled until unmuted.',
       }));
     }
     if (statusMessage) {

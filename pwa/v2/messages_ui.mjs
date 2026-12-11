@@ -1024,7 +1024,7 @@ export function mountMessagesController({
       render();
       return;
     }
-    const cacheKey = `${ctx.config.deploymentId}:${ctx.targetEpoch}:${String(ctx.protocolState?.treeSize ?? 0)}`;
+    const cacheKey = `${ctx.config.deploymentId}:${ctx.targetEpoch}:${ctx.identity?.personaPk0Hex ?? ''}:${String(ctx.protocolState?.treeSize ?? 0)}`;
     if (!force && loadedKey === cacheKey) {
       render();
       return;
@@ -1245,7 +1245,7 @@ export function mountMessagesController({
         id: 'messages-server-muted-banner',
         className: 'notice error',
         role: 'status',
-        textContent: 'Your handle is muted by moderation. Sending messages is disabled until unmuted.',
+        textContent: 'Your handle is muted by moderation for this term. Sending messages is disabled until unmuted.',
       }));
     }
     if (statusMessage) {

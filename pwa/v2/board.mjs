@@ -380,6 +380,11 @@ export async function sealBoardPayload({
   return concatBytes(iv, ciphertext);
 }
 
+export const AuthorModerationPolicy = Object.freeze({
+  DropModerated: 'drop_moderated',
+  IncludeForStewardAudit: 'include_for_steward_audit',
+});
+
 /**
  * Decrypts and strictly verifies a single Coordinator content item (`board` or `comments`).
  * Fails closed on any AEAD, schema, claim-standing, or Ed25519 author signature violation.
@@ -392,6 +397,7 @@ export async function openAndVerifyBoardItem({
   epoch,
   protocolState,
   resolvedHandles = null,
+  authorModerationPolicy = AuthorModerationPolicy.DropModerated,
   subtle = globalThis.crypto?.subtle,
 }) {
   if (!rawItem || typeof rawItem !== 'object') {
@@ -531,7 +537,10 @@ export async function openAndVerifyBoardItem({
   }
 
   const authorPkHex = claim.pk.toLowerCase();
-  if (isModeratedAuthor({ protocolState, personaPkHex: authorPkHex })) {
+  if (
+    authorModerationPolicy !== AuthorModerationPolicy.IncludeForStewardAudit
+    && isModeratedAuthor({ protocolState, personaPkHex: authorPkHex })
+  ) {
     return { ok: false, reason: BoardRejectReason.AuthorModerated };
   }
   const sigPreimage = boardAuthorSigPreimage({

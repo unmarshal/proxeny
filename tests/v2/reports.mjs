@@ -54,7 +54,7 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
 
   const adminSign = deriveAdminSigningKeypairs(admin.entropy, DEPLOYMENT);
   const adminKem = deriveAdminKemKeypair(admin.entropy, DEPLOYMENT);
-  const modSign = deriveModeratorSigningKeypairs(mod.entropy, DEPLOYMENT);
+  const modSign = deriveModeratorSigningKeypairs(mod.personaSeed, DEPLOYMENT);
 
   const protocolState = {
     adminSet: {
@@ -571,7 +571,8 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   assert.equal(openedForgedRep.ok, false);
   assert.equal(openedForgedRep.reason, ReportRejectReason.InvalidReporterSig);
 
-  // Guard 6b: Named report from a server-muted reporter -> AuthorModerated!
+  // Guard 6b: Subsequently muting a reporter MUST NOT silence their already-filed abuse report in steward triage
+  // (prevents retaliatory cover-ups by a rogue moderator), while surfacing `reporterCurrentlyMuted: true`.
   const mutedState = {
     ...protocolState,
     moderationLog: new Map([
@@ -587,8 +588,8 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
     protocolState: mutedState,
     resolvedHandles,
   });
-  assert.equal(openedFromMuted.ok, false);
-  assert.equal(openedFromMuted.reason, ReportRejectReason.AuthorModerated);
+  assert.equal(openedFromMuted.ok, true);
+  assert.equal(openedFromMuted.item.reporterCurrentlyMuted, true);
 
   // 4. Anonymous board report hides reporter identity completely and resolves verified post
   const anonId = 'dd'.repeat(32);
@@ -671,12 +672,149 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   assert.equal(openedModRes.ok, true);
 
   // Same-60s-bucket projection resolves report cleanly (even if resolution objectId sorts before reportId!)
+  // and preserves resolver identity for the triage card.
   const projected = projectAbuseReports({ items: [openedModRes.item, asAdmin.item, openedAnon.item] });
   assert.equal(projected.openReports.length, 1);
   assert.equal(projected.openReports[0].objectId, anonId);
   assert.equal(projected.resolvedReports.length, 1);
   assert.equal(projected.resolvedReports[0].objectId, reportId);
   assert.equal(projected.resolvedReports[0].resolution, ReportResolution.ActionTaken);
+  assert.equal(projected.resolvedReports[0].resolvedByKind, 'moderator');
+  assert.equal(projected.resolvedReports[0].resolvedByHandle, 'mike-mod');
+
+  // 6. Accused moderator exclusion, anti-self-resolution, and fixed-size report padding!
+  const recipientsExcludingMod = collectStewardRecipients({
+    protocolState,
+    targetEpoch: 1n,
+    excludePersonaPkHex: mod.pkHex,
+  });
+  assert.equal(recipientsExcludingMod.length, 1);
+  assert.equal(recipientsExcludingMod[0].id, 'admin:0');
+
+  const modAccusedId = 'f1'.repeat(32);
+  const modAccusedCt = await sealAbuseReport({
+    boardKey: BOARD_KEY,
+    recipients: recipientsExcludingMod,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: modAccusedId,
+    targetKind: ReportTargetKind.Member,
+    targetId: mod.pkHex,
+    targetAuthorPkHex: mod.pkHex,
+    reason: ReportReason.Policy,
+    note: 'Moderator abused mute powers',
+    reporterAttribution: ReportAttribution.Handle,
+    reporterClaimSeq: String(reporter.claimSeq),
+    reporterSeed: reporter.personaSeed,
+  });
+  // Accused moderator CANNOT decrypt report targeting them; Admin CAN!
+  const accusedCannotRead = await openAndVerifyReportItem({
+    rawItem: { object_id: modAccusedId, target_hash: targetHash, created_at: 200, ciphertext: bytesToHex(modAccusedCt) },
+    boardKey: BOARD_KEY,
+    stewardKeys: modKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(accusedCannotRead.ok, false);
+  assert.equal(accusedCannotRead.reason, ReportRejectReason.DecryptFailed);
+
+  const adminReadsAccused = await openAndVerifyReportItem({
+    rawItem: { object_id: modAccusedId, target_hash: targetHash, created_at: 200, ciphertext: bytesToHex(modAccusedCt) },
+    boardKey: BOARD_KEY,
+    stewardKeys: adminKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(adminReadsAccused.ok, true);
+  assert.equal(adminReadsAccused.item.targetVerification, TargetVerification.VerifiedMember);
+  assert.equal(adminReadsAccused.item.targetAuthorPkHex, mod.pkHex);
+
+  // Even if accused moderator crafts a valid ResolveReport for modAccusedId, projectAbuseReports MUST ignore self-dismissal!
+  const selfDismissId = 'f2'.repeat(32);
+  const selfDismissCt = await sealReportResolution({
+    boardKey: BOARD_KEY,
+    recipients,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: selfDismissId,
+    reportObjectId: modAccusedId,
+    resolution: ReportResolution.Dismissed,
+    note: 'Nothing to see here',
+    resolverKind: 'moderator',
+    resolverSeed: modSign.ed25519Seed,
+  });
+  const openedSelfDismiss = await openAndVerifyReportItem({
+    rawItem: { object_id: selfDismissId, target_hash: targetHash, created_at: 210, ciphertext: bytesToHex(selfDismissCt) },
+    boardKey: BOARD_KEY,
+    stewardKeys: adminKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedSelfDismiss.ok, true);
+  const projectedSelfDismiss = projectAbuseReports({
+    items: [adminReadsAccused.item, openedSelfDismiss.item],
+  });
+  assert.equal(projectedSelfDismiss.openReports.length, 1, 'Accused moderator must not be able to self-dismiss their own report');
+  assert.equal(projectedSelfDismiss.resolvedReports.length, 0);
+
+  // Admin resolution DOES close the report and preserves resolvedByAdminIndex!
+  const adminResId = 'f3'.repeat(32);
+  const adminResCt = await sealReportResolution({
+    boardKey: BOARD_KEY,
+    recipients: recipientsExcludingMod,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: adminResId,
+    reportObjectId: modAccusedId,
+    resolution: ReportResolution.ActionTaken,
+    note: 'Removed moderator',
+    resolverKind: 'admin',
+    resolverAdminIndex: 0,
+    resolverSeed: adminSign.ed25519Seed,
+  });
+  const openedAdminRes = await openAndVerifyReportItem({
+    rawItem: { object_id: adminResId, target_hash: targetHash, created_at: 220, ciphertext: bytesToHex(adminResCt) },
+    boardKey: BOARD_KEY,
+    stewardKeys: adminKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedAdminRes.ok, true);
+  const projectedByAdmin = projectAbuseReports({
+    items: [adminReadsAccused.item, openedSelfDismiss.item, openedAdminRes.item],
+  });
+  assert.equal(projectedByAdmin.openReports.length, 0);
+  assert.equal(projectedByAdmin.resolvedReports.length, 1);
+  assert.equal(projectedByAdmin.resolvedReports[0].resolvedByKind, 'admin');
+  assert.equal(projectedByAdmin.resolvedReports[0].resolvedByAdminIndex, 0);
+
+  // Fixed-size padding: short report without evidence and long report with signed contact evidence have identical ciphertext size!
+  const shortPadCt = await sealAbuseReport({
+    boardKey: BOARD_KEY,
+    recipients,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: 'f4'.repeat(32),
+    targetKind: ReportTargetKind.Member,
+    targetId: offender.pkHex,
+    targetAuthorPkHex: offender.pkHex,
+    reason: ReportReason.Spam,
+    note: '',
+    reporterAttribution: ReportAttribution.Anonymous,
+  });
+  assert.equal(
+    shortPadCt.length,
+    reportCt.length,
+    'Padded abuse report ciphertexts with the same recipient set must be identical size',
+  );
 
   // Unused xwing import guard sanity
   assert.equal(typeof xwing.keygen, 'function');

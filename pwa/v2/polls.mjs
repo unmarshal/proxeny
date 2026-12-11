@@ -4,7 +4,7 @@ import { deriveHkdf } from '../../sdk/v2/crypto.mjs';
 import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
-import { BoardRejectReason, deriveBoardContentKey } from './board.mjs';
+import { AuthorModerationPolicy, BoardRejectReason, deriveBoardContentKey } from './board.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
 import { isModeratedAuthor } from './unread.mjs';
 
@@ -155,6 +155,7 @@ export async function openAndVerifyPollItem({
   epoch,
   protocolState,
   resolvedHandles = null,
+  authorModerationPolicy = AuthorModerationPolicy.DropModerated,
   subtle = globalThis.crypto?.subtle,
 }) {
   if (!rawItem || typeof rawItem !== 'object') {
@@ -220,7 +221,10 @@ export async function openAndVerifyPollItem({
   }
 
   const authorPkHex = claim.pk.toLowerCase();
-  if (isModeratedAuthor({ protocolState, personaPkHex: authorPkHex })) {
+  if (
+    authorModerationPolicy !== AuthorModerationPolicy.IncludeForStewardAudit
+    && isModeratedAuthor({ protocolState, personaPkHex: authorPkHex })
+  ) {
     return { ok: false, reason: BoardRejectReason.AuthorModerated };
   }
   const sigPreimage = pollAuthorSigPreimage({

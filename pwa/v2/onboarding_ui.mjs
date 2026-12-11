@@ -751,8 +751,7 @@ export function mountOnboardingController({
                   disabled,
                   textContent: 'Register as eligible moderator',
                   onClick: () => void runBusy('Registering moderator eligibility…', async () => {
-                    const entropy = hexToBytes(vaultRecord.entropyHex);
-                    const modKeys = deriveModeratorSigningKeypairs(entropy, config.deploymentId);
+                    const modKeys = deriveModeratorSigningKeypairs(view.identity.personaSeed0, config.deploymentId);
                     await runtime.session.submitModAccept({
                       personaSeed: view.identity.personaSeed0,
                       moderator: modKeys,
@@ -3027,10 +3026,10 @@ export function mountOnboardingController({
       protocolState,
       personaPkHex: lastView?.identity?.personaPk0Hex,
     });
-    const moderator = (vaultRecord && config && modStatus.isActive)
+    const moderator = (vaultRecord && config && modStatus.isActive && lastView?.identity?.personaSeed0)
       ? {
         ...modStatus,
-        actor: deriveModeratorSigningKeypairs(hexToBytes(vaultRecord.entropyHex), config.deploymentId),
+        actor: deriveModeratorSigningKeypairs(lastView.identity.personaSeed0, config.deploymentId),
       }
       : { ...modStatus, actor: null };
     return {

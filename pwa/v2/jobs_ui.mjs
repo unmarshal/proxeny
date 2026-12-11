@@ -646,7 +646,7 @@ export function mountJobsController({
         id: 'jobs-server-muted-banner',
         className: 'notice error',
         role: 'status',
-        textContent: 'Your handle is muted by moderation. Posting and replying in Roles are disabled until unmuted.',
+        textContent: 'Your handle is muted by moderation for this term. Posting and replying in Roles are disabled until unmuted.',
       }));
     } else if (!canWrite) {
       notices.push(el('p', {

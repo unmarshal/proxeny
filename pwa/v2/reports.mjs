@@ -16,6 +16,7 @@ const GCM_IV_LEN = 12;
 
 export const MAX_REPORT_NOTE_LEN = 800;
 export const MAX_REPORT_SNIPPET_LEN = 240;
+export const REPORT_PADDED_PLAINTEXT_BYTES = 4096;
 
 export const ReportOp = Object.freeze({
   SubmitReport: 'submit_report',
@@ -135,11 +136,15 @@ export function deriveReportsTargetHash(deploymentId, epoch) {
 }
 
 /**
- * Collects all active steward X-Wing encryption keys (all Admins + all active Moderators in `targetEpoch`).
+ * Collects all active steward X-Wing encryption keys (all Admins + all active Moderators in `targetEpoch`),
+ * excluding `excludePersonaPkHex` when specified so an accused moderator never receives a report targeting them.
  */
-export function collectStewardRecipients({ protocolState, targetEpoch }) {
+export function collectStewardRecipients({ protocolState, targetEpoch, excludePersonaPkHex = null }) {
   const recipients = [];
   const seenIds = new Set();
+  const excludedPk = typeof excludePersonaPkHex === 'string' && HEX_32B_RE.test(excludePersonaPkHex.toLowerCase())
+    ? excludePersonaPkHex.toLowerCase()
+    : null;
 
   const members = Array.isArray(protocolState?.adminSet?.members) ? protocolState.adminSet.members : [];
   for (let i = 0; i < members.length; i += 1) {
@@ -173,6 +178,7 @@ export function collectStewardRecipients({ protocolState, targetEpoch }) {
         }
         const pkHex = claim.pk.toLowerCase();
         if (!HEX_32B_RE.test(pkHex)) continue;
+        if (excludedPk && pkHex === excludedPk) continue;
         const pkHash = digest(hexToBytes(pkHex));
         if (!activeModHashes.has(pkHash)) continue;
         try {
@@ -256,10 +262,17 @@ async function sealMultiRecipientPayload({ boardKey, recipients, deploymentId, e
   const iv = randomBytes(GCM_IV_LEN);
   const aad = reportAad({ deploymentId, epoch, objectId });
   const aesKey = await globalThis.crypto.subtle.importKey('raw', dek, 'AES-GCM', false, ['encrypt']);
+  const payloadBytes = utf8ToBytes(JSON.stringify(payload));
+  if (payloadBytes.length > REPORT_PADDED_PLAINTEXT_BYTES) {
+    throw new Error('Report payload exceeds padded plaintext size');
+  }
+  // Space-pad inner report JSON to a fixed 4096-byte size so note length and contact evidence presence are hidden.
+  const padded = new Uint8Array(REPORT_PADDED_PLAINTEXT_BYTES).fill(0x20);
+  padded.set(payloadBytes, 0);
   const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt(
     { name: 'AES-GCM', iv, additionalData: aad },
     aesKey,
-    utf8ToBytes(JSON.stringify(payload)),
+    padded,
   ));
 
   const wraps = [];
@@ -928,9 +941,6 @@ export async function openAndVerifyReportItem({
         return { ok: false, reason: ReportRejectReason.UnknownClaim };
       }
       reporterPkHex = claim.pk.toLowerCase();
-      if (isModeratedAuthor({ protocolState, personaPkHex: reporterPkHex })) {
-        return { ok: false, reason: ReportRejectReason.AuthorModerated };
-      }
       reporterClaimSeq = parsed.reporterClaimSeq;
       const sigPreimage = submitReportSigPreimage({
         deploymentId,
@@ -973,6 +983,9 @@ export async function openAndVerifyReportItem({
       reporterClaimSeq,
       reporterPkHex,
       reporterHandle,
+      reporterCurrentlyMuted: reporterPkHex
+        ? isModeratedAuthor({ protocolState, personaPkHex: reporterPkHex })
+        : false,
     };
 
     const resolvedTarget = resolveVerifiedReportTarget({
@@ -1005,18 +1018,38 @@ export async function openAndVerifyReportItem({
     }
     const resolverPkHex = parsed.resolverPkHex.toLowerCase();
     let authorized = false;
+    let resolverAdminIndex = null;
+    let resolverBoundPkHash = null;
+    let resolverHandle = null;
     if (parsed.resolverKind === 'admin') {
       const members = Array.isArray(protocolState?.adminSet?.members) ? protocolState.adminSet.members : [];
-      const member = members[Number(parsed.resolverAdminIndex)];
+      const idx = Number(parsed.resolverAdminIndex);
+      const member = members[idx];
       authorized = Boolean(
-        typeof member?.signing?.ed25519 === 'string'
+        Number.isSafeInteger(idx)
+        && idx >= 0
+        && typeof member?.signing?.ed25519 === 'string'
         && member.signing.ed25519.toLowerCase() === resolverPkHex,
       );
+      if (authorized) resolverAdminIndex = idx;
     } else if (parsed.resolverKind === 'moderator') {
-      authorized = Boolean(
-        protocolState?.activeModerators instanceof Map
-        && protocolState.activeModerators.has(resolverPkHex),
-      );
+      const boundHash = protocolState?.activeModerators instanceof Map
+        ? protocolState.activeModerators.get(resolverPkHex)
+        : null;
+      authorized = Boolean(typeof boundHash === 'string' && HEX_32B_RE.test(boundHash.toLowerCase()));
+      if (authorized) {
+        resolverBoundPkHash = boundHash.toLowerCase();
+        if (protocolState?.claims instanceof Map) {
+          for (const claim of protocolState.claims.values()) {
+            if (typeof claim?.pk !== 'string' || Number(claim.slot) !== PersonaSlot.Primary) continue;
+            const pkLower = claim.pk.toLowerCase();
+            if (HEX_32B_RE.test(pkLower) && digest(hexToBytes(pkLower)) === resolverBoundPkHash) {
+              resolverHandle = findHandleForPk(resolvedHandles, pkLower);
+              if (resolverHandle) break;
+            }
+          }
+        }
+      }
     }
     if (!authorized) {
       return { ok: false, reason: ReportRejectReason.UnauthorizedMod };
@@ -1050,6 +1083,9 @@ export async function openAndVerifyReportItem({
         resolution: parsed.resolution,
         note: cleanNote,
         resolverKind: parsed.resolverKind,
+        resolverAdminIndex,
+        resolverBoundPkHash,
+        resolverHandle,
         resolverPkHex,
       },
     };
@@ -1061,6 +1097,7 @@ export async function openAndVerifyReportItem({
 /**
  * Pure projection of Abuse Reports & Resolutions (processing SubmitReport before ResolveReport
  * so same-60s-bucket resolutions always apply cleanly).
+ * Rejects moderator self-resolution when a moderator attempts to resolve/dismiss a report targeting themselves.
  */
 export function projectAbuseReports({ items = [] } = {}) {
   const rank = op => (op === ReportOp.SubmitReport ? 0 : 1);
@@ -1085,15 +1122,28 @@ export function projectAbuseReports({ items = [] } = {}) {
         resolutionNote: '',
         resolvedAt: null,
         resolvedByKind: null,
+        resolvedByAdminIndex: null,
+        resolvedByHandle: null,
+        resolvedByPkHex: null,
       });
     } else if (item.op === ReportOp.ResolveReport) {
       const target = byId.get(item.reportObjectId);
       if (!target) continue;
+      // An accused moderator MUST NOT be able to dismiss or resolve a report targeting themselves.
+      if (item.resolverKind === 'moderator' && typeof item.resolverBoundPkHash === 'string') {
+        const accusedPk = target.targetAuthorPkHex ?? target.claimedTargetAuthorPkHex ?? null;
+        if (accusedPk && HEX_32B_RE.test(accusedPk) && digest(hexToBytes(accusedPk)) === item.resolverBoundPkHash) {
+          continue;
+        }
+      }
       target.resolved = true;
       target.resolution = item.resolution;
       target.resolutionNote = item.note;
       target.resolvedAt = item.createdAt;
       target.resolvedByKind = item.resolverKind;
+      target.resolvedByAdminIndex = item.resolverAdminIndex ?? null;
+      target.resolvedByHandle = item.resolverHandle ?? null;
+      target.resolvedByPkHex = item.resolverPkHex ?? null;
     }
   }
 

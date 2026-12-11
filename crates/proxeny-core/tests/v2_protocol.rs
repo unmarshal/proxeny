@@ -3812,15 +3812,13 @@ fn moderator_acceptance_and_unrostered_ban_protection() {
     );
     r.accept_mod(13, 14, 14).unwrap();
     let tag = other.claim_gate_inputs.persona_tag;
-    rejected(
-        r.moderate(
-            &ban_at(13, 12, seq, tag, 17),
-            ModerationActorRole::BoundModerator,
-        ),
-        "Bound moderator ban requires quorum",
-    );
-    r.moderate(&ban_at(13, 1, seq, tag, 17), ModerationActorRole::Admin)
-        .unwrap();
+    // Unappointed self-registered ModAccept MUST NOT grant ban immunity against active moderators,
+    // while appointing that candidate into active_mods MUST still be rejected after ban.
+    r.moderate(
+        &ban_at(13, 12, seq, tag, 17),
+        ModerationActorRole::BoundModerator,
+    )
+    .unwrap();
     rejected(
         r.gov(AuthorityGovPayload::SetModeratorRoster {
             moderators: vec![pk(14)],
@@ -3837,6 +3835,52 @@ fn moderator_acceptance_and_unrostered_ban_protection() {
     };
     r.gov(revoke()).unwrap();
     rejected(r.gov(revoke()), "Ban already revoked");
+}
+
+#[test]
+fn muted_moderator_cannot_act_or_self_unmute_and_cannot_mute_active_mod() {
+    let mut r = claimed();
+    r.appoint();
+    let mod_pk = pk(0x33);
+    let mod_claim_seq = *r
+        .state
+        .claims()
+        .iter()
+        .find(|(_, c)| c.persona_pk == mod_pk)
+        .unwrap()
+        .0;
+    let mute_mod = ModerationPayload::MutePersona {
+        epoch: e(42),
+        target_persona_pk: mod_pk,
+        target_claim_log_seq: mod_claim_seq,
+        reason: reason(),
+    };
+    let unmute_mod = ModerationPayload::UnmutePersona {
+        epoch: e(42),
+        target_persona_pk: mod_pk,
+        target_claim_log_seq: mod_claim_seq,
+        reason: reason(),
+    };
+    // Moderator cannot mute an active bound moderator.
+    rejected(
+        r.moderate(&mute_mod, ModerationActorRole::BoundModerator),
+        "Bound moderator mute requires quorum",
+    );
+    // Admin can mute an active bound moderator.
+    r.moderate(&mute_mod, ModerationActorRole::Admin).unwrap();
+    // While muted, the moderator cannot self-unmute OR perform any other moderation action.
+    rejected(
+        r.moderate(&unmute_mod, ModerationActorRole::BoundModerator),
+        "Moderator persona muted",
+    );
+    rejected(
+        r.moderate(&hide(e(42)), ModerationActorRole::BoundModerator),
+        "Moderator persona muted",
+    );
+    // Once Admin unmutes them, the moderator can act again.
+    r.moderate(&unmute_mod, ModerationActorRole::Admin).unwrap();
+    r.moderate(&hide(e(42)), ModerationActorRole::BoundModerator)
+        .unwrap();
 }
 
 #[test]
@@ -3925,7 +3969,12 @@ fn moderator_caps_are_independent_and_zero_disables_every_class() {
         r.gov(AuthorityGovPayload::SetPolicy(policy)).unwrap();
         for (action, cap) in [
             hide(e(42)),
-            mute_target(n(8)),
+            ModerationPayload::MutePersona {
+                epoch: e(42),
+                target_persona_pk: pk(13),
+                target_claim_log_seq: seq,
+                reason: reason(),
+            },
             badge_target(n(8)),
             ban_at(13, 12, seq, tag, 17),
         ]

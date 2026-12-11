@@ -86,17 +86,19 @@ export function deriveAdminSigningActor({ entropy, deploymentId, adminSet }) {
 
 /**
  * Deterministically derives a member's hybrid (Ed25519 + ML-DSA-65) moderator signing keypair
- * from `(entropy, deploymentId)` for `ModAccept` and moderator-signed `Moderation` leaves.
+ * from `(personaSeed, deploymentId)` for `ModAccept` and moderator-signed `Moderation` leaves.
+ * Binding to `personaSeed` (rather than raw root `entropy`) ensures rotating to a fresh handle
+ * derives a fresh unlinkable moderator keypair instead of reusing and linking the old one.
  */
-export function deriveModeratorSigningKeypairs(entropy, deploymentId) {
-  if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
-    throw new Error('Expected 16-byte member entropy');
+export function deriveModeratorSigningKeypairs(personaSeed, deploymentId) {
+  if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
+    throw new Error('Expected 32-byte personaSeed');
   }
   if (typeof deploymentId !== 'string' || deploymentId.length === 0) {
     throw new Error('Expected non-empty deploymentId');
   }
-  const ed25519Seed = deriveHkdf(entropy, ['proxeny-mod-ed25519-v2', deploymentId], 32);
-  const mldsa65Seed = deriveHkdf(entropy, ['proxeny-mod-mldsa65-v2', deploymentId], 32);
+  const ed25519Seed = deriveHkdf(personaSeed, ['proxeny-mod-ed25519-v3', deploymentId], 32);
+  const mldsa65Seed = deriveHkdf(personaSeed, ['proxeny-mod-mldsa65-v3', deploymentId], 32);
   const ed25519Pk = ed25519.getPublicKey(ed25519Seed);
   const mldsa = ml_dsa65.keygen(mldsa65Seed);
   return {

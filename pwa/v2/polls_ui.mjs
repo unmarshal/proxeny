@@ -464,7 +464,7 @@ export function mountPollsController({
         id: 'polls-server-muted-banner',
         className: 'notice error',
         role: 'status',
-        textContent: 'Your handle is muted by moderation. Creating new polls is disabled until unmuted.',
+        textContent: 'Your handle is muted by moderation for this term. Creating new polls is disabled until unmuted.',
       }));
     }
     if (statusMessage) {
