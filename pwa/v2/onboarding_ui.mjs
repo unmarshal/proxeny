@@ -164,6 +164,72 @@ function detectBrowserContext() {
  * Mounts the v1-parity Member Auth / Guided Invite Wizard / Passkey & Passphrase Vault /
  * and `4 Membership` controller backed by v2's `ownerEpoch`-fenced session.
  */
+export function buildOnboardingCardRenderKey({
+  view,
+  vaultRecord,
+  config,
+  hasPendingInvite,
+  inviteModeDismissed,
+  quickUnlockPending,
+  quickUnlockError,
+  busyMessage,
+  errorMessage,
+  rolloverHandleChoice,
+  directAdmitState,
+  hasPasskey,
+  hasPassphrase,
+}) {
+  return JSON.stringify({
+    step: view?.step ?? null,
+    targetEpoch: view?.targetEpoch ?? null,
+    isBanned: Boolean(view?.isBanned),
+    rolloverBlocked: Boolean(view?.rolloverSeparationBlocked),
+    isZeroLead: Boolean(view?.isZeroLeadEpoch),
+    hasBoardKey: Boolean(view?.boardKeyHex),
+    claimSeq: view?.standing?.confirmedClaimSeq ?? null,
+    ownedHandle: view?.standing?.ownedHandle ?? null,
+    directoryId: view?.identity?.directoryId ?? null,
+    personaPk: view?.identity?.personaPk0Hex ?? null,
+    hasVault: Boolean(vaultRecord),
+    backedUp: Boolean(vaultRecord?.backedUp),
+    hasPendingInvite: Boolean(hasPendingInvite),
+    inviteModeDismissed: Boolean(inviteModeDismissed),
+    quickUnlockPending: Boolean(quickUnlockPending),
+    quickUnlockError: quickUnlockError ?? null,
+    busyMessage: busyMessage ?? null,
+    errorMessage: errorMessage ?? null,
+    rolloverHandleChoice: rolloverHandleChoice ?? null,
+    directAdmitKey: directAdmitState
+      ? `${directAdmitState.deploymentId ?? ''}|${directAdmitState.directoryId ?? ''}|${directAdmitState.sas ?? ''}|${directAdmitState.qrText ? 1 : 0}`
+      : null,
+    hasPasskey: Boolean(hasPasskey),
+    hasPassphrase: Boolean(hasPassphrase),
+    deploymentId: config?.deploymentId ?? null,
+    communityName: config?.communityName ?? null,
+    frontDoorCopy: config?.front_door_copy ?? null,
+    onboardingMode: config?.onboardingMode ?? null,
+  });
+}
+
+export async function waitForConfirmedHandle({
+  syncFn,
+  isConfirmedFn,
+  maxAttempts = 10,
+  delayMs = 2000,
+  sleepFn = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  onWaiting = () => {},
+}) {
+  await syncFn();
+  if (isConfirmedFn()) return true;
+  onWaiting();
+  for (let attempt = 1; attempt < maxAttempts; attempt += 1) {
+    await sleepFn(delayMs);
+    await syncFn();
+    if (isConfirmedFn()) return true;
+  }
+  return false;
+}
+
 export function mountOnboardingController({
   rootEl,
   membershipRootEl = null,
@@ -217,6 +283,7 @@ export function mountOnboardingController({
   let showMembershipTab = false;
   let membershipMessage = null;
   let tabSessionRestoredFor = null;
+  let lastRenderedCardKey = null;
 
   const browserCtx = detectBrowserContext();
 
@@ -1196,6 +1263,7 @@ export function mountOnboardingController({
       runtime?.setLeaseRenewalPaused?.(false);
       rootEl.hidden = true;
       rootEl.replaceChildren();
+      lastRenderedCardKey = null;
       renderMembershipPanel({ view, vaultRecord: null, config, runtime });
       return;
     }
@@ -1381,12 +1449,35 @@ export function mountOnboardingController({
       stopSealPoll();
       rootEl.hidden = true;
       rootEl.replaceChildren();
+      lastRenderedCardKey = null;
       return;
     }
 
     rootEl.hidden = false;
-    const children = [];
     const hasPendingInvite = Boolean(draftInvite && !inviteModeDismissed);
+    const unlockPolicyForKey = resolveAllowedUnlockMethods(config?.unlockMethods);
+    const nextCardKey = buildOnboardingCardRenderKey({
+      view,
+      vaultRecord,
+      config,
+      hasPendingInvite,
+      inviteModeDismissed,
+      quickUnlockPending,
+      quickUnlockError,
+      busyMessage,
+      errorMessage,
+      rolloverHandleChoice,
+      directAdmitState,
+      hasPasskey: unlockPolicyForKey.allowPasskey && (activeVault?.hasSavedPasskey?.() ?? false),
+      hasPassphrase: unlockPolicyForKey.allowPassword && (activeVault?.hasSavedPassphrase?.() ?? false),
+    });
+    // Preserve live form DOM (e.g. 12-word restore textarea, passphrase, handle input) across
+    // periodic background syncs when no onboarding card state actually changed.
+    if (lastRenderedCardKey === nextCardKey && rootEl.childElementCount > 0) {
+      return;
+    }
+
+    const children = [];
 
     // Step progress meter for guided onboarding steps (matching v1's 4-step meter).
     if (quickUnlockPending && vaultRecord) {
@@ -1431,6 +1522,7 @@ export function mountOnboardingController({
       children.push(card);
     }
     rootEl.replaceChildren(...children);
+    lastRenderedCardKey = nextCardKey;
     if (view.step === OnboardingStep.CreateOrRestoreSeed && !busyMessage) {
       const unlockInput = rootEl.querySelector?.('#unlock-passphrase') ?? null;
       if (unlockInput && !autoFocusedUnlockPassphrase) {
@@ -2926,7 +3018,16 @@ export function mountOnboardingController({
                 if (saved.status !== VaultStatus.Saved) {
                   throw new Error(`Could not save handle in vault (${saved.status})`);
                 }
-                await runtime.sync();
+                const targetClaimSeq = BigInt(claimSeq);
+                await waitForConfirmedHandle({
+                  syncFn: () => runtime.sync(),
+                  isConfirmedFn: () => {
+                    const st = runtime.session?.getState?.();
+                    if (!st) return false;
+                    return st.names instanceof Map && st.names.has(targetClaimSeq);
+                  },
+                  onWaiting: () => updateBusy(`Confirming @${normalized} on the log…`),
+                });
                 await ensureResolvedHandles(runtime, { force: true });
               },
             );
@@ -3220,6 +3321,7 @@ export function mountOnboardingController({
       errorMessage = null;
       showMembershipTab = false;
       suppressCard = false;
+      lastRenderedCardKey = null;
       render();
     },
     dispose() {

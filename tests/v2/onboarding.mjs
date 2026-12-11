@@ -37,6 +37,10 @@ import {
   wrapPayloadWithPassphrase,
   wrapPayloadWithPrf,
 } from '../../pwa/v2/passkey.mjs';
+import {
+  buildOnboardingCardRenderKey,
+  waitForConfirmedHandle,
+} from '../../pwa/v2/onboarding_ui.mjs';
 import { createDefaultBlobCredential } from '../../pwa/v2/runtime.mjs';
 import { createMemoryV2Store, PinPersistenceStatus } from '../../pwa/v2/storage.mjs';
 import {
@@ -887,4 +891,85 @@ test('onboarding helpers: Term 1 claim mode bypasses rollover separation & peer-
   assert.equal(isRetryablePeerWrapBatchError({ status: 401, message: 'Repeated wrap batch nullifier' }), false);
   assert.equal(isRetryablePeerWrapBatchError({ status: 500, message: 'Internal error' }), false);
   assert.equal(isRetryablePeerWrapBatchError(null), false);
+});
+
+test('onboarding UI: card render key preserves active 12-word restore DOM across background syncs and waits for handle checkpoint confirmation', async () => {
+  const baseArgs = {
+    view: {
+      step: OnboardingStep.CreateOrRestoreSeed,
+      targetEpoch: '1',
+      isBanned: false,
+      rolloverSeparationBlocked: false,
+      isZeroLeadEpoch: false,
+      boardKeyHex: null,
+      standing: null,
+      identity: null,
+    },
+    vaultRecord: null,
+    config: {
+      deploymentId: 'community-v2',
+      communityName: 'Proxeny Community',
+      front_door_copy: '',
+      onboardingMode: 'InviteAndQr',
+    },
+    hasPendingInvite: false,
+    inviteModeDismissed: false,
+    quickUnlockPending: false,
+    quickUnlockError: null,
+    busyMessage: null,
+    errorMessage: null,
+    rolloverHandleChoice: 'keep_existing',
+    directAdmitState: null,
+    hasPasskey: false,
+    hasPassphrase: false,
+  };
+
+  // Identical state across periodic background sync produces the exact same render key (preserving DOM input).
+  assert.equal(
+    buildOnboardingCardRenderKey(baseArgs),
+    buildOnboardingCardRenderKey({ ...baseArgs, view: { ...baseArgs.view } }),
+  );
+  // Changing errorMessage, busyMessage, or step immediately invalidates the render key.
+  assert.notEqual(
+    buildOnboardingCardRenderKey(baseArgs),
+    buildOnboardingCardRenderKey({ ...baseArgs, errorMessage: 'Invalid phrase' }),
+  );
+  assert.notEqual(
+    buildOnboardingCardRenderKey(baseArgs),
+    buildOnboardingCardRenderKey({ ...baseArgs, busyMessage: 'Restoring…' }),
+  );
+  assert.notEqual(
+    buildOnboardingCardRenderKey(baseArgs),
+    buildOnboardingCardRenderKey({
+      ...baseArgs,
+      view: { ...baseArgs.view, step: OnboardingStep.ClaimHandle },
+    }),
+  );
+
+  // waitForConfirmedHandle retries across stale pre-flush checkpoints until confirmed.
+  let syncCalls = 0;
+  let waitingNotices = 0;
+  const confirmed = await waitForConfirmedHandle({
+    syncFn: async () => { syncCalls += 1; },
+    isConfirmedFn: () => syncCalls >= 3,
+    maxAttempts: 5,
+    delayMs: 1,
+    sleepFn: async () => {},
+    onWaiting: () => { waitingNotices += 1; },
+  });
+  assert.equal(confirmed, true);
+  assert.equal(syncCalls, 3);
+  assert.equal(waitingNotices, 1);
+
+  // Fails cleanly (returns false) if never confirmed within maxAttempts.
+  let failedCalls = 0;
+  const notConfirmed = await waitForConfirmedHandle({
+    syncFn: async () => { failedCalls += 1; },
+    isConfirmedFn: () => false,
+    maxAttempts: 3,
+    delayMs: 1,
+    sleepFn: async () => {},
+  });
+  assert.equal(notConfirmed, false);
+  assert.equal(failedCalls, 3);
 });

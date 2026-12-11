@@ -857,10 +857,23 @@ async function initialize({ bundledWasmBindings = null } = {}) {
           renderBootVerifyCard(info, verifyHeading);
         }
       },
-      onPosture: posture => {
-        renderV2Posture(posture);
-        void onboarding.refresh();
-      },
+      onPosture: (() => {
+        let lastPostureKey = null;
+        return posture => {
+          renderV2Posture(posture);
+          const st = v2Runtime?.session?.getState?.();
+          const nextKey = [
+            posture?.gate ?? '',
+            posture?.reason ?? '',
+            String(posture?.treeSize ?? st?.treeSize ?? ''),
+            String(st?.liveEpoch ?? ''),
+          ].join('|');
+          if (nextKey !== lastPostureKey) {
+            lastPostureKey = nextKey;
+            void onboarding.refresh();
+          }
+        };
+      })(),
     });
   } catch (bootErr) {
     onboarding.dispose();
