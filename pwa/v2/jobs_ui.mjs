@@ -474,10 +474,11 @@ export function mountJobsController({
     });
     bodyInput.value = initial?.body ?? '';
 
+    const viewerHandle = ctx.view?.handle || ctx.vaultRecord?.handle || null;
     const attrSelect = (!initial && allowAnon)
       ? buildSelect(
         [
-          ['handle', ctx.vaultRecord?.handle ? `@${ctx.vaultRecord.handle}` : 'Your handle'],
+          ['handle', viewerHandle ? `@${viewerHandle}` : 'Your handle'],
           ['anonymous', 'No handle (anonymous)'],
         ],
         'handle',
@@ -563,7 +564,8 @@ export function mountJobsController({
     const disabled = Boolean(busyMessage);
     const settings = getCommunitySettings();
     const allowAnon = settings?.postingPolicy === PostingPolicy.AllowAnonymous;
-    const canWrite = Boolean(ctx.standing?.confirmedClaimSeq) && (allowAnon || Boolean(ctx.vaultRecord?.handle));
+    const viewerHandle = ctx.view?.handle || ctx.vaultRecord?.handle || null;
+    const canWrite = Boolean(ctx.standing?.confirmedClaimSeq) && (allowAnon || Boolean(viewerHandle));
     const isAdmin = Boolean(ctx.admin?.isAdmin);
     const isMod = Boolean(ctx.moderator?.isActive);
     const canModerate = isAdmin || isMod;
@@ -953,7 +955,7 @@ export function mountJobsController({
           const replyAttr = allowAnon
             ? buildSelect(
               [
-                ['handle', ctx.vaultRecord?.handle ? `@${ctx.vaultRecord.handle}` : 'Your handle'],
+                ['handle', viewerHandle ? `@${viewerHandle}` : 'Your handle'],
                 ['anonymous', 'No handle (anonymous)'],
               ],
               'handle',

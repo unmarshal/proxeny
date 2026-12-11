@@ -12,6 +12,7 @@ import {
   projectDmConversations,
   sealDirectMessage,
 } from './messages.mjs';
+import { findOwnedHandle } from './onboarding.mjs';
 import { countUnreadDirectMessages } from './unread.mjs';
 
 function el(tag, attrs = {}, children = []) {
@@ -103,6 +104,7 @@ export function mountMessagesController({
   onToggleSavedHandle,
   onToggleIgnoredPeer,
   onMarkDmsSeen = null,
+  onSelectPeer = null,
 }) {
   let active = false;
   let loading = false;
@@ -113,6 +115,7 @@ export function mountMessagesController({
   let selectedPeerPk = null;
   let draftNewPeerPk = '';
   let pendingDeleteMsgId = null;
+  let pendingFocusComposer = false;
   let verifiedItems = [];
   let loadedKey = null;
 
@@ -459,33 +462,65 @@ export function mountMessagesController({
     }
 
     // Left rail: Conversations + Saved handles
-    const convItems = conversations.length > 0
-      ? conversations.map(conv => {
-        const label = conv.peerHandle ? `@${conv.peerHandle}` : `key:${conv.peerPkHex.slice(0, 8)}`;
-        const isSelected = selectedPeerPk === conv.peerPkHex;
-        const peerUnread = unreadByPeer.get(conv.peerPkHex) ?? 0;
-        return el('li', {}, [
-          el('button', {
-            type: 'button',
-            'aria-pressed': isSelected ? 'true' : 'false',
-            onClick: () => {
-              selectedPeerPk = conv.peerPkHex;
-              pendingDeleteMsgId = null;
-              render();
-            },
-          }, [
-            el('strong', { textContent: `${peerUnread > 0 && !isSelected ? `● (${peerUnread}) ` : ''}${conv.ignored ? `${label} (archived)` : label}` }),
-            el('small', { textContent: `${conv.lastPreview.slice(0, 60)}${conv.lastCreatedAt ? ` · ${formatTimestamp(conv.lastCreatedAt)}` : ''}` }),
-          ]),
-        ]);
-      })
-      : [el('li', { className: 'intro-empty' }, [
+    const convItems = conversations.map(conv => {
+      const label = conv.peerHandle ? `@${conv.peerHandle}` : `key:${conv.peerPkHex.slice(0, 8)}`;
+      const isSelected = selectedPeerPk === conv.peerPkHex;
+      const peerUnread = unreadByPeer.get(conv.peerPkHex) ?? 0;
+      return el('li', {}, [
+        el('button', {
+          type: 'button',
+          'aria-pressed': isSelected ? 'true' : 'false',
+          onClick: () => {
+            selectedPeerPk = conv.peerPkHex;
+            showNewDm = false;
+            pendingDeleteMsgId = null;
+            onSelectPeer?.(conv.peerPkHex);
+            render();
+          },
+        }, [
+          el('strong', { textContent: `${peerUnread > 0 && !isSelected ? `● (${peerUnread}) ` : ''}${conv.ignored ? `${label} (archived)` : label}` }),
+          el('small', { textContent: `${conv.lastPreview.slice(0, 60)}${conv.lastCreatedAt ? ` · ${formatTimestamp(conv.lastCreatedAt)}` : ''}` }),
+        ]),
+      ]);
+    });
+
+    const selectedHasConv = Boolean(selectedPeerPk && conversations.some(c => c.peerPkHex === selectedPeerPk));
+    if (selectedPeerPk && !selectedHasConv) {
+      const draftPeer = peerByPk.get(selectedPeerPk) ?? null;
+      const fallbackOwned = !draftPeer
+        ? findOwnedHandle({ resolvedHandles: ctx.resolvedHandles, personaPkHex: selectedPeerPk })
+        : null;
+      const draftLabel = draftPeer?.handle
+        ? `@${draftPeer.handle}`
+        : (fallbackOwned?.handle ? `@${fallbackOwned.handle}` : `key:${selectedPeerPk.slice(0, 8)}`);
+      convItems.unshift(el('li', {}, [
+        el('button', {
+          type: 'button',
+          'aria-pressed': 'true',
+          onClick: () => {
+            showNewDm = false;
+            render();
+          },
+        }, [
+          el('strong', { textContent: draftLabel }),
+          el('small', { textContent: draftPeer ? 'New conversation' : `Not yet active in Term ${ctx.targetEpoch}` }),
+        ]),
+      ]));
+    }
+    if (convItems.length === 0) {
+      convItems.push(el('li', { className: 'intro-empty' }, [
         el('span', { className: 'hint', textContent: 'No conversations yet.' }),
-      ])];
+      ]));
+    }
 
     const savedNodes = [...savedSet].map(pk => {
       const peer = peerByPk.get(pk);
-      const label = peer ? `@${peer.handle}` : `key:${pk.slice(0, 10)}…`;
+      const fallbackOwned = !peer
+        ? findOwnedHandle({ resolvedHandles: ctx.resolvedHandles, personaPkHex: pk })
+        : null;
+      const label = peer
+        ? `@${peer.handle}`
+        : (fallbackOwned?.handle ? `@${fallbackOwned.handle}` : `key:${pk.slice(0, 10)}…`);
       return el('div', { className: 'field-row' }, [
         el('button', {
           type: 'button',
@@ -496,10 +531,10 @@ export function mountMessagesController({
               showIgnored = true;
             }
             selectedPeerPk = pk;
-            if (!allConversations.some(c => c.peerPkHex === pk)) {
-              draftNewPeerPk = pk;
-              showNewDm = true;
-            }
+            draftNewPeerPk = pk;
+            showNewDm = false;
+            pendingFocusComposer = true;
+            onSelectPeer?.(pk);
             render();
           },
         }),
@@ -536,9 +571,32 @@ export function mountMessagesController({
     // Right pane: Active conversation detail
     const activeConv = allConversations.find(c => c.peerPkHex === selectedPeerPk) ?? null;
     const activePeer = selectedPeerPk ? peerByPk.get(selectedPeerPk) ?? null : null;
+    const unavailableOwned = (selectedPeerPk && !activeConv && !activePeer)
+      ? findOwnedHandle({ resolvedHandles: ctx.resolvedHandles, personaPkHex: selectedPeerPk })
+      : null;
     let detailChildren;
+    let composerToFocus = null;
 
-    if (!activeConv && !activePeer) {
+    if (!activeConv && !activePeer && selectedPeerPk) {
+      const unavailableLabel = unavailableOwned?.handle
+        ? `@${unavailableOwned.handle}`
+        : `key:${selectedPeerPk.slice(0, 8)}`;
+      detailChildren = [
+        el('div', { className: 'chat-header' }, [
+          el('div', {}, [
+            el('h3', { textContent: unavailableLabel }),
+            el('span', { className: 'muted', textContent: `Not yet active in Term ${ctx.targetEpoch}` }),
+          ]),
+        ]),
+        el('div', { className: 'chat-empty' }, [
+          el('p', {
+            className: 'notice',
+            role: 'status',
+            textContent: `${unavailableLabel} has not claimed their Term ${ctx.targetEpoch} pass yet. Direct messages require both members to hold an active Term ${ctx.targetEpoch} key; you can message them as soon as they roll over.`,
+          }),
+        ]),
+      ];
+    } else if (!activeConv && !activePeer) {
       detailChildren = [
         el('div', { className: 'chat-empty' }, [
           el('p', {
@@ -631,10 +689,14 @@ export function mountMessagesController({
       ]);
 
       const replyInput = el('textarea', {
+        id: 'chat-reply-input',
         rows: '2',
         maxlength: String(MAX_DM_BODY_LEN),
         placeholder: `Message ${peerLabel}…`,
       });
+      if (pendingFocusComposer && activePeer) {
+        composerToFocus = replyInput;
+      }
       const sendRow = el('div', { className: 'actions' }, [
         el('button', {
           type: 'button',
@@ -663,6 +725,10 @@ export function mountMessagesController({
     const detail = el('section', { className: 'messages-detail' }, detailChildren);
     children.push(el('div', { className: 'messages-shell' }, [rail, detail]));
     rootEl.replaceChildren(...children);
+    if (composerToFocus && pendingFocusComposer) {
+      pendingFocusComposer = false;
+      queueMicrotask(() => composerToFocus.focus());
+    }
   }
 
   return {
@@ -676,11 +742,12 @@ export function mountMessagesController({
         render();
       }
     },
-    openConversationWithPeer(peerPkHex) {
-      selectedPeerPk = String(peerPkHex).toLowerCase();
-      draftNewPeerPk = selectedPeerPk;
-      const existing = verifiedItems.some(i => i.senderPkHex === selectedPeerPk || i.recipientPkHex === selectedPeerPk);
-      showNewDm = !existing;
+    openConversationWithPeer(peerPkHex, { focusComposer = true } = {}) {
+      selectedPeerPk = peerPkHex ? String(peerPkHex).toLowerCase() : null;
+      draftNewPeerPk = selectedPeerPk ?? '';
+      showNewDm = false;
+      pendingDeleteMsgId = null;
+      pendingFocusComposer = Boolean(focusComposer && selectedPeerPk);
       if (active) render();
     },
     refresh({ force = false } = {}) {

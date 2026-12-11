@@ -44,9 +44,11 @@ import { MAX_WRAPS_PER_OPEN, RolloverMode, selectUnwrappedPeerClaims } from './r
 import { mergeSeenObjectIds, parseTabSession, serializeTabSession } from './unread.mjs';
 import {
   createProtectedMemberVault,
+  deriveRolloverPersonaKeypair,
   generateRecoveryMnemonic,
   parseInviteBundle,
   parseRecoveryMnemonic,
+  RolloverHandleChoice,
   VaultStatus,
   VaultUnlockMethod,
 } from './vault.mjs';
@@ -176,6 +178,7 @@ export function mountOnboardingController({
   let quickUnlockPending = false;
   let quickUnlockError = null;
   let draftHandle = '';
+  let rolloverHandleChoice = RolloverHandleChoice.KeepExisting;
   // Ephemeral in-person Direct-Admit handshake state: { deploymentId, directoryId, keypair, qrText, sas, draftChallenge, draftConfirm }
   let directAdmitState = null;
   let lastView = null;
@@ -508,6 +511,14 @@ export function mountOnboardingController({
     render();
   }
 
+  function formatOnboardingError(err) {
+    const raw = err?.message || String(err);
+    if (/BanChunkCheck|ForceNotEqual/u.test(raw)) {
+      return 'This membership is on the community ban list and cannot enroll in this term.';
+    }
+    return raw;
+  }
+
   async function runBusy(label, fn) {
     busyMessage = label;
     errorMessage = null;
@@ -515,7 +526,7 @@ export function mountOnboardingController({
     try {
       await fn(setBusy);
     } catch (err) {
-      errorMessage = err?.message || String(err);
+      errorMessage = formatOnboardingError(err);
       onStatusError(errorMessage);
     } finally {
       busyMessage = null;
@@ -2098,6 +2109,32 @@ export function mountOnboardingController({
         ]);
       }
 
+      case OnboardingStep.BannedFromEpoch: {
+        return el('div', { className: 'card onboarding-card' }, [
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Access suspended' })]),
+          el('div', { className: 'panel-body stack' }, [
+            el('div', { className: 'onboarding-intro' }, [
+              el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch}` }),
+              el('h2', { textContent: `Your membership was suspended for Term ${view.targetEpoch}` }),
+              el('p', {
+                className: 'hint',
+                textContent: `This recovery phrase is on the community’s ban list for Term ${view.targetEpoch} and cannot enroll in new terms unless an administrator revokes the ban.`,
+              }),
+            ]),
+            el('div', { className: 'actions' }, [
+              el('button', {
+                id: 'btn-check-ban-status',
+                type: 'button',
+                className: 'secondary compact',
+                disabled,
+                textContent: 'Check status',
+                onClick: () => void runBusy('Checking community state…', () => runtime.sync()),
+              }),
+            ]),
+          ]),
+        ]);
+      }
+
       case OnboardingStep.ReadyToJoinEpoch: {
         if (view.rolloverSeparationBlocked) {
           const remSecs = computePauseRemainingSecs(session);
@@ -2199,6 +2236,90 @@ export function mountOnboardingController({
       }
 
       case OnboardingStep.ClaimRolloverPersona: {
+        const initialEp = BigInt(config?.genesis?.initial_epoch ?? 1);
+        const canRotateHandle = BigInt(view.targetEpoch) > initialEp && Boolean(view.standing?.hasPublishedName);
+        const activeHandleLabel = view.verifiedHandle?.handle
+          ? `@${view.verifiedHandle.handle}`
+          : (view.handle ? `@${view.handle}` : 'your current handle');
+        const viewerModStatus = resolvePersonaModeratorStatus({
+          protocolState: session?.getState?.() ?? null,
+          personaPkHex: view.identity?.personaPk0Hex,
+        });
+
+        const buildHandleChoiceBox = () => {
+          if (!canRotateHandle) return null;
+          const keepRadio = el('input', {
+            type: 'radio',
+            name: 'rollover-handle-choice',
+            value: RolloverHandleChoice.KeepExisting,
+          });
+          keepRadio.checked = rolloverHandleChoice === RolloverHandleChoice.KeepExisting;
+          keepRadio.addEventListener('change', () => {
+            rolloverHandleChoice = RolloverHandleChoice.KeepExisting;
+            render();
+          });
+
+          const rotateRadio = el('input', {
+            type: 'radio',
+            name: 'rollover-handle-choice',
+            value: RolloverHandleChoice.RotateFresh,
+          });
+          rotateRadio.checked = rolloverHandleChoice === RolloverHandleChoice.RotateFresh;
+          rotateRadio.addEventListener('change', () => {
+            rolloverHandleChoice = RolloverHandleChoice.RotateFresh;
+            render();
+          });
+
+          return el('div', { className: 'stack divider', id: 'rollover-handle-choice-group' }, [
+            el('span', { className: 'eyebrow', textContent: 'Handle for this term' }),
+            el('label', { className: 'onboarding-check' }, [
+              keepRadio,
+              el('span', { textContent: `Keep ${activeHandleLabel} (keeps your handle and message history)` }),
+            ]),
+            el('label', { className: 'onboarding-check' }, [
+              rotateRadio,
+              el('span', { textContent: `Rotate to a fresh @handle (unlinkable new identity for Term ${view.targetEpoch})` }),
+            ]),
+            rolloverHandleChoice === RolloverHandleChoice.RotateFresh && viewerModStatus.isAccepted
+              ? el('p', {
+                className: 'hint',
+                textContent: 'Note: your moderator standing is bound to your current handle and will not carry over if you rotate.',
+              })
+              : null,
+          ]);
+        };
+
+        const runRolloverClaim = async ({ override = false } = {}) => {
+          const entropy = hexToBytes(vaultRecord.entropyHex);
+          const choice = canRotateHandle ? rolloverHandleChoice : RolloverHandleChoice.KeepExisting;
+          const { personaSeed } = deriveRolloverPersonaKeypair({
+            entropy,
+            deploymentId: config.deploymentId,
+            targetEpoch: BigInt(view.targetEpoch),
+            choice,
+            currentIdentity: view.identity,
+          });
+          if (override) {
+            runtime?.setLeaseRenewalPaused?.(false);
+          }
+          await session.claimPersona({
+            epoch: BigInt(view.targetEpoch),
+            slot: 0,
+            entropy,
+            personaSeed,
+            ...(override ? { modeOverride: RolloverMode.EmergencyZeroLead } : {}),
+          });
+          if (choice === RolloverHandleChoice.RotateFresh) {
+            draftHandle = '';
+            const saved = await activeVault.save({ ...vaultRecord, handle: null, handleClaimSeq: null });
+            if (saved.status !== VaultStatus.Saved) {
+              throw new Error(`Could not update vault handle state (${saved.status})`);
+            }
+          }
+          rolloverHandleChoice = RolloverHandleChoice.KeepExisting;
+          await runtime.sync();
+        };
+
         if (view.rolloverSeparationBlocked) {
           const remSecs = computePauseRemainingSecs(session);
           const countdownText = remSecs === null
@@ -2225,19 +2346,10 @@ export function mountOnboardingController({
               type: 'button',
               className: 'compact',
               disabled,
-              textContent: `Claim Term ${view.targetEpoch} pass now (zero-lead override)`,
-              onClick: () => void runBusy('Generating zero-knowledge claim proof…', async () => {
-                const entropy = hexToBytes(vaultRecord.entropyHex);
-                runtime?.setLeaseRenewalPaused?.(false);
-                await session.claimPersona({
-                  epoch: BigInt(view.targetEpoch),
-                  slot: 0,
-                  entropy,
-                  personaSeed: view.identity.personaSeed0,
-                  modeOverride: RolloverMode.EmergencyZeroLead,
-                });
-                await runtime.sync();
-              }),
+              textContent: rolloverHandleChoice === RolloverHandleChoice.RotateFresh && canRotateHandle
+                ? `Claim fresh Term ${view.targetEpoch} pass now (zero-lead override)`
+                : `Claim Term ${view.targetEpoch} pass now (zero-lead override)`,
+              onClick: () => void runBusy('Generating zero-knowledge claim proof…', () => runRolloverClaim({ override: true })),
             }));
           }
           return el('div', { className: 'card onboarding-card' }, [
@@ -2262,6 +2374,7 @@ export function mountOnboardingController({
                   textContent: 'This community permits zero-lead rollovers: you can wait out the countdown above (recommended for privacy) or use the manual override below, which may let the server correlate timing with your enrollment.',
                 })
                 : null,
+              view.isZeroLeadEpoch ? buildHandleChoiceBox() : null,
               el('div', { className: 'actions' }, pauseActions),
             ]),
           ]);
@@ -2276,26 +2389,20 @@ export function mountOnboardingController({
               el('p', {
                 className: 'hint',
                 textContent: view.boardKeyHex
-                  ? `You are on the Term ${view.targetEpoch} roll. Claim your Term ${view.targetEpoch} pass to continue with your existing handle.`
-                  : `You are on the Term ${view.targetEpoch} roll. Claim your new anonymous persona key so an administrator or peer can deliver this term’s encrypted community key to you.`,
+                  ? `You are on the Term ${view.targetEpoch} roll. Keep ${activeHandleLabel} or rotate to a fresh unlinkable handle for Term ${view.targetEpoch}.`
+                  : `You are on the Term ${view.targetEpoch} roll. Claim your Term ${view.targetEpoch} pass so an administrator or peer can deliver this term’s encrypted community key to you.`,
               }),
             ]),
+            buildHandleChoiceBox(),
             el('button', {
               id: 'btn-claim-rollover-persona',
               type: 'button',
               className: 'onboarding-cta',
               disabled,
-              textContent: `Claim Term ${view.targetEpoch} pass`,
-              onClick: () => void runBusy('Generating zero-knowledge claim proof…', async () => {
-                const entropy = hexToBytes(vaultRecord.entropyHex);
-                await session.claimPersona({
-                  epoch: BigInt(view.targetEpoch),
-                  slot: 0,
-                  entropy,
-                  personaSeed: view.identity.personaSeed0,
-                });
-                await runtime.sync();
-              }),
+              textContent: rolloverHandleChoice === RolloverHandleChoice.RotateFresh && canRotateHandle
+                ? `Claim fresh Term ${view.targetEpoch} pass & pick @handle`
+                : `Claim Term ${view.targetEpoch} pass`,
+              onClick: () => void runBusy('Generating zero-knowledge claim proof…', () => runRolloverClaim({ override: false })),
             }),
           ]),
         ]);
@@ -2912,6 +3019,7 @@ export function mountOnboardingController({
       quickUnlockPending = false;
       quickUnlockError = null;
       draftHandle = '';
+      rolloverHandleChoice = RolloverHandleChoice.KeepExisting;
       directAdmitState = null;
       resolvedHandles = null;
       resolvedHandlesCacheKey = null;

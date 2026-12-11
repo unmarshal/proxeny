@@ -1193,7 +1193,6 @@ details code {
   border: 1px solid var(--line-strong);
   background: var(--surface);
   border-radius: var(--r-md);
-  overflow: hidden;
 }
 
 .board-head {
@@ -1399,13 +1398,64 @@ progress.poll-progress::-moz-progress-bar {
 }
 
 .handle-menu {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 196px;
+  padding: 5px;
+  gap: 2px;
   border: 1px solid var(--line-strong);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-md);
   background: var(--surface);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+
+.handle-menu-title {
+  padding: 4px 10px 6px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.outline-footer .handle-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  text-align: left;
+  white-space: nowrap;
+  min-height: 32px;
+}
+
+.outline-footer .handle-menu button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.outline-footer .handle-menu button.handle-menu-danger {
+  color: var(--danger);
+}
+
+.outline-footer .handle-menu button.handle-menu-danger:hover:not(:disabled) {
+  background: var(--danger-tint);
+  color: var(--danger);
 }
 
 .outline-author-self {

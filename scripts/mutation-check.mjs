@@ -1797,6 +1797,14 @@ const MUTANTS = [
     description: 'deriveOnboardingView ignores joinCommitment and traps a second member on AwaitEnrollmentSeal',
   },
   {
+    id: 'AD10',
+    file: 'pwa/v2/unread.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '    // RevokeBan tombstones the slot by zeroing tag_nonce.\n    if (tagNonce === 0n) continue;',
+    replacement: '    // RevokeBan tombstones the slot by zeroing tag_nonce.\n    if (false) continue;',
+    description: 'listActiveBannedHandles fails to exclude tombstoned (revoked) ban slots',
+  },
+  {
     id: 'OB10',
     file: 'pwa/v2/vault.mjs',
     suite: 'tests/v2/onboarding.mjs',

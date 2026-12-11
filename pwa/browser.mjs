@@ -18,6 +18,7 @@ import { defaultCommunitySettings } from './v2/community_settings.mjs';
 import { parseGuideBlocks, renderGuideBlocks } from './v2/guide.mjs';
 import { mountJobsController } from './v2/jobs_ui.mjs';
 import { mountMessagesController } from './v2/messages_ui.mjs';
+import { formatNavHash, HistoryAction, NavRouteKind, parseNavHash, resolvePermittedTab } from './v2/navigation.mjs';
 import { OnboardingStep } from './v2/onboarding.mjs';
 import { mountOnboardingController } from './v2/onboarding_ui.mjs';
 import { mountPollsController } from './v2/polls_ui.mjs';
@@ -404,9 +405,64 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   let jobs = null;
   let onboarding = null;
   let settingsLoadedOnUnlock = false;
+  let navInitializedForUnlock = false;
+  let activeMessagePeerPk = null;
   const getEffectiveCommunitySettings = () => communitySettings ?? defaultCommunitySettings(v2Runtime?.config);
+
+  function updateBrowserHistory({ tab, peerPk = null, historyAction = HistoryAction.Push }) {
+    if (historyAction === HistoryAction.None || typeof window === 'undefined' || !window.history) return;
+    if (window.location.hash.startsWith('#invite=')) return;
+    const nextHash = formatNavHash({ tab, peerPk });
+    if (window.location.hash === nextHash) return;
+    const nextUrl = window.location.pathname + window.location.search + nextHash;
+    const stateObj = { tab, peerPk: tab === 'messages' ? (peerPk ?? null) : null };
+    try {
+      if (historyAction === HistoryAction.Replace) {
+        window.history.replaceState(stateObj, '', nextUrl);
+      } else {
+        window.history.pushState(stateObj, '', nextUrl);
+      }
+    } catch { /* Ignore restricted history APIs. */ }
+  }
+
+  function navigateTo(tab, { peerPk = undefined, historyAction = HistoryAction.Push, focusComposer = false } = {}) {
+    const ctx = onboarding?.getContext?.() ?? {};
+    const isAdmin = Boolean(ctx.admin?.isAdmin);
+    const jobsEnabled = Boolean(v2Runtime?.config?.features?.jobs);
+    const permitted = resolvePermittedTab({ tab, isAdmin, jobsEnabled });
+    activeMemberTab = permitted;
+    activeMessagePeerPk = permitted === 'messages' ? (peerPk ?? null) : null;
+    persistActiveTab(permitted);
+    if (permitted === 'messages' && peerPk !== undefined) {
+      messages?.openConversationWithPeer(peerPk, { focusComposer });
+    }
+    updateBrowserHistory({ tab: permitted, peerPk: activeMessagePeerPk, historyAction });
+    syncMemberTabs({ view: ctx.view, admin: ctx.admin });
+  }
+
   const syncMemberTabs = ({ view, admin: adminInfo } = {}) => {
     const canShowTabs = view?.step === OnboardingStep.EnrolledReady && Boolean(view?.boardKeyHex);
+    const isAdmin = Boolean(adminInfo?.isAdmin ?? onboarding?.getContext?.()?.admin?.isAdmin);
+    const jobsEnabled = Boolean(v2Runtime?.config?.features?.jobs);
+    if (canShowTabs && !navInitializedForUnlock) {
+      navInitializedForUnlock = true;
+      const parsed = parseNavHash(window.location.hash);
+      if (parsed.kind === NavRouteKind.Tab) {
+        activeMemberTab = resolvePermittedTab({ tab: parsed.tab, isAdmin, jobsEnabled });
+        activeMessagePeerPk = activeMemberTab === 'messages' ? parsed.peerPk : null;
+        if (activeMemberTab === 'messages' && parsed.peerPk) {
+          messages?.openConversationWithPeer(parsed.peerPk, { focusComposer: false });
+        }
+        persistActiveTab(activeMemberTab);
+      }
+      updateBrowserHistory({
+        tab: resolvePermittedTab({ tab: activeMemberTab, isAdmin, jobsEnabled }),
+        peerPk: activeMessagePeerPk,
+        historyAction: HistoryAction.Replace,
+      });
+    } else if (!canShowTabs) {
+      navInitializedForUnlock = false;
+    }
     if (canShowTabs && !settingsLoadedOnUnlock) {
       settingsLoadedOnUnlock = true;
       void board?.refresh({ force: true });
@@ -415,8 +471,6 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     } else if (!canShowTabs) {
       settingsLoadedOnUnlock = false;
     }
-    const isAdmin = Boolean(adminInfo?.isAdmin ?? onboarding?.getContext?.()?.admin?.isAdmin);
-    const jobsEnabled = Boolean(v2Runtime?.config?.features?.jobs);
     const effectiveSettings = getEffectiveCommunitySettings();
     const guideText = effectiveSettings?.guideBody ?? '';
     const guideTitle = effectiveSettings?.guideTitle || 'Community guide';
@@ -491,6 +545,10 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       messages.refresh();
     },
     onMarkDmsSeen: dmIds => onboarding.markDmsSeen(dmIds),
+    onSelectPeer: peerPkHex => {
+      activeMessagePeerPk = peerPkHex ?? null;
+      updateBrowserHistory({ tab: 'messages', peerPk: activeMessagePeerPk, historyAction: HistoryAction.Push });
+    },
   });
 
   board = mountBoardController({
@@ -503,10 +561,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       board.refresh();
     },
     onDirectMessage: peerPkHex => {
-      activeMemberTab = 'messages';
-      persistActiveTab('messages');
-      messages.openConversationWithPeer(peerPkHex);
-      syncMemberTabs({ view: onboarding.getContext().view });
+      navigateTo('messages', { peerPk: peerPkHex, historyAction: HistoryAction.Push, focusComposer: true });
     },
     onMarkRepliesSeen: replyIds => onboarding.markRepliesSeen(replyIds),
     onCommunitySettings: nextSettings => {
@@ -518,10 +573,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       jobs?.refresh();
     },
     onOpenMembership: () => {
-      activeMemberTab = 'membership';
-      persistActiveTab('membership');
-      const ctx = onboarding.getContext();
-      syncMemberTabs({ view: ctx.view, admin: ctx.admin });
+      navigateTo('membership', { historyAction: HistoryAction.Push });
     },
   });
 
@@ -559,10 +611,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     getContext: () => onboarding.getContext(),
     getCommunitySettings: getEffectiveCommunitySettings,
     onDirectMessage: peerPkHex => {
-      activeMemberTab = 'messages';
-      persistActiveTab('messages');
-      messages.openConversationWithPeer(peerPkHex);
-      syncMemberTabs({ view: onboarding.getContext().view });
+      navigateTo('messages', { peerPk: peerPkHex, historyAction: HistoryAction.Push, focusComposer: true });
     },
     onMarkJobsRepliesSeen: replyIds => onboarding.markJobsRepliesSeen(replyIds),
   });
@@ -570,10 +619,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   const tabOrder = ['board', 'messages', 'polls', 'membership', 'admin', 'jobs'];
   for (const [key, btn] of Object.entries(tabButtons)) {
     btn?.addEventListener('click', () => {
-      activeMemberTab = key;
-      persistActiveTab(key);
-      const ctx = onboarding.getContext();
-      syncMemberTabs({ view: ctx.view, admin: ctx.admin });
+      navigateTo(key, { historyAction: HistoryAction.Push });
     });
     btn?.addEventListener('keydown', ev => {
       if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
@@ -583,13 +629,27 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       ev.preventDefault();
       const offset = ev.key === 'ArrowRight' ? 1 : -1;
       const nextKey = visibleKeys[(idx + offset + visibleKeys.length) % visibleKeys.length];
-      activeMemberTab = nextKey;
-      persistActiveTab(nextKey);
-      const ctx = onboarding.getContext();
-      syncMemberTabs({ view: ctx.view, admin: ctx.admin });
+      navigateTo(nextKey, { historyAction: HistoryAction.Push });
       tabButtons[nextKey]?.focus();
     });
   }
+
+  function onPopState() {
+    const parsed = parseNavHash(window.location.hash);
+    if (parsed.kind === NavRouteKind.Invite) return;
+    const ctx = onboarding?.getContext?.();
+    const canShowTabs = ctx?.view?.step === OnboardingStep.EnrolledReady && Boolean(ctx?.view?.boardKeyHex);
+    if (!canShowTabs) return;
+    if (parsed.kind === NavRouteKind.Tab) {
+      navigateTo(parsed.tab, {
+        peerPk: parsed.tab === 'messages' ? parsed.peerPk : undefined,
+        historyAction: HistoryAction.None,
+      });
+    } else if (parsed.kind === NavRouteKind.Empty) {
+      navigateTo('board', { historyAction: HistoryAction.None });
+    }
+  }
+  window.addEventListener('popstate', onPopState);
 
   document.addEventListener('keydown', ev => {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
@@ -603,18 +663,21 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       if (ev.key === '5' && !ctx.admin?.isAdmin) return;
       if (ev.key === '6' && !v2Runtime?.config?.features?.jobs) return;
       ev.preventDefault();
-      activeMemberTab = tabOrder[Number(ev.key) - 1];
-      persistActiveTab(activeMemberTab);
-      syncMemberTabs({ view: ctx.view, admin: ctx.admin });
+      navigateTo(tabOrder[Number(ev.key) - 1], { historyAction: HistoryAction.Push });
     }
   });
 
   lockBtnEl?.addEventListener('click', () => {
     activeMemberTab = 'board';
+    activeMessagePeerPk = null;
     communitySettings = null;
     settingsLoadedOnUnlock = false;
+    navInitializedForUnlock = false;
     if (tabStorageKey) {
       try { sessionStorage.removeItem(tabStorageKey); } catch { /* Ignore unavailable sessionStorage. */ }
+    }
+    if (!window.location.hash.startsWith('#invite=')) {
+      try { window.history.replaceState(null, '', window.location.pathname + window.location.search); } catch { /* Ignore */ }
     }
     qrScanner.close();
     board.setActive(false);
@@ -858,6 +921,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       return posture;
     },
     dispose: () => {
+      window.removeEventListener('popstate', onPopState);
       qrScanner.close();
       jobs.dispose();
       admin.dispose();

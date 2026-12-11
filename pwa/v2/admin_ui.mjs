@@ -7,12 +7,14 @@ import {
   buildMemberStandingGovernancePayload,
   buildNextModeratorRoster,
   computeDirectAdmitSas,
+  describeNextEpochStatus,
   encodeDirectAdmitChallenge,
   encodeDirectAdmitConfirm,
   formatV2InviteCsv,
   formatV2InviteUrlsTxt,
   MemberStandingOp,
   ModeratorRosterOp,
+  NextEpochStatus,
   parseScannedQrPayload,
   resolvePersonaModeratorStatus,
   ScannedQrKind,
@@ -29,7 +31,13 @@ import {
 } from './community_settings.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import { parseGuideBlocks, renderGuideBlocks } from './guide.mjs';
-import { buildServerMuteAction, listServerMutedPersonas, ServerMuteOp } from './unread.mjs';
+import {
+  buildRevokeBanGovernancePayload,
+  buildServerMuteAction,
+  listActiveBannedHandles,
+  listServerMutedPersonas,
+  ServerMuteOp,
+} from './unread.mjs';
 import { encodeInviteBundleFragment } from './vault.mjs';
 
 function el(tag, attrs = {}, children = []) {
@@ -145,6 +153,15 @@ export function mountAdminController({
   let draftGuideBody = '';
   let draftPostingPolicy = null;
   let lastRenderedEpoch = null;
+  let pendingEpochTimer = null;
+  let pendingEpochSyncInFlight = false;
+
+  function stopPendingEpochTimer() {
+    if (pendingEpochTimer !== null) {
+      window.clearInterval(pendingEpochTimer);
+      pendingEpochTimer = null;
+    }
+  }
 
   async function publishCommunitySetting(ctx, op, fields) {
     if (!ctx?.standing?.confirmedClaimSeq || !ctx?.identity?.personaSeed0 || !ctx?.vaultRecord?.entropyHex) {
@@ -318,6 +335,54 @@ export function mountAdminController({
     const thresholdM = Number(adminSet.threshold_m ?? 1);
     const totalAdmins = Array.isArray(adminSet.members) ? adminSet.members.length : 1;
     const canSoloOpen = thresholdM === 1;
+    const nextEpochInfo = describeNextEpochStatus({
+      protocolState: state,
+      liveEpoch: ep,
+      nowSec: Math.floor(Date.now() / 1000),
+    });
+    const isNextEpochPending = nextEpochInfo.status === NextEpochStatus.PendingActivation;
+    if (isNextEpochPending) {
+      confirmOpenNextEpoch = false;
+      if (pendingEpochTimer === null) {
+        let ticksPastZero = 0;
+        pendingEpochTimer = window.setInterval(() => {
+          const liveCtx = getContext();
+          const liveState = liveCtx?.protocolState;
+          if (!active || !liveState || !liveCtx?.targetEpoch) {
+            stopPendingEpochTimer();
+            return;
+          }
+          const latestInfo = describeNextEpochStatus({
+            protocolState: liveState,
+            liveEpoch: BigInt(liveCtx.targetEpoch),
+            nowSec: Math.floor(Date.now() / 1000),
+          });
+          if (latestInfo.status !== NextEpochStatus.PendingActivation) {
+            stopPendingEpochTimer();
+            render();
+            return;
+          }
+          const badgeEl = document.getElementById('admin-next-term-countdown');
+          if (badgeEl) {
+            badgeEl.textContent = latestInfo.remainingSecs && latestInfo.remainingSecs > 0
+              ? `Term ${latestInfo.epoch} · activates in ${latestInfo.remainingSecs}s`
+              : `Term ${latestInfo.epoch} · activating shortly…`;
+          }
+          if ((latestInfo.remainingSecs ?? 0) <= 0 && !pendingEpochSyncInFlight && !busyMessage) {
+            ticksPastZero += 1;
+            if (ticksPastZero === 1 || ticksPastZero % 5 === 0) {
+              pendingEpochSyncInFlight = true;
+              void liveCtx.runtime.sync()
+                .then(() => onSynced())
+                .catch(() => {})
+                .finally(() => { pendingEpochSyncInFlight = false; });
+            }
+          }
+        }, 1000);
+      }
+    } else {
+      stopPendingEpochTimer();
+    }
 
     const termsCard = el('section', { className: 'card' }, [
       el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Terms and the roll' })]),
@@ -330,6 +395,18 @@ export function mountAdminController({
           el('span', { className: 'eyebrow', textContent: 'Current term' }),
           el('span', { className: 'badge standing', textContent: `Term ${ctx.targetEpoch}` }),
         ]),
+        isNextEpochPending
+          ? el('div', { className: 'field-row' }, [
+            el('span', { className: 'eyebrow', textContent: 'Next term' }),
+            el('span', {
+              id: 'admin-next-term-countdown',
+              className: 'badge neutral',
+              textContent: nextEpochInfo.remainingSecs && nextEpochInfo.remainingSecs > 0
+                ? `Term ${nextEpochInfo.epoch} · activates in ${nextEpochInfo.remainingSecs}s`
+                : `Term ${nextEpochInfo.epoch} · activating shortly…`,
+            }),
+          ])
+          : null,
         el('div', { className: 'field-row' }, [
           el('span', { className: 'eyebrow', textContent: 'Admin quorum' }),
           el('span', { className: 'muted mono', textContent: `${thresholdM}-of-${totalAdmins} (you are #${ctx.admin.index + 1})` }),
@@ -361,7 +438,7 @@ export function mountAdminController({
               statusMessage = `Uploaded board-key wraps for ${claimSeqs.length} member claim(s).`;
             }),
           }),
-          canSoloOpen
+          canSoloOpen && !isNextEpochPending
             ? el('button', {
               id: 'admin-open-next',
               type: 'button',
@@ -375,7 +452,7 @@ export function mountAdminController({
             })
             : null,
         ]),
-        confirmOpenNextEpoch
+        confirmOpenNextEpoch && !isNextEpochPending
           ? el('div', { className: 'actions inline-confirmation' }, [
             el('span', { className: 'hint', textContent: `Open Term ${String(ep + 1n)} with a fresh community key?` }),
             el('button', {
@@ -890,16 +967,98 @@ export function mountAdminController({
       })
       : [el('p', { className: 'hint', textContent: 'No muted handles.' })];
 
-    const modsCard = el('section', { className: 'card' }, [
+    const bannedList = listActiveBannedHandles({
+      protocolState: state,
+      resolvedHandles: ctx.resolvedHandles,
+    });
+    const bannedRows = bannedList.length > 0
+      ? bannedList.map(entry => {
+        const label = entry.handle
+          ? `@${entry.handle}`
+          : (entry.claimSeq ? `claim #${entry.claimSeq}` : `ban #${entry.banId}`);
+        const metaParts = [label];
+        if (entry.epoch) metaParts.push(`Term ${entry.epoch}`);
+        if (entry.reason) metaParts.push(entry.reason);
+        const isSelf = Boolean(entry.personaPkHex && entry.personaPkHex === ctx.identity?.personaPk0Hex);
+        const confirmKey = `revokeban:${entry.banId}`;
+        let actionNode = null;
+        if (!isSelf && canSoloOpen) {
+          actionNode = el('button', {
+            type: 'button',
+            className: 'secondary compact',
+            disabled,
+            textContent: 'Revoke ban',
+            onClick: () => {
+              pendingConfirm = {
+                key: confirmKey,
+                title: `Revoke ban for ${label}`,
+                does: `Submits a signed RevokeBan governance leaf for ban #${entry.banId}, removing ${label} from the global ban list.`,
+                tone: ConfirmTone.Standard,
+                confirmLabel: 'Revoke ban',
+                run: () => runBusy(`Revoking ban for ${label}…`, async () => {
+                  const payload = buildRevokeBanGovernancePayload({
+                    targetBanId: entry.banId,
+                    reason: 'ban revoked by administrator',
+                  });
+                  await ctx.session.submitGovernance({
+                    payload,
+                    admins: [ctx.admin.actor],
+                  });
+                  await ctx.runtime.sync();
+                  await onSynced();
+                  statusMessage = `Revoked ban for ${label}.`;
+                }),
+              };
+              render();
+            },
+          });
+        } else if (!isSelf && !canSoloOpen) {
+          actionNode = el('span', { className: 'hint', textContent: `Requires ${thresholdM}-of-${totalAdmins} quorum` });
+        }
+        return el('div', { className: 'stack' }, [
+          el('div', { className: 'field-row' }, [
+            el('span', { className: 'mono', textContent: metaParts.join(' · ') }),
+            actionNode,
+          ]),
+          pendingConfirm?.key === confirmKey
+            ? buildInlineConfirmCard({
+              title: pendingConfirm.title,
+              does: pendingConfirm.does,
+              confirmLabel: pendingConfirm.confirmLabel,
+              tone: pendingConfirm.tone,
+              disabled,
+              onConfirm: () => {
+                const runFn = pendingConfirm.run;
+                pendingConfirm = null;
+                void runFn();
+              },
+              onCancel: () => {
+                pendingConfirm = null;
+                render();
+              },
+            })
+            : null,
+        ]);
+      })
+      : [el('p', { className: 'hint', textContent: 'No banned handles.' })];
+
+    const modsCard = el('section', { className: 'card', id: 'admin-mods-card' }, [
       el('div', { className: 'panel-head' }, [
-        el('h3', { textContent: 'Moderators & Muted Handles' }),
-        el('span', { className: 'badge neutral', textContent: `${activeMods.size} active · ${serverMutedList.length} muted` }),
+        el('h3', { textContent: 'Moderators, Muted & Banned' }),
+        el('span', {
+          className: 'badge neutral',
+          textContent: `${activeMods.size} mod · ${serverMutedList.length} muted · ${bannedList.length} banned`,
+        }),
       ]),
       el('div', { className: 'panel-body stack' }, [
         ...modRows,
         el('div', { className: 'divider stack' }, [
           el('span', { className: 'eyebrow', textContent: 'Muted handles' }),
           ...mutedRows,
+        ]),
+        el('div', { className: 'divider stack', id: 'admin-banned-handles' }, [
+          el('span', { className: 'eyebrow', textContent: 'Banned handles' }),
+          ...bannedRows,
         ]),
         el('details', { className: 'divider' }, [
           el('summary', { textContent: 'Hide object by ID' }),
@@ -1254,6 +1413,7 @@ export function mountAdminController({
     setActive(isActive) {
       active = Boolean(isActive);
       if (!active) {
+        stopPendingEpochTimer();
         statusMessage = null;
         errorMessage = null;
         pendingConfirm = null;
@@ -1264,6 +1424,7 @@ export function mountAdminController({
       if (active) render();
     },
     dispose() {
+      stopPendingEpochTimer();
       active = false;
       pendingDirectAdmit = null;
       completedDirectAdmit = null;

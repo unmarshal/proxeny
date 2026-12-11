@@ -280,3 +280,96 @@ export function buildBanHandleTagAction({
     reason: cleanModReason(reason, 'banned by moderator'),
   };
 }
+
+/**
+ * Pure projection of currently active cryptographic handle bans from `protocolState.globalBans`,
+ * skipping tombstoned (`tagNonce === 0n`) slots revoked via `RevokeBan`, and resolving each
+ * ban's `@handle`, `claimSeq`, `epoch`, and moderation `reason` where available.
+ */
+export function listActiveBannedHandles({ protocolState, resolvedHandles = null } = {}) {
+  const globalBans = Array.isArray(protocolState?.globalBans) ? protocolState.globalBans : [];
+  if (globalBans.length === 0) return [];
+
+  const handleByPk = new Map();
+  if (resolvedHandles?.owners instanceof Map) {
+    for (const [h, owner] of resolvedHandles.owners.entries()) {
+      if (owner?.personaPk instanceof Uint8Array) {
+        handleByPk.set(bytesToHex(owner.personaPk).toLowerCase(), h);
+      } else if (typeof owner?.personaPk === 'string') {
+        handleByPk.set(owner.personaPk.toLowerCase(), h);
+      }
+    }
+  }
+
+  const claimByBanKey = new Map();
+  if (protocolState?.claims instanceof Map) {
+    for (const [seq, claim] of protocolState.claims.entries()) {
+      if (claim?.tagNonce == null || claim?.tag == null) continue;
+      const key = `${String(BigInt(claim.tagNonce))}:${String(BigInt(claim.tag))}`;
+      if (!claimByBanKey.has(key)) {
+        claimByBanKey.set(key, {
+          claimSeq: String(seq),
+          epoch: claim.epoch != null ? String(claim.epoch) : null,
+          personaPkHex: typeof claim.pk === 'string' ? claim.pk.toLowerCase() : null,
+        });
+      }
+    }
+  }
+
+  const modInfoByTag = new Map();
+  const modLog = protocolState?.moderationLog;
+  if (modLog instanceof Map) {
+    const ordered = [...modLog.entries()].sort((a, b) => (BigInt(a[0]) < BigInt(b[0]) ? -1 : 1));
+    for (const [, entry] of ordered) {
+      const action = entry?.action ?? entry;
+      if (action?.kind !== 'BanHandleTag' || action.target_tag == null) continue;
+      modInfoByTag.set(String(action.target_tag), {
+        reason: typeof action.reason === 'string' ? action.reason : '',
+        claimSeq: action.target_claim_log_seq != null ? String(action.target_claim_log_seq) : null,
+        epoch: action.epoch != null ? String(action.epoch) : null,
+      });
+    }
+  }
+
+  const out = [];
+  for (let idx = 0; idx < globalBans.length; idx += 1) {
+    const pair = globalBans[idx];
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const tagNonce = BigInt(pair[0]);
+    const tag = BigInt(pair[1]);
+    // RevokeBan tombstones the slot by zeroing tag_nonce.
+    if (tagNonce === 0n) continue;
+    const key = `${String(tagNonce)}:${String(tag)}`;
+    const matchedClaim = claimByBanKey.get(key) ?? null;
+    const modInfo = modInfoByTag.get(String(tag)) ?? null;
+    const personaPkHex = matchedClaim?.personaPkHex ?? null;
+    const handle = personaPkHex ? (handleByPk.get(personaPkHex) ?? null) : null;
+    out.push({
+      banId: String(idx),
+      tagNonce: String(tagNonce),
+      tag: String(tag),
+      handle,
+      personaPkHex,
+      claimSeq: matchedClaim?.claimSeq ?? modInfo?.claimSeq ?? null,
+      epoch: matchedClaim?.epoch ?? modInfo?.epoch ?? null,
+      reason: modInfo?.reason ?? '',
+    });
+  }
+
+  return out.sort((a, b) => Number(a.banId) - Number(b.banId));
+}
+
+/**
+ * Builds a validated `RevokeBan` authority governance payload.
+ */
+export function buildRevokeBanGovernancePayload({ targetBanId, reason = 'ban revoked by administrator' }) {
+  const banIdStr = String(targetBanId ?? '').trim();
+  if (!DECIMAL_RE.test(banIdStr)) {
+    throw new Error('targetBanId must be a canonical non-negative integer');
+  }
+  return {
+    kind: 'RevokeBan',
+    target_ban_id: banIdStr,
+    reason: cleanModReason(reason, 'ban revoked by administrator'),
+  };
+}

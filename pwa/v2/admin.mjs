@@ -434,6 +434,45 @@ export function formatV2InviteUrlsTxt(invites) {
     .join('\n') + '\n';
 }
 
+export const NextEpochStatus = Object.freeze({
+  CanOpen: 'can_open',
+  PendingActivation: 'pending_activation',
+});
+
+/**
+ * Pure inspection of whether the next term is already opened and awaiting activation
+ * (`latestEpoch > liveEpoch`) so Administration hides "Open Term N" and shows a live countdown
+ * instead of allowing a duplicate OpenEpoch call with a mismatched previousBoardKey.
+ */
+export function describeNextEpochStatus({ protocolState, liveEpoch, nowSec }) {
+  const live = BigInt(liveEpoch);
+  const latest = protocolState?.latestEpoch != null ? BigInt(protocolState.latestEpoch) : null;
+  if (latest !== null && latest > live) {
+    let opensAtSecs = null;
+    try {
+      const rec = protocolState.epochRecord?.(latest);
+      if (rec?.opensAtSecs != null) opensAtSecs = Number(rec.opensAtSecs);
+    } catch {
+      opensAtSecs = null;
+    }
+    const remainingSecs = (opensAtSecs !== null && Number.isFinite(nowSec))
+      ? Math.max(0, Math.ceil(opensAtSecs - nowSec))
+      : null;
+    return {
+      status: NextEpochStatus.PendingActivation,
+      epoch: String(latest),
+      opensAtSecs,
+      remainingSecs,
+    };
+  }
+  return {
+    status: NextEpochStatus.CanOpen,
+    nextEpoch: String(live + 1n),
+    opensAtSecs: null,
+    remainingSecs: null,
+  };
+}
+
 /**
  * Builds a validated `AuthorityGovPayload::RevokeMember` or `UnrevokeMember` wire payload.
  * Fails closed on invalid Directory ID, non-positive effective epoch, or disallowed control chars.

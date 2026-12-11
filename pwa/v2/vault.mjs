@@ -87,15 +87,78 @@ export function parseRecoveryMnemonic(rawPhrase) {
   return { mnemonic, entropy };
 }
 
+export const RolloverHandleChoice = Object.freeze({
+  KeepExisting: 'keep_existing',
+  RotateFresh: 'rotate_fresh',
+});
+
+/**
+ * Pure helper to resolve the slot-0 Ed25519 persona keypair for a Term 2+ rollover claim:
+ * - `KeepExisting`: reuses `currentIdentity`'s active persona key (keeps `@handle` & mod standing).
+ * - `RotateFresh`: derives a fresh unlinkable per-epoch persona key (`seedEpoch = targetEpoch`)
+ *   so the member can publish a brand-new `@handle` in the new term.
+ */
+export function deriveRolloverPersonaKeypair({
+  entropy,
+  deploymentId,
+  targetEpoch,
+  choice,
+  currentIdentity,
+}) {
+  if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
+    throw new Error('Expected 16-byte member entropy');
+  }
+  if (!currentIdentity?.personaSeed0 || !currentIdentity?.personaPk0Hex) {
+    throw new Error('Expected current member identity');
+  }
+  switch (choice) {
+    case RolloverHandleChoice.KeepExisting:
+      return {
+        personaSeed: currentIdentity.personaSeed0,
+        personaPk: currentIdentity.personaPk0,
+        personaPkHex: currentIdentity.personaPk0Hex,
+      };
+    case RolloverHandleChoice.RotateFresh: {
+      const ep = BigInt(targetEpoch);
+      const freshSeed = derivePersonaSeed(entropy, deploymentId, ep, 0);
+      const freshPk = ed25519.getPublicKey(freshSeed);
+      const freshPkHex = bytesToHex(freshPk).toLowerCase();
+      if (freshPkHex === currentIdentity.personaPk0Hex) {
+        throw new Error('Cannot rotate to a fresh handle during initial term onboarding');
+      }
+      return {
+        personaSeed: freshSeed,
+        personaPk: freshPk,
+        personaPkHex: freshPkHex,
+      };
+    }
+    default:
+      throw new Error(`Invalid RolloverHandleChoice: ${String(choice)}`);
+  }
+}
+
+function matchPersonaSeedAcrossEpochs({ entropy, deploymentId, targetPkHex, maxEpoch, minEpoch }) {
+  const wanted = String(targetPkHex).toLowerCase();
+  for (let seedEp = BigInt(maxEpoch); seedEp >= BigInt(minEpoch); seedEp -= 1n) {
+    const seed = derivePersonaSeed(entropy, deploymentId, seedEp, 0);
+    const pk = ed25519.getPublicKey(seed);
+    const pkHex = bytesToHex(pk).toLowerCase();
+    if (pkHex === wanted) {
+      return { seed, pk, pkHex, seedEpoch: seedEp };
+    }
+  }
+  return null;
+}
+
 /**
  * Pure derivation of a member's v2 protocol identity and deterministic persistent slot-0
  * persona key for `(entropy, deploymentId, epoch)`.
  *
- * `personaSeed0` anchors to `initialEpoch` (1n) so members keep a stable `persona_pk`,
- * `@handle`, and moderator standing across term rollovers (specs/OPERATOR_BLIND_V2.md §2).
- * If `protocolState` already contains a confirmed slot-0 claim in `epoch` submitted under
- * the legacy per-epoch derivation (bound to this member's exact `wrapOwnerPkHex`), it
- * adopts that active claim's keypair for `epoch` so existing claims stay recognized and signable.
+ * By default, `personaSeed0` continues the member's most recent `wrapOwnerPkE`-verified
+ * primary persona key (anchoring to `initialEpoch` on Term 1) so members keep a stable
+ * `@handle` and moderator standing across rollovers AND 12-word restores — while also
+ * automatically recognizing a freshly rotated per-term handle (`seedEpoch = e`) if the
+ * member chose `RolloverHandleChoice.RotateFresh` during a previous or current rollover.
  */
 export function deriveMemberIdentity({ entropy, deploymentId, epoch, initialEpoch = 1n, protocolState = null }) {
   if (!(entropy instanceof Uint8Array) || entropy.length !== 16) {
@@ -117,10 +180,8 @@ export function deriveMemberIdentity({ entropy, deploymentId, epoch, initialEpoc
   let personaPk0Hex = persistentPkHex;
 
   if (protocolState?.claims instanceof Map && targetEpoch !== anchorEpoch) {
+    let matchedTargetEpochClaim = false;
     let hasPersistentClaim = false;
-    let legacySeed = null;
-    let legacyPk = null;
-    let legacyPkHex = null;
     for (const claim of protocolState.claims.values()) {
       if (BigInt(claim.epoch) !== targetEpoch || Number(claim.slot) !== 0 || typeof claim.pk !== 'string') {
         continue;
@@ -128,18 +189,22 @@ export function deriveMemberIdentity({ entropy, deploymentId, epoch, initialEpoc
       const pkLower = claim.pk.toLowerCase();
       if (pkLower === persistentPkHex) {
         hasPersistentClaim = true;
+        matchedTargetEpochClaim = true;
         break;
       }
       if (typeof claim.wrapOwnerPkE === 'string' && claim.wrapOwnerPkE.toLowerCase() === wrapOwnerPkHex) {
-        if (!legacySeed) {
-          legacySeed = derivePersonaSeed(entropy, deploymentId, targetEpoch, 0);
-          legacyPk = ed25519.getPublicKey(legacySeed);
-          legacyPkHex = bytesToHex(legacyPk).toLowerCase();
-        }
-        if (pkLower === legacyPkHex) {
-          personaSeed0 = legacySeed;
-          personaPk0 = legacyPk;
-          personaPk0Hex = legacyPkHex;
+        const matched = matchPersonaSeedAcrossEpochs({
+          entropy,
+          deploymentId,
+          targetPkHex: pkLower,
+          maxEpoch: targetEpoch,
+          minEpoch: anchorEpoch,
+        });
+        if (matched) {
+          personaSeed0 = matched.seed;
+          personaPk0 = matched.pk;
+          personaPk0Hex = matched.pkHex;
+          matchedTargetEpochClaim = true;
         }
       }
     }
@@ -147,6 +212,38 @@ export function deriveMemberIdentity({ entropy, deploymentId, epoch, initialEpoc
       personaSeed0 = persistentSeed;
       personaPk0 = persistentPk;
       personaPk0Hex = persistentPkHex;
+    } else if (!matchedTargetEpochClaim) {
+      // No claim in targetEpoch yet (rolling over): carry forward our most recent prior epoch's
+      // wrapOwnerPkE-verified persona key so rotated handles persist cleanly into future terms.
+      const priorClaimsByEpoch = [...protocolState.claims.values()]
+        .filter(c => BigInt(c.epoch) < targetEpoch && BigInt(c.epoch) >= anchorEpoch && Number(c.slot) === 0 && typeof c.pk === 'string')
+        .sort((a, b) => (BigInt(b.epoch) > BigInt(a.epoch) ? 1 : (BigInt(b.epoch) < BigInt(a.epoch) ? -1 : 0)));
+      const wrapOwnerCache = new Map();
+      for (const claim of priorClaimsByEpoch) {
+        const cEp = BigInt(claim.epoch);
+        const cEpStr = String(cEp);
+        let expectedWrapPk = wrapOwnerCache.get(cEpStr);
+        if (!expectedWrapPk) {
+          expectedWrapPk = bytesToHex(deriveWrapOwnerKeypair(entropy, deploymentId, cEp).publicKey).toLowerCase();
+          wrapOwnerCache.set(cEpStr, expectedWrapPk);
+        }
+        if (typeof claim.wrapOwnerPkE !== 'string' || claim.wrapOwnerPkE.toLowerCase() !== expectedWrapPk) {
+          continue;
+        }
+        const matched = matchPersonaSeedAcrossEpochs({
+          entropy,
+          deploymentId,
+          targetPkHex: claim.pk,
+          maxEpoch: cEp,
+          minEpoch: anchorEpoch,
+        });
+        if (matched) {
+          personaSeed0 = matched.seed;
+          personaPk0 = matched.pk;
+          personaPk0Hex = matched.pkHex;
+          break;
+        }
+      }
     }
   }
 

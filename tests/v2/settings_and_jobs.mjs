@@ -1303,4 +1303,202 @@ test('walkthrough regressions: 60s-quantized same-minute edits/deletes, renderGu
     }),
     /pending log reconciliation/u,
   );
+
+  // 7. Browser Back/Forward hash navigation (navigation.mjs pure core + fail-closed guards)
+  const { formatNavHash, NavRouteKind, parseNavHash, resolvePermittedTab } = await import('../../pwa/v2/navigation.mjs');
+  const peerPk = 'ab'.repeat(32);
+  assert.deepEqual(parseNavHash(''), { kind: NavRouteKind.Empty, tab: null, peerPk: null });
+  assert.deepEqual(parseNavHash('#invite=eyJjb2RlIjoiYWEifQ'), { kind: NavRouteKind.Invite, tab: null, peerPk: null });
+  assert.deepEqual(parseNavHash('#board'), { kind: NavRouteKind.Tab, tab: 'board', peerPk: null });
+  assert.deepEqual(parseNavHash('#roles'), { kind: NavRouteKind.Tab, tab: 'jobs', peerPk: null });
+  assert.deepEqual(parseNavHash(`#messages/${peerPk.toUpperCase()}`), { kind: NavRouteKind.Tab, tab: 'messages', peerPk });
+  // Negative guards: malformed peer PK, extra path segments, unknown tab
+  assert.equal(parseNavHash('#messages/not-a-hex-key').kind, NavRouteKind.Unknown);
+  assert.equal(parseNavHash(`#messages/${peerPk}/extra`).kind, NavRouteKind.Unknown);
+  assert.equal(parseNavHash('#evil-route').kind, NavRouteKind.Unknown);
+  // Formatting & permission fail-closed checks
+  assert.equal(formatNavHash({ tab: 'jobs' }), '#roles');
+  assert.equal(formatNavHash({ tab: 'messages', peerPk }), `#messages/${peerPk}`);
+  assert.equal(formatNavHash({ tab: 'messages', peerPk: 'bad' }), '#messages');
+  assert.equal(resolvePermittedTab({ tab: 'admin', isAdmin: false, jobsEnabled: true }), 'board');
+  assert.equal(resolvePermittedTab({ tab: 'jobs', isAdmin: true, jobsEnabled: false }), 'board');
+  assert.equal(resolvePermittedTab({ tab: 'admin', isAdmin: true, jobsEnabled: false }), 'admin');
+
+  // 8. Admin banned-handles projection & RevokeBan governance payload guards
+  const { buildRevokeBanGovernancePayload, listActiveBannedHandles } = await import('../../pwa/v2/unread.mjs');
+  const bannedPkHex = 'cd'.repeat(32);
+  const bannedState = {
+    globalBans: [
+      [0n, 0n], // tombstoned (already revoked) slot 0 MUST be excluded
+      [111n, 222n], // active ban slot 1
+    ],
+    claims: new Map([
+      [9n, { epoch: 1n, slot: 0, pk: bannedPkHex, tagNonce: 111n, tag: 222n }],
+    ]),
+    moderationLog: new Map([
+      [12n, { action: { kind: 'BanHandleTag', epoch: '1', target_claim_log_seq: '9', target_tag: '222', reason: 'spam' } }],
+    ]),
+  };
+  const bannedHandles = listActiveBannedHandles({
+    protocolState: bannedState,
+    resolvedHandles: { owners: new Map([['troublemaker', { personaPk: hexToBytes(bannedPkHex), status: 'suspended' }]]) },
+  });
+  assert.equal(bannedHandles.length, 1, 'Tombstoned ban slots must not appear in active banned handles');
+  assert.equal(bannedHandles[0].banId, '1');
+  assert.equal(bannedHandles[0].handle, 'troublemaker');
+  assert.equal(bannedHandles[0].claimSeq, '9');
+  assert.equal(bannedHandles[0].epoch, '1');
+  assert.equal(bannedHandles[0].reason, 'spam');
+
+  assert.deepEqual(
+    buildRevokeBanGovernancePayload({ targetBanId: '1', reason: 'appeal granted' }),
+    { kind: 'RevokeBan', target_ban_id: '1', reason: 'appeal granted' },
+  );
+  assert.throws(() => buildRevokeBanGovernancePayload({ targetBanId: '-1' }), /non-negative integer/u);
+  assert.throws(() => buildRevokeBanGovernancePayload({ targetBanId: 'abc' }), /non-negative integer/u);
+  assert.throws(() => buildRevokeBanGovernancePayload({ targetBanId: '1', reason: 'bad\x00reason' }), /Invalid moderation reason/u);
+
+  // 9. Next-epoch pending activation guard prevents duplicate OpenEpoch / Wrong epoch key commitment
+  const { describeNextEpochStatus, NextEpochStatus } = await import('../../pwa/v2/admin.mjs');
+  const pendingEpochInfo = describeNextEpochStatus({
+    protocolState: {
+      latestEpoch: 3n,
+      epochRecord: e => (BigInt(e) === 3n ? { opensAtSecs: 1_700_000_100n } : null),
+    },
+    liveEpoch: 2n,
+    nowSec: 1_700_000_055,
+  });
+  assert.equal(pendingEpochInfo.status, NextEpochStatus.PendingActivation);
+  assert.equal(pendingEpochInfo.epoch, '3');
+  assert.equal(pendingEpochInfo.remainingSecs, 45);
+
+  const readyToOpenInfo = describeNextEpochStatus({
+    protocolState: { latestEpoch: 2n, epochRecord: () => ({ opensAtSecs: 1_700_000_000n }) },
+    liveEpoch: 2n,
+    nowSec: 1_700_000_055,
+  });
+  assert.equal(readyToOpenInfo.status, NextEpochStatus.CanOpen);
+  assert.equal(readyToOpenInfo.nextEpoch, '3');
+
+  // 10. Local ban-list check routes banned member cleanly to BannedFromEpoch (no raw Circom assert)
+  const { deploymentHash, derivePersonaTag } = await import('../../sdk/v2/crypto.mjs');
+  const idB3 = deriveMemberIdentity({ entropy: entB, deploymentId: DEPLOYMENT, epoch: 3n, initialEpoch: 1n });
+  const banNonce = 777n;
+  const banTag = derivePersonaTag(deploymentHash(DEPLOYMENT), idB3.rootS, banNonce);
+  const stateTerm3Banned = {
+    liveEpoch: 3n,
+    latestEpoch: 3n,
+    policy: { open_epoch_lead_secs_min: '0' },
+    admissionRoster: () => [idB3.directoryId],
+    epochRecord: () => ({ enrollmentMembers: [], frozenBans: [[banNonce, banTag]] }),
+    claims: new Map(),
+    names: new Map(),
+  };
+  const viewB3Banned = deriveOnboardingView({
+    deploymentId: DEPLOYMENT,
+    initialEpoch: 1n,
+    vault: { entropyHex: bytesToHex(entB), backedUp: true, boardKeys: {} },
+    protocolState: stateTerm3Banned,
+    progress: null,
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-3',
+  });
+  assert.equal(viewB3Banned.step, OnboardingStep.BannedFromEpoch, 'Banned member must see BannedFromEpoch before Circom prover');
+  // Tombstoned ban ([0n, banTag]) MUST NOT mark member banned
+  const stateTerm3Revoked = {
+    ...stateTerm3Banned,
+    epochRecord: () => ({ enrollmentMembers: [], frozenBans: [[0n, banTag]] }),
+  };
+  const viewB3Revoked = deriveOnboardingView({
+    deploymentId: DEPLOYMENT,
+    initialEpoch: 1n,
+    vault: { entropyHex: bytesToHex(entB), backedUp: true, boardKeys: {} },
+    protocolState: stateTerm3Revoked,
+    progress: null,
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-3',
+  });
+  assert.equal(viewB3Revoked.step, OnboardingStep.ReadyToJoinEpoch, 'Revoked/tombstoned ban must not block enrollment');
+
+  // 11. Term-rollover handle rotation: KeepExisting vs RotateFresh + cross-term 12-word restore recovery
+  const { deriveRolloverPersonaKeypair, RolloverHandleChoice } = await import('../../pwa/v2/vault.mjs');
+  const { deriveWrapOwnerKeypair } = await import('../../sdk/v2/crypto.mjs');
+
+  const idRot1 = deriveMemberIdentity({ entropy: entA, deploymentId: DEPLOYMENT, epoch: 1n, initialEpoch: 1n });
+  const idRot2Initial = deriveMemberIdentity({ entropy: entA, deploymentId: DEPLOYMENT, epoch: 2n, initialEpoch: 1n });
+  // Cannot rotate on Term 1 (initial epoch) or with an invalid choice
+  assert.throws(
+    () => deriveRolloverPersonaKeypair({
+      entropy: entA,
+      deploymentId: DEPLOYMENT,
+      targetEpoch: 1n,
+      choice: RolloverHandleChoice.RotateFresh,
+      currentIdentity: idRot1,
+    }),
+    /Cannot rotate to a fresh handle during initial term onboarding/u,
+  );
+  assert.throws(
+    () => deriveRolloverPersonaKeypair({
+      entropy: entA,
+      deploymentId: DEPLOYMENT,
+      targetEpoch: 2n,
+      choice: 'bogus',
+      currentIdentity: idRot2Initial,
+    }),
+    /Invalid RolloverHandleChoice/u,
+  );
+  // KeepExisting reuses Term 1's persistent persona key; RotateFresh produces an unlinkable Term 2 key
+  const kept = deriveRolloverPersonaKeypair({
+    entropy: entA,
+    deploymentId: DEPLOYMENT,
+    targetEpoch: 2n,
+    choice: RolloverHandleChoice.KeepExisting,
+    currentIdentity: idRot2Initial,
+  });
+  assert.equal(kept.personaPkHex, idRot1.personaPk0Hex);
+  const rotated = deriveRolloverPersonaKeypair({
+    entropy: entA,
+    deploymentId: DEPLOYMENT,
+    targetEpoch: 2n,
+    choice: RolloverHandleChoice.RotateFresh,
+    currentIdentity: idRot2Initial,
+  });
+  assert.notEqual(rotated.personaPkHex, idRot1.personaPk0Hex, 'Rotated Term 2 persona key must be distinct/unlinkable');
+
+  // Once rotated claim lands in Term 2, 12-word restore in Term 2 AND rollover to Term 3 automatically adopt it!
+  const wrapOwner2Hex = bytesToHex(deriveWrapOwnerKeypair(entA, DEPLOYMENT, 2n).publicKey).toLowerCase();
+  const stateAfterRotate2 = {
+    liveEpoch: 2n,
+    latestEpoch: 2n,
+    policy: { open_epoch_lead_secs_min: '0' },
+    admissionRoster: () => [idRot1.directoryId],
+    epochRecord: () => ({ enrollmentMembers: [idRot2Initial.epochCommitment], frozenBans: [] }),
+    claims: new Map([
+      [3n, { epoch: 1n, slot: 0, pk: idRot1.personaPk0Hex, wrapOwnerPkE: bytesToHex(deriveWrapOwnerKeypair(entA, DEPLOYMENT, 1n).publicKey).toLowerCase() }],
+      [15n, { epoch: 2n, slot: 0, pk: rotated.personaPkHex, wrapOwnerPkE: wrapOwner2Hex }],
+    ]),
+    names: new Map([[4n, { epoch: 1n, claimSeq: 3n }]]),
+  };
+  // In Term 2 after rotated claim (unnamed so far), deriveOnboardingView routes straight to NameHandle!
+  const viewAfterRotate2 = deriveOnboardingView({
+    deploymentId: DEPLOYMENT,
+    initialEpoch: 1n,
+    vault: { entropyHex: bytesToHex(entA), backedUp: true, boardKeys: { 2: bytesToHex(BOARD_KEY) } },
+    protocolState: stateAfterRotate2,
+    progress: null,
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-2',
+  });
+  assert.equal(viewAfterRotate2.step, OnboardingStep.NameHandle, 'Fresh rotated claim must prompt to pick new @handle');
+  assert.equal(viewAfterRotate2.identity.personaPk0Hex, rotated.personaPkHex);
+
+  // Rolling over to Term 3 (before Term 3 claim): deriveMemberIdentity carries forward Term 2's rotated key!
+  const idCarry3 = deriveMemberIdentity({
+    entropy: entA,
+    deploymentId: DEPLOYMENT,
+    epoch: 3n,
+    initialEpoch: 1n,
+    protocolState: stateAfterRotate2,
+  });
+  assert.equal(idCarry3.personaPk0Hex, rotated.personaPkHex, 'Term 3 rollover must automatically carry forward Term 2 rotated handle');
 });

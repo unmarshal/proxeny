@@ -579,11 +579,13 @@ export function mountBoardController({
 
     if (isOpen) {
       const menuItems = [
+        el('span', { className: 'handle-menu-title', textContent: label }),
         onDirectMessage
           ? el('button', {
             type: 'button',
             role: 'menuitem',
-            textContent: `Direct message ${label}`,
+            'aria-label': `Direct message ${label}`,
+            textContent: 'Direct message',
             onClick: ev => {
               ev.stopPropagation();
               openHandleMenuKey = null;
@@ -594,7 +596,8 @@ export function mountBoardController({
         el('button', {
           type: 'button',
           role: 'menuitem',
-          textContent: isMuted ? `Unmute ${label} (local)` : `Mute ${label} (local)`,
+          'aria-label': isMuted ? `Unmute ${label} locally` : `Mute ${label} locally`,
+          textContent: isMuted ? 'Unmute (local)' : 'Mute (local)',
           onClick: ev => {
             ev.stopPropagation();
             openHandleMenuKey = null;
@@ -609,7 +612,9 @@ export function mountBoardController({
         menuItems.push(el('button', {
           type: 'button',
           role: 'menuitem',
-          textContent: targetModStatus.isActive ? `Remove moderator ${label}` : `Appoint moderator ${label}`,
+          className: targetModStatus.isActive ? 'handle-menu-danger' : '',
+          'aria-label': targetModStatus.isActive ? `Remove moderator ${label}` : `Appoint moderator ${label}`,
+          textContent: targetModStatus.isActive ? 'Remove moderator' : 'Appoint moderator',
           onClick: ev => {
             ev.stopPropagation();
             openHandleMenuKey = null;
@@ -650,7 +655,9 @@ export function mountBoardController({
         menuItems.push(el('button', {
           type: 'button',
           role: 'menuitem',
-          textContent: targetServerMuted ? `Server unmute ${label}` : `Server mute ${label}`,
+          className: targetServerMuted ? '' : 'handle-menu-danger',
+          'aria-label': targetServerMuted ? `Server unmute ${label}` : `Server mute ${label}`,
+          textContent: targetServerMuted ? 'Server unmute' : 'Server mute',
           onClick: ev => {
             ev.stopPropagation();
             openHandleMenuKey = null;
@@ -677,7 +684,9 @@ export function mountBoardController({
         menuItems.push(el('button', {
           type: 'button',
           role: 'menuitem',
-          textContent: `Ban ${label}`,
+          className: 'handle-menu-danger',
+          'aria-label': `Ban ${label}`,
+          textContent: 'Ban member',
           onClick: ev => {
             ev.stopPropagation();
             openHandleMenuKey = null;
@@ -742,7 +751,9 @@ export function mountBoardController({
       ? el('select', { id: 'private-reply-attribution', disabled }, [
         el('option', {
           value: AttributionMode.Handle,
-          textContent: ctxForReply?.vaultRecord?.handle ? `@${ctxForReply.vaultRecord.handle}` : 'Your handle',
+          textContent: (ctxForReply?.view?.handle || ctxForReply?.vaultRecord?.handle)
+            ? `@${ctxForReply.view?.handle || ctxForReply.vaultRecord?.handle}`
+            : 'Your handle',
         }),
         el('option', { value: AttributionMode.Anonymous, textContent: 'No handle (anonymous)' }),
       ])
@@ -1388,7 +1399,15 @@ export function mountBoardController({
     }
   }
 
+  function onDocumentClick(ev) {
+    if (!openHandleMenuKey) return;
+    if (ev.target instanceof Element && ev.target.closest('.handle-menu-wrap')) return;
+    openHandleMenuKey = null;
+    render();
+  }
+
   document.addEventListener('keydown', onKeyDown);
+  document.addEventListener('click', onDocumentClick);
 
   function render() {
     if (!rootEl) return;
@@ -1467,7 +1486,8 @@ export function mountBoardController({
 
     const effectiveSettings = getCommunitySettings() ?? defaultCommunitySettings(ctx.config);
     const allowAnon = effectiveSettings.postingPolicy === PostingPolicy.AllowAnonymous;
-    const hasHandle = Boolean(ctx.vaultRecord?.handle);
+    const viewerHandle = ctx.view?.handle || ctx.vaultRecord?.handle || null;
+    const hasHandle = Boolean(viewerHandle);
     const canPublishPosts = allowAnon || hasHandle;
     const maxTabNum = ctx.config.features?.jobs ? '6' : (ctx.admin?.isAdmin ? '5' : '4');
 
@@ -1585,7 +1605,7 @@ export function mountBoardController({
       const attrSelect = allowAnon
         ? el('select', { id: 'post-attribution', disabled }, [
           ...(hasHandle
-            ? [el('option', { value: AttributionMode.Handle, textContent: `@${ctx.vaultRecord.handle}` })]
+            ? [el('option', { value: AttributionMode.Handle, textContent: `@${viewerHandle}` })]
             : []),
           el('option', { value: AttributionMode.Anonymous, textContent: 'No handle (anonymous)' }),
         ])
@@ -1766,6 +1786,7 @@ export function mountBoardController({
     },
     dispose() {
       document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('click', onDocumentClick);
       clearTimeout(pendingGTimer);
       active = false;
       pendingConfirm = null;

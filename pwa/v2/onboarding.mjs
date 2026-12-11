@@ -1,4 +1,5 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { deploymentHash, derivePersonaTag } from '../../sdk/v2/crypto.mjs';
 import { SessionGate } from './alarm.mjs';
 import { ClaimSlotStatus, JoinStatus, MAX_PENDING_CLAIM_RETRIES } from './rollover.mjs';
 import { deriveMemberIdentity } from './vault.mjs';
@@ -68,6 +69,7 @@ export const OnboardingStep = Object.freeze({
   CreateOrRestoreSeed: 'create_or_restore_seed',
   ConfirmSeedBackup: 'confirm_seed_backup',
   AwaitAdmission: 'await_admission',
+  BannedFromEpoch: 'banned_from_epoch',
   ReadyToJoinEpoch: 'ready_to_join_epoch',
   AwaitEnrollmentSeal: 'await_enrollment_seal',
   ClaimRolloverPersona: 'claim_rollover_persona',
@@ -80,13 +82,46 @@ export const OnboardingStep = Object.freeze({
 });
 
 /**
+ * Pure local check matching `JoinGate` / `BanChunkCheck` in Circom:
+ * returns `true` iff any active (non-tombstoned) `[tagNonce, tag]` in `epochRecord(ep).frozenBans`
+ * matches `derivePersonaTag(deploymentHash(deploymentId), rootS, tagNonce)`.
+ */
+export function isIdentityBannedForEpoch({ deploymentId, rootS, protocolState, targetEpoch }) {
+  if (!deploymentId || rootS == null || !protocolState || targetEpoch == null) {
+    return false;
+  }
+  let frozenBans = [];
+  try {
+    const record = protocolState.epochRecord?.(BigInt(targetEpoch));
+    if (Array.isArray(record?.frozenBans)) {
+      frozenBans = record.frozenBans;
+    }
+  } catch {
+    return false;
+  }
+  if (frozenBans.length === 0) return false;
+  const dHash = deploymentHash(deploymentId);
+  for (const entry of frozenBans) {
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const tagNonce = BigInt(entry[0]);
+    if (tagNonce === 0n) continue;
+    const bannedTag = BigInt(entry[1]);
+    if (derivePersonaTag(dHash, rootS, tagNonce) === bannedTag) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Pure inspection of a member's cryptographic standing in the verified `protocolState`
  * for `targetEpoch` (works identically on fresh onboarding AND 12-word restore on a new device).
  */
-export function detectMemberStanding({ identity, protocolState, targetEpoch }) {
+export function detectMemberStanding({ identity, protocolState, targetEpoch, deploymentId = '' }) {
   if (!identity || !protocolState || targetEpoch == null) {
     return {
       admitted: false,
+      bannedInEpoch: false,
       sealedInEpoch: false,
       confirmedClaimSeq: null,
       hasPublishedName: false,
@@ -148,8 +183,16 @@ export function detectMemberStanding({ identity, protocolState, targetEpoch }) {
     }
   }
 
+  const bannedInEpoch = isIdentityBannedForEpoch({
+    deploymentId,
+    rootS: identity.rootS,
+    protocolState,
+    targetEpoch: ep,
+  });
+
   return {
     admitted,
+    bannedInEpoch,
     sealedInEpoch,
     confirmedClaimSeq,
     hasPublishedName,
@@ -221,7 +264,7 @@ export function deriveOnboardingView({
   const isZeroLeadEpoch = Number(protocolState?.policy?.open_epoch_lead_secs_min) === 0;
   const entropy = hexToBytes(vault.entropyHex);
   const identity = deriveMemberIdentity({ entropy, deploymentId, epoch: targetEpoch, initialEpoch, protocolState });
-  const standing = detectMemberStanding({ identity, protocolState, targetEpoch });
+  const standing = detectMemberStanding({ identity, protocolState, targetEpoch, deploymentId });
   const boardKeyHex = vault.boardKeys?.[epochStr] ?? null;
   const verifiedHandle = findOwnedHandle({ resolvedHandles, personaPkHex: identity.personaPk0Hex });
   const handleCollision = standing.hasPublishedName && resolvedHandles !== null && verifiedHandle === null;
@@ -297,6 +340,21 @@ export function deriveOnboardingView({
   if (!standing.admitted) {
     return {
       step: OnboardingStep.AwaitAdmission,
+      targetEpoch: epochStr,
+      identity,
+      standing,
+      boardKeyHex,
+      pendingClaim: null,
+      handle: vault.handle ?? null,
+      verifiedHandle,
+      handleCollision: false,
+      rolloverSeparationBlocked: false,
+    };
+  }
+
+  if (standing.bannedInEpoch) {
+    return {
+      step: OnboardingStep.BannedFromEpoch,
       targetEpoch: epochStr,
       identity,
       standing,
