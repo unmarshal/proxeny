@@ -101,6 +101,7 @@ let
 
   mkPwa =
     {
+      app ? null,
       theme ? null,
       communityJson ? null,
       v2Circuits ? null,
@@ -109,6 +110,7 @@ let
     pkgs.runCommand name
       (
         webInputs
+        // lib.optionalAttrs (app != null) { PROXENY_APP_DIR = app; }
         // lib.optionalAttrs (theme != null) { PROXENY_THEME_DIR = theme; }
         // lib.optionalAttrs (communityJson != null) { PROXENY_COMMUNITY_JSON = communityJson; }
         // lib.optionalAttrs (v2Circuits != null) { PROXENY_V2_CIRCUITS = v2Circuits; }

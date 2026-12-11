@@ -1488,3 +1488,55 @@ test('headless Chrome live SW + flagged pwa/v2/session + open-lease heartbeat pr
     rmSync(work, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test('build supports external appDir with @proxeny aliases and rejects incomplete appDirs fail-closed', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'proxeny-custom-app-'));
+  try {
+    await assert.rejects(
+      () => build({ pwaDir: join(work, 'out-missing'), appDir: join(work, 'does-not-exist'), v2CircuitsDir: join(work, 'no-circuits') }),
+      /App directory does not exist/u,
+    );
+
+    const incompleteDir = join(work, 'incomplete-app');
+    mkdirSync(incompleteDir, { recursive: true });
+    writeFileSync(join(incompleteDir, 'index.html'), '<!doctype html><title>Incomplete</title>');
+    writeFileSync(join(incompleteDir, 'style.css'), 'body{}');
+    await assert.rejects(
+      () => build({ pwaDir: join(work, 'out-incomplete'), appDir: incompleteDir, v2CircuitsDir: join(work, 'no-circuits') }),
+      /App directory missing required file: browser\.mjs/u,
+    );
+
+    const customAppDir = join(work, 'custom-app');
+    mkdirSync(customAppDir, { recursive: true });
+    writeFileSync(
+      join(customAppDir, 'index.html'),
+      '<!doctype html><html><head><title>Custom App</title><meta name="apple-mobile-web-app-title" content="Custom"></head><body><main id="custom-marker"></main></body></html>',
+    );
+    writeFileSync(join(customAppDir, 'style.css'), '/* custom-shell-marker */\nbody { background: #03050a; }\n');
+    writeFileSync(
+      join(customAppDir, 'browser.mjs'),
+      `import { V2FeatureGate } from '@proxeny/pwa/v2/runtime.mjs';\nexport async function startPwa({ bundledWasmBindings }) {\n  globalThis.__CUSTOM_APP_BOOT__ = { gate: V2FeatureGate.Enabled, hasWasm: Boolean(bundledWasmBindings) };\n}\n`,
+    );
+
+    const outDir = join(work, 'out-custom');
+    const result = await build({
+      pwaDir: outDir,
+      appDir: customAppDir,
+      v2CircuitsDir: join(work, 'no-circuits'),
+    });
+
+    const builtHtml = readFileSync(join(outDir, 'index.html'), 'utf8');
+    const builtCss = readFileSync(join(outDir, 'style.css'), 'utf8');
+    const builtJs = readFileSync(join(outDir, 'member.js'), 'utf8');
+    const builtSw = readFileSync(join(outDir, 'sw.js'), 'utf8');
+    assert.match(builtHtml, /id="custom-marker"/u);
+    assert.match(builtCss, /custom-shell-marker/u);
+    assert.match(builtJs, /__CUSTOM_APP_BOOT__/u);
+    assert.equal(result.shellDigests['./index.html'], sha256(readFileSync(join(outDir, 'index.html'))));
+    assert.equal(result.shellDigests['./style.css'], sha256(readFileSync(join(outDir, 'style.css'))));
+    assert.equal(result.shellDigests['./member.js'], sha256(readFileSync(join(outDir, 'member.js'))));
+    assert.match(builtSw, new RegExp(result.shellDigests['./member.js'], 'u'));
+  } finally {
+    rmSync(work, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

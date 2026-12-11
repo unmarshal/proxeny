@@ -294,8 +294,8 @@ async function main() {
   writeFileSync(join(pwaDir, 'community.json'), JSON.stringify({
     protocolVersion: 2,
     deploymentId,
-    communityName: 'Proxeny Local Dev (v2)',
-    tagline: 'Operator-blind local sandbox',
+    communityName: process.env.PROXENY_DEV_COMMUNITY_NAME ?? 'Proxeny Local Dev (v2)',
+    tagline: process.env.PROXENY_DEV_TAGLINE ?? 'Operator-blind local sandbox',
     coordinatorUrl: coordUrl,
     bootstrapUrl: './bootstrap.json',
     genesis: liveGenesis,

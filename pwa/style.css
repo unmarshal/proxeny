@@ -438,6 +438,12 @@ code, .mono {
   color: var(--warn);
 }
 
+.badge.danger {
+  border-color: var(--danger-line);
+  background: var(--danger-tint);
+  color: var(--danger);
+}
+
 .mod-tag {
   display: inline-flex;
   width: fit-content;
@@ -1532,7 +1538,6 @@ progress.poll-progress::-moz-progress-bar {
 .comment-item.depth-4 { margin-left: 64px; }
 .comment-item.depth-5 { margin-left: 80px; }
 .comment-item.depth-6 { margin-left: 96px; }
-}
 
 .comment-item.is-cursor {
   border-left-width: 3px;
@@ -2705,7 +2710,13 @@ dialog.info-dialog::backdrop {
   .outline-footer { margin: 0 12px; }
   .inline-composer { margin: 10px 12px 4px; }
   .thread-rail { margin: 12px 10px 0; padding-left: 8px; }
-  .comment-item { margin-left: calc(var(--mobile-depth) * 10px); }
+  .comment-item.depth-0 { margin-left: 0; }
+  .comment-item.depth-1 { margin-left: 10px; }
+  .comment-item.depth-2 { margin-left: 20px; }
+  .comment-item.depth-3 { margin-left: 30px; }
+  .comment-item.depth-4 { margin-left: 40px; }
+  .comment-item.depth-5 { margin-left: 50px; }
+  .comment-item.depth-6 { margin-left: 60px; }
   .stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stage-cell:nth-child(2) { border-right: 0; }
   .stage-cell:nth-child(1),
@@ -2723,21 +2734,23 @@ dialog.info-dialog::backdrop {
   .no-print { display: none !important; }
   .qr-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin: 0; }
   .qr-card { padding: 4mm; break-inside: avoid-page; }
-  .invite-qr { width: 42mm; }
-  :root:has(#admin-qr-cards .qr-card),
-  body:has(#admin-qr-cards .qr-card),
+  .qr-card .eyebrow { color: #333; }
+  .qr-card code { color: #000; }
+  .qr-card .actions { display: none !important; }
+  .invite-qr,
+  .qr-card > svg { width: 42mm; height: auto; max-width: 100%; }
+  :root:has(#admin-invites-card .qr-card),
+  body:has(#admin-invites-card .qr-card),
   #admin-invites-card:has(.qr-card) { background: white; color: black; color-scheme: light; }
-  body:has(#admin-qr-cards .qr-card) > :not(main),
-  body:has(#admin-qr-cards .qr-card) main > :not(#admin-panel),
-  #admin-panel > :not(#admin-invites-card),
-  #admin-invites-card > :not(.panel-body),
-  #admin-invites-card .panel-body > :not(#admin-minted-batch),
-  #admin-minted-batch > :not(#admin-qr-cards) { display: none !important; }
-  body:has(#admin-qr-cards .qr-card) main,
-  #admin-panel:has(.qr-card),
+  body:has(#admin-invites-card .qr-card) > :not(main),
+  body:has(#admin-invites-card .qr-card) main > :not(#admin-root),
+  #admin-root:has(#admin-invites-card .qr-card) > :not(#admin-invites-card),
+  #admin-invites-card:has(.qr-card) > :not(.panel-body),
+  #admin-invites-card:has(.qr-card) > .panel-body > :not(.qr-cards) { display: none !important; }
+  body:has(#admin-invites-card .qr-card) main,
+  #admin-root:has(#admin-invites-card .qr-card),
   #admin-invites-card:has(.qr-card),
-  #admin-invites-card:has(.qr-card) > .panel-body,
-  #admin-minted-batch:has(.qr-card) {
+  #admin-invites-card:has(.qr-card) > .panel-body {
     display: block;
     margin: 0;
     padding: 0;

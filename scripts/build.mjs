@@ -165,14 +165,42 @@ function escapeHtml(value) {
 export function applyBrandingToChrome({ indexHtml, manifestText, communityName }) {
   const escapedName = escapeHtml(communityName);
   const nextIndexHtml = indexHtml
-    .replace('<title>Member · Proxeny</title>', '<title>' + escapedName + '</title>')
-    .replace('<meta name="apple-mobile-web-app-title" content="Proxeny">', '<meta name="apple-mobile-web-app-title" content="' + escapedName + '">');
+    .replace(/<title>[^<]*<\/title>/u, '<title>' + escapedName + '</title>')
+    .replace(
+      /<meta name="apple-mobile-web-app-title" content="[^"]*">/u,
+      '<meta name="apple-mobile-web-app-title" content="' + escapedName + '">',
+    );
   const webManifest = JSON.parse(manifestText);
   webManifest.name = communityName;
   webManifest.short_name = communityName.slice(0, 24);
   return {
     indexHtml: nextIndexHtml,
     manifestText: JSON.stringify(webManifest, null, 2) + '\n',
+  };
+}
+
+const REQUIRED_APP_FILES = Object.freeze(['index.html', 'style.css', 'browser.mjs']);
+
+function resolveAppSource(appDir) {
+  const defaultRoot = resolve(root, 'pwa');
+  if (appDir == null || appDir === '') {
+    return {
+      sourceRoot: defaultRoot,
+      browserEntryPath: resolve(defaultRoot, 'browser.mjs'),
+    };
+  }
+  if (!existsSync(appDir)) {
+    throw new Error('App directory does not exist: ' + appDir);
+  }
+  const realAppDir = realpathSync(appDir);
+  for (const requiredFile of REQUIRED_APP_FILES) {
+    if (!existsSync(resolve(realAppDir, requiredFile))) {
+      throw new Error(`App directory missing required file: ${requiredFile}`);
+    }
+  }
+  return {
+    sourceRoot: realAppDir,
+    browserEntryPath: resolve(realAppDir, 'browser.mjs'),
   };
 }
 
@@ -228,7 +256,10 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     const value = argv[i + 1];
-    if (flag === '--theme' && value) {
+    if (flag === '--app' && value) {
+      options.appDir = resolve(value);
+      i += 1;
+    } else if (flag === '--theme' && value) {
       options.themeDir = resolve(value);
       i += 1;
     } else if (flag === '--out' && value) {
@@ -250,6 +281,7 @@ function parseCliArgs(argv) {
 
 export async function build({
   pwaDir = resolve(root, 'pwa/dist'),
+  appDir = process.env.PROXENY_APP_DIR ?? null,
   themeDir = process.env.PROXENY_THEME_DIR ?? resolve(root, 'pwa/theme'),
   communityJsonPath = process.env.PROXENY_COMMUNITY_JSON,
   v2CircuitsDir = process.env.PROXENY_V2_CIRCUITS ?? resolve(root, 'circuits/build'),
@@ -258,6 +290,7 @@ export async function build({
   expectedWasmSha256,
   enableV2Pwa = process.env.PROXENY_ENABLE_V2_PWA !== '0',
 } = {}) {
+  const appSource = resolveAppSource(appDir);
   mkdirSync(pwaDir, { recursive: true });
   mkdirSync(resolve(pwaDir, 'artifacts'), { recursive: true });
   const artifactDirectory = process.env.PROXENY_ZK_ARTIFACTS;
@@ -267,8 +300,10 @@ export async function build({
     if (file === 'community.json' && communityJsonPath) {
       writeFileSync(destination, readFileSync(communityJsonPath));
     } else if (file !== 'community.json' || !existsSync(destination)) {
+      const appCandidate = resolve(appSource.sourceRoot, file);
+      const sourceFile = existsSync(appCandidate) ? appCandidate : resolve(root, 'pwa', file);
       // Generated files must remain writable even when the source is in the Nix store.
-      writeFileSync(destination, readFileSync(resolve(root, 'pwa', file)));
+      writeFileSync(destination, readFileSync(sourceFile));
     }
   }
   const config = parseV2CommunityConfig(JSON.parse(readFileSync(resolve(pwaDir, 'community.json'), 'utf8')));
@@ -329,27 +364,45 @@ export async function build({
   const entryDir = mkdtempSync(join(tmpdir(), 'proxeny-pwa-entry-'));
   try {
     const entryFile = join(entryDir, 'entry.mjs');
+    const configFile = join(entryDir, 'rolldown.config.mjs');
     // Bundle wasm-bindgen glue statically into member.js so first-load browsers never fetch unverified glue JS.
     writeFileSync(
       entryFile,
       [
         `import * as bundledWasmBindings from ${JSON.stringify(wasmCore.glueSource)};`,
-        `import { startPwa } from ${JSON.stringify(resolve(root, 'pwa/browser.mjs'))};`,
+        `import { startPwa } from ${JSON.stringify(appSource.browserEntryPath)};`,
         'await startPwa({ bundledWasmBindings });',
         '',
       ].join('\n'),
     );
-    bundle([
-      entryFile,
-      '--platform', 'browser',
-      '--format', 'esm',
-      '--minify',
-      '--no-codeSplitting',
-      '--transform.define', `__PROXENY_WASM_URL__:${JSON.stringify(wasmCore.wasmUrl)}`,
-      '--transform.define', `__PROXENY_WASM_SHA256__:${JSON.stringify(wasmCore.wasmSha256)}`,
-      '--transform.define', `__PROXENY_V2_PWA_ENABLED__:${JSON.stringify(Boolean(enableV2Pwa))}`,
-      '--file', resolve(pwaDir, 'member.js'),
-    ]);
+    writeFileSync(
+      configFile,
+      `export default ${JSON.stringify({
+        input: entryFile,
+        platform: 'browser',
+        resolve: {
+          alias: {
+            '@proxeny/sdk': resolve(root, 'sdk'),
+            '@proxeny/pwa': resolve(root, 'pwa'),
+          },
+          modules: ['node_modules', resolve(root, 'node_modules')],
+        },
+        transform: {
+          define: {
+            __PROXENY_WASM_URL__: JSON.stringify(wasmCore.wasmUrl),
+            __PROXENY_WASM_SHA256__: JSON.stringify(wasmCore.wasmSha256),
+            __PROXENY_V2_PWA_ENABLED__: JSON.stringify(Boolean(enableV2Pwa)),
+          },
+        },
+        output: {
+          file: resolve(pwaDir, 'member.js'),
+          format: 'esm',
+          minify: true,
+          codeSplitting: false,
+        },
+      }, null, 2)};\n`,
+    );
+    bundle(['-c', configFile]);
   } finally {
     rmSync(entryDir, { recursive: true, force: true });
   }
