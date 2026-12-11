@@ -854,7 +854,7 @@ test('passkey PRF wrap, PBKDF2-600k passphrase wrap, protected vault lock/fencin
   assert.equal(detectInAppBrowser({ userAgent: 'Mozilla/5.0 Instagram 300' }), InAppBrowserKind.Instagram);
   assert.equal(detectInAppBrowser({ userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605 Safari/604.1' }), InAppBrowserKind.None);
   assert.equal(classifyPasskeyFailure({ errorName: 'NotAllowedError' }).kind, PasskeyFailureKind.Cancelled);
-  assert.match(generateRandomHandle(), /^[a-z]+-[a-z]+-\d{2}$/u);
+  assert.match(generateRandomHandle(), /^[a-z]+-[a-z]+$/u);
 });
 
 test('onboarding helpers: Term 1 claim mode bypasses rollover separation & peer-wrap retries only repeated-nullifier errors', () => {

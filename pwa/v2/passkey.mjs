@@ -33,20 +33,27 @@ export const PasskeyFailureKind = Object.freeze({
   Other: 'other',
 });
 
+// 64 distinct adjectives x 64 distinct nouns = 4,096 clean, number-free handles with zero modulo bias.
 const HANDLE_ADJECTIVES = Object.freeze([
-  'amber', 'birch', 'cedar', 'cinder', 'cobalt', 'copper', 'coral', 'fern',
-  'flint', 'granite', 'harbor', 'hazel', 'indigo', 'ivory', 'jasper', 'juniper',
-  'larch', 'linden', 'maple', 'meadow', 'moss', 'ochre', 'olive', 'opal',
-  'pebble', 'pine', 'quartz', 'river', 'rowan', 'sable', 'sage', 'silver',
-  'slate', 'spruce', 'summit', 'thistle', 'timber', 'topaz', 'willow', 'wren',
+  'amber', 'aspen', 'autumn', 'azure', 'birch', 'brisk', 'bronze', 'calm',
+  'cedar', 'cinder', 'clear', 'cobalt', 'copper', 'coral', 'crisp', 'dawn',
+  'dusk', 'ember', 'faint', 'fern', 'flint', 'frost', 'gentle', 'golden',
+  'granite', 'hazel', 'indigo', 'iron', 'ivory', 'jade', 'jasper', 'juniper',
+  'keen', 'larch', 'linden', 'lucid', 'maple', 'misty', 'moss', 'noble',
+  'north', 'ochre', 'olive', 'opal', 'pebble', 'pine', 'quiet', 'quartz',
+  'rowan', 'russet', 'sable', 'sage', 'scarlet', 'silver', 'slate', 'solar',
+  'spruce', 'steady', 'still', 'stone', 'thistle', 'timber', 'topaz', 'willow',
 ]);
 
 const HANDLE_NOUNS = Object.freeze([
-  'alder', 'badger', 'beacon', 'brook', 'cairn', 'canyon', 'cliff', 'clover',
-  'crane', 'creek', 'crest', 'elm', 'falcon', 'finch', 'fjord', 'fox',
-  'glade', 'grove', 'harbor', 'hawk', 'heron', 'hollow', 'kestrel', 'lagoons',
-  'lark', 'lantern', 'lynx', 'marsh', 'meadow', 'osprey', 'otter', 'owl',
-  'peak', 'plover', 'quail', 'ridge', 'robin', 'sparrow', 'swift', 'trail',
+  'alder', 'anvil', 'arch', 'badger', 'bay', 'beacon', 'bluff', 'bough',
+  'breeze', 'brook', 'cairn', 'canyon', 'cape', 'cliff', 'clover', 'cove',
+  'crane', 'creek', 'crest', 'dale', 'dell', 'dune', 'elm', 'falcon',
+  'field', 'finch', 'fjord', 'ford', 'fox', 'glade', 'glen', 'grove',
+  'harbor', 'hawk', 'heath', 'heron', 'hill', 'hollow', 'isle', 'kestrel',
+  'knoll', 'lagoon', 'lantern', 'lark', 'ledge', 'lynx', 'marsh', 'meadow',
+  'mesa', 'moor', 'osprey', 'otter', 'owl', 'peak', 'plover', 'quail',
+  'ridge', 'river', 'robin', 'sparrow', 'summit', 'swift', 'trail', 'wren',
 ]);
 
 function defaultRandomBytes(len) {
@@ -56,11 +63,10 @@ function defaultRandomBytes(len) {
 }
 
 export function generateRandomHandle(randomBytesFn = defaultRandomBytes) {
-  const bytes = randomBytesFn(4);
-  const adj = HANDLE_ADJECTIVES[bytes[0] % HANDLE_ADJECTIVES.length];
-  const noun = HANDLE_NOUNS[bytes[1] % HANDLE_NOUNS.length];
-  const num = ((bytes[2] << 8) | bytes[3]) % 90 + 10;
-  return `${adj}-${noun}-${num}`;
+  const bytes = randomBytesFn(2);
+  const adj = HANDLE_ADJECTIVES[bytes[0] & 63];
+  const noun = HANDLE_NOUNS[bytes[1] & 63];
+  return `${adj}-${noun}`;
 }
 
 export function passkeyWrapContext(deploymentId, origin, credentialIdHex) {
