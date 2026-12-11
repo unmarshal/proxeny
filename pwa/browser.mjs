@@ -403,9 +403,18 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   let admin = null;
   let jobs = null;
   let onboarding = null;
+  let settingsLoadedOnUnlock = false;
   const getEffectiveCommunitySettings = () => communitySettings ?? defaultCommunitySettings(v2Runtime?.config);
   const syncMemberTabs = ({ view, admin: adminInfo } = {}) => {
     const canShowTabs = view?.step === OnboardingStep.EnrolledReady && Boolean(view?.boardKeyHex);
+    if (canShowTabs && !settingsLoadedOnUnlock) {
+      settingsLoadedOnUnlock = true;
+      void board?.refresh({ force: true });
+      void messages?.refresh({ force: true });
+      if (jobsEnabled) void jobs?.refresh();
+    } else if (!canShowTabs) {
+      settingsLoadedOnUnlock = false;
+    }
     const isAdmin = Boolean(adminInfo?.isAdmin ?? onboarding?.getContext?.()?.admin?.isAdmin);
     const jobsEnabled = Boolean(v2Runtime?.config?.features?.jobs);
     const effectiveSettings = getEffectiveCommunitySettings();
@@ -539,6 +548,9 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     onSettingsUpdated: async () => {
       await board.refresh({ force: true });
     },
+    onSynced: async () => {
+      await onboarding.refresh();
+    },
   });
 
   jobs = mountJobsController({
@@ -600,6 +612,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   lockBtnEl?.addEventListener('click', () => {
     activeMemberTab = 'board';
     communitySettings = null;
+    settingsLoadedOnUnlock = false;
     if (tabStorageKey) {
       try { sessionStorage.removeItem(tabStorageKey); } catch { /* Ignore unavailable sessionStorage. */ }
     }
@@ -672,16 +685,11 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     hint.textContent = 'Checking the community log locally on your device so you never have to trust the server.';
     intro.append(eyebrow, h2, hint);
 
-    const track = document.createElement('div');
-    track.className = 'verify-track';
-    track.setAttribute('role', 'progressbar');
-    track.setAttribute('aria-valuemin', '0');
-    track.setAttribute('aria-valuemax', '100');
-    track.setAttribute('aria-valuenow', String(pct));
-    const fill = document.createElement('div');
-    fill.className = 'verify-fill';
-    fill.style.width = `${pct}%`;
-    track.appendChild(fill);
+    const progressBar = document.createElement('progress');
+    progressBar.className = 'verify-progress';
+    progressBar.max = 100;
+    progressBar.value = pct;
+    progressBar.setAttribute('aria-label', heading);
 
     const list = document.createElement('ul');
     list.className = 'verify-steps';
@@ -691,7 +699,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       makeStepRow('Zero-knowledge proofs & signatures', proofActive ? 'active' : 'pending'),
     );
 
-    body.append(intro, track, list);
+    body.append(intro, progressBar, list);
     card.appendChild(body);
     onboardingRoot.hidden = false;
     onboardingRoot.replaceChildren(card);

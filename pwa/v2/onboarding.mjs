@@ -242,7 +242,11 @@ export function deriveOnboardingView({
   }
 
   const slotKey = `${epochStr}:0`;
-  const slotEntry = progress?.claimedSlots?.[slotKey] ?? null;
+  const rawSlotEntry = progress?.claimedSlots?.[slotKey] ?? null;
+  const slotEntry = (
+    rawSlotEntry
+    && (!rawSlotEntry.personaPkHex || rawSlotEntry.personaPkHex === identity.personaPk0Hex)
+  ) ? rawSlotEntry : null;
 
   if (standing.confirmedClaimSeq !== null) {
     if (!boardKeyHex) {
@@ -306,9 +310,12 @@ export function deriveOnboardingView({
   }
 
   if (!standing.sealedInEpoch) {
+    const isInitialEpoch = BigInt(epochStr) === BigInt(initialEpoch);
+    const joinMatchesIdentity = !progress?.joinCommitment || progress.joinCommitment === identity.epochCommitment;
     const joinPending = progress?.joinedEpoch === epochStr
       && progress?.joinStatus !== null
-      && progress?.joinStatus !== JoinStatus.Rejected;
+      && progress?.joinStatus !== JoinStatus.Rejected
+      && joinMatchesIdentity;
     const claimUsedThisOpen = Boolean(
       effectiveOpenId
       && progress?.claimedSlots
@@ -324,7 +331,7 @@ export function deriveOnboardingView({
       handle: vault.handle ?? null,
       verifiedHandle,
       handleCollision: false,
-      rolloverSeparationBlocked: !joinPending && claimUsedThisOpen,
+      rolloverSeparationBlocked: !isInitialEpoch && !joinPending && claimUsedThisOpen,
       isZeroLeadEpoch,
     };
   }
@@ -363,25 +370,27 @@ export function deriveOnboardingView({
     };
   }
 
-  // On Term 2+ rollovers (when we don't hold K_board(e) yet), claim the persona first so
-  // an Admin or peer can upload a board-key wrap for our claim_seq before naming.
-  if (!boardKeyHex) {
-    const joinOrSealSameOpen = Boolean(
-      effectiveOpenId
-      && ((progress?.joinedEpoch === epochStr && progress?.joinSessionId === effectiveOpenId)
-        || (progress?.sealObservedEpoch === epochStr && progress?.sealObservedSessionId === effectiveOpenId)),
-    );
+  const joinOrSealSameOpen = Boolean(
+    effectiveOpenId
+    && ((progress?.joinedEpoch === epochStr && progress?.joinSessionId === effectiveOpenId)
+      || (progress?.sealObservedEpoch === epochStr && progress?.sealObservedSessionId === effectiveOpenId)),
+  );
+  const isInitialEpoch = BigInt(epochStr) === BigInt(initialEpoch);
+
+  // On Term 2+ rollovers (when we don't hold K_board(e) yet OR already own a persistent @handle
+  // from an earlier term), claim the persona directly without re-asking to pick a new @handle.
+  if (!boardKeyHex || standing.hasPublishedName) {
     return {
       step: OnboardingStep.ClaimRolloverPersona,
       targetEpoch: epochStr,
       identity,
       standing,
-      boardKeyHex: null,
+      boardKeyHex,
       pendingClaim: null,
-      handle: null,
-      verifiedHandle: null,
+      handle: vault.handle ?? null,
+      verifiedHandle,
       handleCollision: false,
-      rolloverSeparationBlocked: joinOrSealSameOpen,
+      rolloverSeparationBlocked: !isInitialEpoch && joinOrSealSameOpen,
       isZeroLeadEpoch,
     };
   }
@@ -396,6 +405,7 @@ export function deriveOnboardingView({
     handle: vault.handle ?? null,
     verifiedHandle,
     handleCollision: false,
-    rolloverSeparationBlocked: false,
+    rolloverSeparationBlocked: !isInitialEpoch && joinOrSealSameOpen,
+    isZeroLeadEpoch,
   };
 }

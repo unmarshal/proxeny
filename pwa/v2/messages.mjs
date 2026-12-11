@@ -426,7 +426,13 @@ export function projectDmConversations({
 }) {
   const viewer = String(viewerPkHex ?? '').toLowerCase();
   const ignored = ignoredPks instanceof Set ? ignoredPks : new Set(ignoredPks ?? []);
-  const sorted = [...items].sort((a, b) => (a.createdAt - b.createdAt) || a.objectId.localeCompare(b.objectId));
+  const dmOpRank = op => (op === DmOp.Message ? 0 : 1);
+  // Coordinator timestamps are quantized to 60s buckets, so messages must precede same-minute deletes.
+  const sorted = [...items].sort((a, b) => (
+    (dmOpRank(a.op) - dmOpRank(b.op))
+    || (a.createdAt - b.createdAt)
+    || a.objectId.localeCompare(b.objectId)
+  ));
 
   const threadsByPeer = new Map();
 

@@ -666,7 +666,15 @@ export async function openAndVerifyJobListing({
  */
 export function projectJobListings({ items = [], mutedPks = new Set() } = {}) {
   const muted = mutedPks instanceof Set ? mutedPks : new Set(mutedPks ?? []);
+  const jobOpRank = op => {
+    if (op === JobsOp.CreateListing) return 0;
+    if (op === JobsOp.EditListing) return 1;
+    return 2;
+  };
+  // Coordinator timestamps are quantized to 60s buckets, so Creates must precede Edits and Deletes.
   const sorted = [...items].sort((a, b) => {
+    const rankDiff = jobOpRank(a.op) - jobOpRank(b.op);
+    if (rankDiff !== 0) return rankDiff;
     const epA = BigInt(a.epoch ?? 0);
     const epB = BigInt(b.epoch ?? 0);
     if (epA !== epB) return epA < epB ? -1 : 1;

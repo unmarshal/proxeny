@@ -1253,6 +1253,10 @@ export async function bootV2Session({
         isZeroLeadEpoch ||= Number(syncResult.state.policy.open_epoch_lead_secs_min) === 0;
       } catch { /* Fail closed to false. */ }
       const { openId: startOpenId } = await refreshLeaseForAction(options.nowSec);
+      const expectedJoinCommitment = typeof options.expectedJoinCommitment === 'string'
+        && /^\d+$/u.test(options.expectedJoinCommitment)
+        ? options.expectedJoinCommitment
+        : null;
       const currentProgress = loadStrictProgress(await store.readProgress(config.deploymentId));
       assertRolloverActionAllowed({
         action: RolloverAction.Join,
@@ -1261,6 +1265,7 @@ export async function bootV2Session({
         isZeroLeadEpoch,
         progress: currentProgress,
         sessionId: startOpenId,
+        expectedJoinCommitment,
       });
 
       if (syncInFlightPromise !== null) {
@@ -1275,7 +1280,7 @@ export async function bootV2Session({
         async joinEpoch(epArg, bodyArg, credArg) {
           await requireReadyNotHalted();
           const { atSec: submitAtSec, openId: submitOpenId } = await refreshLeaseForAction();
-          const rawCommitment = bodyArg?.join_gate_inputs?.c_e;
+          const rawCommitment = bodyArg?.commitment_c ?? bodyArg?.join_gate_inputs?.c_e;
           const joinCommitment = rawCommitment != null && /^\d+$/u.test(String(rawCommitment))
             ? String(rawCommitment)
             : null;
@@ -1288,6 +1293,7 @@ export async function bootV2Session({
               isZeroLeadEpoch,
               progress: current,
               sessionId: submitOpenId,
+              expectedJoinCommitment: joinCommitment ?? expectedJoinCommitment,
             });
             return {
               ...current,

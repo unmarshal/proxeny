@@ -198,6 +198,18 @@ export function mountOnboardingController({
 
   const browserCtx = detectBrowserContext();
 
+  function onHashChange() {
+    const nextInvite = readHashInvite();
+    if (!nextInvite) return;
+    draftInvite = nextInvite;
+    inviteModeDismissed = false;
+    errorMessage = null;
+    render();
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('hashchange', onHashChange);
+  }
+
   function tabSessionKey(config) {
     return config?.deploymentId ? `proxeny-v2-session:${config.deploymentId}` : null;
   }
@@ -1248,7 +1260,8 @@ export function mountOnboardingController({
     const webviewBanner = buildInAppBanner(draftInvite);
     if (webviewBanner && !vaultRecord) children.push(webviewBanner);
 
-    if (errorMessage) {
+    const isUnlockFrontDoor = view.step === OnboardingStep.CreateOrRestoreSeed && !hasPendingInvite && !quickUnlockPending;
+    if (errorMessage && !isUnlockFrontDoor) {
       children.push(el('p', { className: 'notice error onboarding-error', role: 'alert', textContent: errorMessage }));
     }
 
@@ -1290,11 +1303,35 @@ export function mountOnboardingController({
       });
       const canPasskey = unlockPolicy.allowPasskey && passkeyApiAvailable();
 
+      const passphraseForm = el('form', {
+        className: canPasskey ? 'stack details-body' : 'stack',
+        onSubmit: ev => {
+          ev.preventDefault();
+          if (disabled) return;
+          void runBusy('Encrypting with device passphrase…', async () => {
+            const res = await activeVault.enablePassphrase(passphraseInput.value);
+            if (res.status !== VaultStatus.Saved) {
+              throw new Error(`Could not save passphrase (${res.status})`);
+            }
+            quickUnlockPending = false;
+            quickUnlockError = null;
+          });
+        },
+      }, [
+        el('label', {}, ['Device passphrase', passphraseInput]),
+        el('button', {
+          id: 'onboarding-save-passphrase',
+          type: 'submit',
+          className: canPasskey ? 'secondary onboarding-cta' : 'onboarding-cta',
+          disabled,
+          textContent: 'Save passphrase & continue',
+        }),
+      ]);
+
       return el('div', { className: 'card onboarding-card' }, [
         el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Quick unlock' })]),
         el('div', { className: 'panel-body stack' }, [
           el('div', { className: 'onboarding-intro' }, [
-            el('span', { className: 'eyebrow', textContent: 'Step 3 of 4 · Protect access' }),
             el('h2', { textContent: 'Unlock faster next time' }),
             el('p', {
               className: 'hint',
@@ -1332,33 +1369,12 @@ export function mountOnboardingController({
             ? el('p', { className: 'notice error', role: 'alert', textContent: quickUnlockError })
             : null,
           unlockPolicy.allowPassword
-            ? el('details', { className: 'onboarding-details', open: !canPasskey ? 'open' : undefined }, [
-              el('summary', { textContent: 'Use a device passphrase instead' }),
-              el('form', {
-                className: 'stack details-body',
-                onSubmit: ev => {
-                  ev.preventDefault();
-                  if (disabled) return;
-                  void runBusy('Encrypting with device passphrase…', async () => {
-                    const res = await activeVault.enablePassphrase(passphraseInput.value);
-                    if (res.status !== VaultStatus.Saved) {
-                      throw new Error(`Could not save passphrase (${res.status})`);
-                    }
-                    quickUnlockPending = false;
-                    quickUnlockError = null;
-                  });
-                },
-              }, [
-                el('label', {}, ['Device passphrase', passphraseInput]),
-                el('button', {
-                  id: 'onboarding-save-passphrase',
-                  type: 'submit',
-                  className: 'secondary onboarding-cta',
-                  disabled,
-                  textContent: 'Save passphrase & continue',
-                }),
-              ]),
-            ])
+            ? (canPasskey
+              ? el('details', { className: 'onboarding-details' }, [
+                el('summary', { textContent: 'Use a device passphrase instead' }),
+                passphraseForm,
+              ])
+              : passphraseForm)
             : null,
           el('div', { className: 'onboarding-footer' }, [
             el('button', {
@@ -1397,7 +1413,6 @@ export function mountOnboardingController({
             el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Private invitation' })]),
             el('div', { className: 'panel-body stack' }, [
               el('div', { className: 'onboarding-intro' }, [
-                el('span', { className: 'eyebrow', textContent: 'Step 1 of 4 · Welcome' }),
                 el('h2', { textContent: config?.communityName || 'You’re invited' }),
                 config?.tagline ? el('p', { className: 'hint', textContent: config.tagline }) : null,
                 makeFrontDoorProse(),
@@ -1484,6 +1499,9 @@ export function mountOnboardingController({
         });
 
         const bodyChildren = [];
+        if (errorMessage) {
+          bodyChildren.push(el('p', { className: 'notice error onboarding-error', role: 'alert', textContent: errorMessage }));
+        }
         if (browserCtx.iosNonStandalone) {
           bodyChildren.push(el('p', {
             className: 'hint',
@@ -1726,7 +1744,6 @@ export function mountOnboardingController({
           el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Save your recovery phrase' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: 'Step 2 of 4 · Recovery phrase' }),
               el('h2', { textContent: 'Save these 12 words' }),
               el('p', {
                 className: 'hint',
@@ -2115,6 +2132,7 @@ export function mountOnboardingController({
                 await session.joinEpoch({
                   epoch: BigInt(view.targetEpoch),
                   entropy,
+                  expectedJoinCommitment: view.identity.epochCommitment,
                   modeOverride: RolloverMode.EmergencyZeroLead,
                 });
                 await runtime.sync();
@@ -2152,7 +2170,6 @@ export function mountOnboardingController({
           el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Join term roll' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: `Step 4 of 4 · Term ${view.targetEpoch}` }),
               el('h2', { textContent: 'Add your anonymous pass to the roll' }),
               el('p', {
                 className: 'hint',
@@ -2167,9 +2184,12 @@ export function mountOnboardingController({
               textContent: `Join Term ${view.targetEpoch}`,
               onClick: () => void runBusy('Generating zero-knowledge enrollment proof…', async () => {
                 const entropy = hexToBytes(vaultRecord.entropyHex);
+                const isInitialEpoch = view.targetEpoch === String(config?.genesis?.initial_epoch ?? 1);
                 await session.joinEpoch({
                   epoch: BigInt(view.targetEpoch),
                   entropy,
+                  expectedJoinCommitment: view.identity.epochCommitment,
+                  ...(isInitialEpoch ? { modeOverride: RolloverMode.Day1Onboarding } : {}),
                 });
                 await runtime.sync();
               }),
@@ -2255,7 +2275,9 @@ export function mountOnboardingController({
               el('h2', { textContent: `Claim your Term ${view.targetEpoch} pass` }),
               el('p', {
                 className: 'hint',
-                textContent: `You are on the Term ${view.targetEpoch} roll. Claim your new anonymous persona key so an administrator or peer can deliver this term’s encrypted community key to you.`,
+                textContent: view.boardKeyHex
+                  ? `You are on the Term ${view.targetEpoch} roll. Claim your Term ${view.targetEpoch} pass to continue with your existing handle.`
+                  : `You are on the Term ${view.targetEpoch} roll. Claim your new anonymous persona key so an administrator or peer can deliver this term’s encrypted community key to you.`,
               }),
             ]),
             el('button', {
@@ -2316,7 +2338,6 @@ export function mountOnboardingController({
           el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Activating' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: 'Step 4 of 4 · Finalizing' }),
               el('h2', { textContent: 'Waiting to be added to the roll' }),
             ]),
             buildStatusRow('Checking roll status…'),
@@ -2368,14 +2389,16 @@ export function mountOnboardingController({
                   textContent: 'Retry claim',
                   onClick: () => void runBusy('Retrying deterministic handle claim…', async () => {
                     const entropy = hexToBytes(vaultRecord.entropyHex);
+                    const isInitialEpoch = view.targetEpoch === String(config?.genesis?.initial_epoch ?? 1);
+                    const modeOverride = isInitialEpoch
+                      ? RolloverMode.Day1Onboarding
+                      : (view.isZeroLeadEpoch ? RolloverMode.EmergencyZeroLead : undefined);
                     await session.claimPersona({
                       epoch: BigInt(view.targetEpoch),
                       slot: 0,
                       entropy,
                       personaSeed: view.identity.personaSeed0,
-                      ...(view.targetEpoch === String(config?.genesis?.initial_epoch ?? 1)
-                        ? { modeOverride: RolloverMode.Day1Onboarding }
-                        : {}),
+                      ...(modeOverride ? { modeOverride } : {}),
                     });
                     await runtime.sync();
                   }),
@@ -2391,7 +2414,6 @@ export function mountOnboardingController({
           el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Confirming handle' })]),
           el('div', { className: 'panel-body stack' }, [
             el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: 'Step 4 of 4 · Finalizing' }),
               el('h2', {
                 textContent: view.handle
                   ? `Confirming @${view.handle}`
@@ -2420,6 +2442,73 @@ export function mountOnboardingController({
       case OnboardingStep.ClaimHandle:
       case OnboardingStep.NameHandle: {
         const isNamingOnly = view.step === OnboardingStep.NameHandle;
+        if (!isNamingOnly && view.rolloverSeparationBlocked) {
+          const remSecs = computePauseRemainingSecs(session);
+          const countdownText = remSecs === null
+            ? 'Waiting for the 5-minute session window to expire…'
+            : (remSecs === 0 ? 'Fresh session ready — click Check status to continue.' : `Fresh session ready in ${formatPauseCountdown(remSecs)}…`);
+          const pauseActions = [
+            el('button', {
+              type: 'button',
+              className: 'secondary compact',
+              disabled,
+              textContent: 'Check status',
+              onClick: () => void runBusy('Checking session window…', async () => {
+                const res = await session.tryRotateExpiredOpenLease?.();
+                if (res?.rotated) {
+                  runtime?.setLeaseRenewalPaused?.(false);
+                  await runtime.sync();
+                }
+              }),
+            }),
+          ];
+          if (view.isZeroLeadEpoch) {
+            pauseActions.push(el('button', {
+              id: 'btn-claim-rollover-override',
+              type: 'button',
+              className: 'compact',
+              disabled,
+              textContent: `Claim Term ${view.targetEpoch} pass now (zero-lead override)`,
+              onClick: () => void runBusy('Generating zero-knowledge claim proof…', async () => {
+                const entropy = hexToBytes(vaultRecord.entropyHex);
+                runtime?.setLeaseRenewalPaused?.(false);
+                await session.claimPersona({
+                  epoch: BigInt(view.targetEpoch),
+                  slot: 0,
+                  entropy,
+                  personaSeed: view.identity.personaSeed0,
+                  modeOverride: RolloverMode.EmergencyZeroLead,
+                });
+                await runtime.sync();
+              }),
+            }));
+          }
+          return el('div', { className: 'card onboarding-card' }, [
+            el('div', { className: 'panel-head' }, [el('h3', { textContent: `Term ${view.targetEpoch} privacy pause` })]),
+            el('div', { className: 'panel-body stack' }, [
+              el('div', { className: 'onboarding-intro' }, [
+                el('span', { className: 'eyebrow', textContent: `Term ${view.targetEpoch} rollover` }),
+                el('h2', { textContent: 'Waiting for a fresh session to claim your pass' }),
+                el('p', {
+                  className: 'hint',
+                  textContent: `Your Term ${view.targetEpoch} enrollment is sealed. To keep your enrollment unlinkable from your handle, claiming your pass runs in a fresh session after the 5-minute cooldown expires.`,
+                }),
+              ]),
+              el('p', {
+                id: 'privacy-pause-countdown',
+                className: 'hint mono',
+                textContent: countdownText,
+              }),
+              view.isZeroLeadEpoch
+                ? el('p', {
+                  className: 'hint',
+                  textContent: 'This community permits zero-lead rollovers: you can wait out the countdown above (recommended for privacy) or use the manual override below, which may let the server correlate timing with your enrollment.',
+                })
+                : null,
+              el('div', { className: 'actions' }, pauseActions),
+            ]),
+          ]);
+        }
         if (!draftHandle) {
           draftHandle = generateRandomHandle();
         }
@@ -2468,6 +2557,15 @@ export function mountOnboardingController({
             return;
           }
           if (check.status === HandleAvailability.Taken) {
+            const ownPkHex = view.identity?.personaPk0Hex ?? '';
+            const ownerPkHex = check.owner?.personaPk instanceof Uint8Array
+              ? bytesToHex(check.owner.personaPk).toLowerCase()
+              : '';
+            if (ownPkHex && ownerPkHex === ownPkHex) {
+              validationHint.textContent = `Your existing handle: @${check.normalized}`;
+              submitBtn.disabled = disabled;
+              return;
+            }
             validationHint.textContent = `@${check.normalized} is already taken — choose another or click Reroll.`;
             submitBtn.disabled = true;
             return;
@@ -2487,7 +2585,7 @@ export function mountOnboardingController({
           className: 'stack',
           onSubmit: ev => {
             ev.preventDefault();
-            if (submitBtn.disabled) return;
+            if (disabled || submitBtn.disabled) return;
             void runBusy(
               'Checking handle availability…',
               async updateBusy => {
@@ -2499,6 +2597,23 @@ export function mountOnboardingController({
                   validateHandle: wasmValidateHandle,
                   normalizeHandle: wasmNormalizeHandle,
                 });
+                const ownPkHex = view.identity?.personaPk0Hex ?? '';
+                const existingOwner = check.normalized ? freshHandles?.owners?.get?.(check.normalized) : null;
+                const alreadyOwnedBySelf = Boolean(
+                  existingOwner?.personaPk instanceof Uint8Array
+                  && bytesToHex(existingOwner.personaPk).toLowerCase() === ownPkHex,
+                );
+                if (alreadyOwnedBySelf) {
+                  const saved = await activeVault.save({
+                    ...vaultRecord,
+                    handle: check.normalized,
+                    handleClaimSeq: String(existingOwner.ownerClaimSeq ?? view.standing.confirmedClaimSeq ?? ''),
+                  });
+                  if (saved.status !== VaultStatus.Saved) {
+                    throw new Error(`Could not save handle in vault (${saved.status})`);
+                  }
+                  return;
+                }
                 if (check.status !== HandleAvailability.Available) {
                   if (check.status === HandleAvailability.Taken) {
                     throw new Error(`Handle @${check.normalized} is already taken. Choose another handle.`);
@@ -2515,12 +2630,15 @@ export function mountOnboardingController({
                 if (!isNamingOnly) {
                   updateBusy('Generating zero-knowledge claim proof…');
                   const isInitialEpoch = view.targetEpoch === String(config?.genesis?.initial_epoch ?? 1);
+                  const modeOverride = isInitialEpoch
+                    ? RolloverMode.Day1Onboarding
+                    : (view.isZeroLeadEpoch ? RolloverMode.EmergencyZeroLead : undefined);
                   const claimed = await session.claimPersona({
                     epoch: ep,
                     slot: 0,
                     entropy,
                     personaSeed: view.identity.personaSeed0,
-                    ...(isInitialEpoch ? { modeOverride: RolloverMode.Day1Onboarding } : {}),
+                    ...(modeOverride ? { modeOverride } : {}),
                   });
                   claimSeq = claimed.claimSeq;
                   await runtime.sync();
@@ -2575,16 +2693,12 @@ export function mountOnboardingController({
         ]);
 
         return el('div', { className: 'card onboarding-card handle-onboarding' }, [
-          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Choose your handle' })]),
+          el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Choose your @handle' })]),
           el('div', { className: 'panel-body stack' }, [
-            el('div', { className: 'onboarding-intro' }, [
-              el('span', { className: 'eyebrow', textContent: 'Step 4 of 4 · Your @handle' }),
-              el('h2', { textContent: 'Choose your @handle' }),
-              el('p', {
-                className: 'hint',
-                textContent: 'Other members see this handle on what you post and send. It is encrypted so the server cannot read it.',
-              }),
-            ]),
+            el('p', {
+              className: 'hint',
+              textContent: 'Other members see this handle on what you post and send. It is encrypted so the server cannot read it.',
+            }),
             handleForm,
           ]),
         ]);
@@ -2707,6 +2821,7 @@ export function mountOnboardingController({
         suppressCard = nextSuppress;
         showMembershipTab = nextMembership;
         membershipMessage = null;
+        errorMessage = null;
         render();
       }
     },
@@ -2796,6 +2911,7 @@ export function mountOnboardingController({
       activeVault?.lock?.();
       quickUnlockPending = false;
       quickUnlockError = null;
+      draftHandle = '';
       directAdmitState = null;
       resolvedHandles = null;
       resolvedHandlesCacheKey = null;
@@ -2814,6 +2930,9 @@ export function mountOnboardingController({
       render();
     },
     dispose() {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('hashchange', onHashChange);
+      }
       stopSealPoll();
       stopPauseCountdown();
       getRuntime()?.setLeaseRenewalPaused?.(false);

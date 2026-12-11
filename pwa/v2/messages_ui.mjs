@@ -671,6 +671,8 @@ export function mountMessagesController({
       if (active) {
         void fetchMessages();
       } else {
+        errorMessage = null;
+        pendingDeleteMsgId = null;
         render();
       }
     },
@@ -682,7 +684,7 @@ export function mountMessagesController({
       if (active) render();
     },
     refresh({ force = false } = {}) {
-      if (active) {
+      if (active || force) {
         void fetchMessages({ force });
       } else {
         render();

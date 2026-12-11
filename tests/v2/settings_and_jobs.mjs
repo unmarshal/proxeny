@@ -1039,3 +1039,268 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
   assert.equal(openedJobReply.reply.senderClaimSeq, null);
   assert.equal(openedJobReply.reply.senderPkHex, null);
 });
+
+test('walkthrough regressions: 60s-quantized same-minute edits/deletes, renderGuideBlocks emptyText, and zero inline styles (CSP)', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const { renderGuideBlocks } = await import('../../pwa/v2/guide.mjs');
+  const { DmOp, projectDmConversations } = await import('../../pwa/v2/messages.mjs');
+
+  // 1. renderGuideBlocks accepts a string 3rd argument (emptyText) without crashing on doc.createElement
+  const fakeNodes = [];
+  const fakeContainer = { replaceChildren(...nodes) { fakeNodes.splice(0, fakeNodes.length, ...nodes); } };
+  const fakeDoc = {
+    createElement(tag) {
+      return { tag, className: '', textContent: '', children: [], appendChild(c) { this.children.push(c); } };
+    },
+  };
+  renderGuideBlocks(fakeContainer, [], 'No member guide published yet.', fakeDoc);
+  assert.equal(fakeNodes.length, 1);
+  assert.equal(fakeNodes[0].textContent, 'No member guide published yet.');
+
+  // 2. Same-60s-bucket EditPost with smaller objectId ('00...') MUST still update CreatePost ('ff...')
+  const alice = makePersonaSetup(0x81, 40n, 1n, 'alice');
+  const bob = makePersonaSetup(0x82, 41n, 1n, 'bob');
+  const sameMinute = 1_700_000_040;
+  const createId = 'ff'.repeat(32);
+  const editId = '00'.repeat(32);
+  const threads = projectBoardThreads({
+    postItems: [
+      {
+        objectId: editId,
+        createdAt: sameMinute,
+        modHidden: false,
+        op: BoardOp.EditPost,
+        fields: { targetObjectId: createId, subject: 'Updated same-minute', category: 'General', body: 'Edited body' },
+        authorPkHex: alice.pkHex,
+        anonEditPkHex: null,
+      },
+      {
+        objectId: createId,
+        createdAt: sameMinute,
+        modHidden: false,
+        op: BoardOp.CreatePost,
+        fields: { subject: 'Original', category: 'General', body: 'Original body' },
+        authorPkHex: alice.pkHex,
+        authorClaimSeq: '40',
+        authorHandle: 'alice',
+        anonEditPkHex: null,
+      },
+    ],
+    commentItems: [],
+  });
+  assert.equal(threads.length, 1);
+  assert.equal(threads[0].body, 'Edited body', 'Same-60s edit with smaller objectId must still apply');
+
+  // 3. Same-60s-bucket DeleteMessage with smaller objectId ('00...') MUST still delete Message ('ff...')
+  const { conversations: dmActive } = projectDmConversations({
+    viewerPkHex: alice.pkHex,
+    items: [
+      {
+        objectId: editId,
+        createdAt: sameMinute,
+        op: DmOp.DeleteMessage,
+        targetMessageId: createId,
+        threadHash: 'aa'.repeat(32),
+        senderPkHex: alice.pkHex,
+        recipientPkHex: bob.pkHex,
+      },
+      {
+        objectId: createId,
+        createdAt: sameMinute,
+        op: DmOp.Message,
+        body: 'Delete me in same minute',
+        threadHash: 'aa'.repeat(32),
+        senderPkHex: alice.pkHex,
+        recipientPkHex: bob.pkHex,
+        senderHandle: 'alice',
+        recipientHandle: 'bob',
+      },
+    ],
+  });
+  assert.equal(dmActive[0].messages[0].deleted, true, 'Same-60s DM delete with smaller objectId must apply');
+
+  // 4. CSP guard: zero inline `style:` attributes or `.style.` mutations in pwa/v2/*.mjs & pwa/browser.mjs
+  const v2Dir = fileURLToPath(new URL('../../pwa/v2/', import.meta.url));
+  for (const name of readdirSync(v2Dir)) {
+    if (!name.endsWith('.mjs')) continue;
+    const src = readFileSync(new URL(`../../pwa/v2/${name}`, import.meta.url), 'utf8');
+    assert.equal(/\bstyle\s*:/u.test(src), false, `pwa/v2/${name} must not emit inline style attributes under style-src 'self' CSP`);
+    assert.equal(/\.style\./u.test(src), false, `pwa/v2/${name} must not mutate .style.* under style-src 'self' CSP`);
+  }
+  const browserSrc = readFileSync(new URL('../../pwa/browser.mjs', import.meta.url), 'utf8');
+  assert.equal(/\bstyle\s*:|setAttribute\(['"]style['"]|\.style\.width/u.test(browserSrc), false, 'pwa/browser.mjs must not set inline style attributes under style-src \'self\' CSP');
+
+  // 5. Multi-member progress isolation & Term 2 rollover separation regressions
+  const { deriveOnboardingView, OnboardingStep } = await import('../../pwa/v2/onboarding.mjs');
+  const { deriveMemberIdentity } = await import('../../pwa/v2/vault.mjs');
+  const { SessionGate } = await import('../../pwa/v2/alarm.mjs');
+  const { JoinStatus } = await import('../../pwa/v2/rollover.mjs');
+
+  const entA = new Uint8Array(16).fill(0x11);
+  const entB = new Uint8Array(16).fill(0x22);
+  const idA1 = deriveMemberIdentity({ entropy: entA, deploymentId: DEPLOYMENT, epoch: 1n, initialEpoch: 1n });
+  const idB1 = deriveMemberIdentity({ entropy: entB, deploymentId: DEPLOYMENT, epoch: 1n, initialEpoch: 1n });
+  const readyPosture = { gate: SessionGate.Ready };
+
+  // Member A already submitted joinEpoch for Term 1 (joinCommitment = idA1.epochCommitment).
+  // Member B on the same browser MUST see ReadyToJoinEpoch (not AwaitEnrollmentSeal!).
+  const stateTerm1 = {
+    liveEpoch: 1n,
+    latestEpoch: 1n,
+    policy: { open_epoch_lead_secs_min: '0' },
+    admissionRoster: () => [idA1.directoryId, idB1.directoryId],
+    epochRecord: () => ({ enrollmentMembers: [] }),
+    claims: new Map(),
+    names: new Map(),
+  };
+  const progressWithAJoin = {
+    joinedEpoch: '1',
+    joinSessionId: 'open-1',
+    joinStatus: JoinStatus.Confirmed,
+    joinCommitment: idA1.epochCommitment,
+    claimedSlots: {},
+  };
+  const viewA1 = deriveOnboardingView({
+    deploymentId: DEPLOYMENT,
+    initialEpoch: 1n,
+    vault: { entropyHex: bytesToHex(entA), backedUp: true, boardKeys: { 1: bytesToHex(BOARD_KEY) } },
+    protocolState: stateTerm1,
+    progress: progressWithAJoin,
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-1',
+  });
+  assert.equal(viewA1.step, OnboardingStep.AwaitEnrollmentSeal, 'Member A who submitted join must wait for seal');
+
+  const viewB1 = deriveOnboardingView({
+    deploymentId: DEPLOYMENT,
+    initialEpoch: 1n,
+    vault: { entropyHex: bytesToHex(entB), backedUp: true, boardKeys: { 1: bytesToHex(BOARD_KEY) } },
+    protocolState: stateTerm1,
+    progress: progressWithAJoin,
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-1',
+  });
+  assert.equal(viewB1.step, OnboardingStep.ReadyToJoinEpoch, 'Member B with different epochCommitment must NOT be trapped on AwaitEnrollmentSeal');
+
+  // Returning Admin on Term 2 who already owns a persistent handle AND already holds Term 2's boardKeyHex:
+  // MUST route to ClaimRolloverPersona (not ClaimHandle) AND flag rolloverSeparationBlocked + isZeroLeadEpoch!
+  const idA2 = deriveMemberIdentity({ entropy: entA, deploymentId: DEPLOYMENT, epoch: 2n, initialEpoch: 1n });
+  const stateTerm2Named = {
+    liveEpoch: 2n,
+    latestEpoch: 2n,
+    policy: { open_epoch_lead_secs_min: '0' },
+    admissionRoster: () => [idA2.directoryId],
+    epochRecord: () => ({ enrollmentMembers: [idA2.epochCommitment] }),
+    claims: new Map([[3n, { epoch: 1n, slot: 0, pk: idA1.personaPk0Hex }]]),
+    names: new Map([[4n, { epoch: 1n, claimSeq: 3n }]]),
+  };
+  const viewA2Named = deriveOnboardingView({
+    deploymentId: DEPLOYMENT,
+    initialEpoch: 1n,
+    vault: { entropyHex: bytesToHex(entA), backedUp: true, boardKeys: { 2: bytesToHex(BOARD_KEY) }, handle: 'admin-lead' },
+    protocolState: stateTerm2Named,
+    progress: {
+      joinedEpoch: '2',
+      joinSessionId: 'open-2',
+      joinStatus: JoinStatus.Confirmed,
+      joinCommitment: idA2.epochCommitment,
+      claimedSlots: {},
+    },
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-2',
+  });
+  assert.equal(viewA2Named.step, OnboardingStep.ClaimRolloverPersona, 'Named returning member on Term 2 must claim rollover pass without re-naming');
+  assert.equal(viewA2Named.rolloverSeparationBlocked, true, 'Same-open join->claim on Term 2 must flag rolloverSeparationBlocked');
+  assert.equal(viewA2Named.isZeroLeadEpoch, true, 'Zero-lead policy must surface isZeroLeadEpoch');
+
+  // Unnamed member on Term 2 with boardKeyHex reaching ClaimHandle in the same app-open MUST ALSO flag rolloverSeparationBlocked
+  const stateTerm2Unnamed = { ...stateTerm2Named, names: new Map() };
+  const viewA2Unnamed = deriveOnboardingView({
+    deploymentId: DEPLOYMENT,
+    initialEpoch: 1n,
+    vault: { entropyHex: bytesToHex(entA), backedUp: true, boardKeys: { 2: bytesToHex(BOARD_KEY) } },
+    protocolState: stateTerm2Unnamed,
+    progress: {
+      joinedEpoch: '2',
+      joinSessionId: 'open-2',
+      joinStatus: JoinStatus.Confirmed,
+      joinCommitment: idA2.epochCommitment,
+      claimedSlots: {},
+    },
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-2',
+  });
+  assert.equal(viewA2Unnamed.step, OnboardingStep.ClaimHandle);
+  assert.equal(viewA2Unnamed.rolloverSeparationBlocked, true, 'Term 2 ClaimHandle in same app-open must flag rolloverSeparationBlocked');
+  assert.equal(viewA2Unnamed.isZeroLeadEpoch, true);
+
+  // 6. Shared-browser multi-member join/claim guards (preserve same-member duplicate rejections!)
+  const { assertRolloverActionAllowed, ClaimSlotStatus, RolloverAction, RolloverMode } = await import('../../pwa/v2/rollover.mjs');
+  assert.throws(
+    () => assertRolloverActionAllowed({
+      action: RolloverAction.Join,
+      epoch: 1n,
+      mode: RolloverMode.Day1Onboarding,
+      progress: progressWithAJoin,
+      sessionId: 'open-1',
+      expectedJoinCommitment: idA1.epochCommitment,
+    }),
+    /Rollover join already recorded for target epoch/u,
+  );
+  assert.doesNotThrow(() => assertRolloverActionAllowed({
+    action: RolloverAction.Join,
+    epoch: 1n,
+    mode: RolloverMode.Day1Onboarding,
+    progress: progressWithAJoin,
+    sessionId: 'open-1',
+    expectedJoinCommitment: idB1.epochCommitment,
+  }));
+
+  const progressWithAConfirmedClaim = {
+    ...progressWithAJoin,
+    claimedSlots: {
+      '1:0': { status: ClaimSlotStatus.Confirmed, sessionId: 'open-1', personaPkHex: idA1.personaPk0Hex },
+    },
+  };
+  assert.throws(
+    () => assertRolloverActionAllowed({
+      action: RolloverAction.Claim,
+      epoch: 1n,
+      slot: 0,
+      mode: RolloverMode.Day1Onboarding,
+      progress: progressWithAConfirmedClaim,
+      sessionId: 'open-1',
+      expectedPersonaPkHex: idA1.personaPk0Hex,
+    }),
+    /Slot 0 already claimed in epoch 1/u,
+  );
+  assert.doesNotThrow(() => assertRolloverActionAllowed({
+    action: RolloverAction.Claim,
+    epoch: 1n,
+    slot: 0,
+    mode: RolloverMode.Day1Onboarding,
+    progress: progressWithAConfirmedClaim,
+    sessionId: 'open-1',
+    expectedPersonaPkHex: idB1.personaPk0Hex,
+  }));
+  // Ambiguous Posting claim MUST still reject a different persona key (fail closed!)
+  const progressWithAPostingClaim = {
+    ...progressWithAJoin,
+    claimedSlots: {
+      '1:0': { status: ClaimSlotStatus.Posting, sessionId: 'open-1', personaPkHex: idA1.personaPk0Hex },
+    },
+  };
+  assert.throws(
+    () => assertRolloverActionAllowed({
+      action: RolloverAction.Claim,
+      epoch: 1n,
+      slot: 0,
+      mode: RolloverMode.Day1Onboarding,
+      progress: progressWithAPostingClaim,
+      sessionId: 'open-1',
+      expectedPersonaPkHex: idB1.personaPk0Hex,
+    }),
+    /pending log reconciliation/u,
+  );
+});

@@ -153,10 +153,25 @@ export function motdDismissalKey(deploymentId, motd) {
 
 /**
  * Renders parsed plain-text guide blocks into a DOM container using `textContent` only.
+ * Optional 3rd argument may be an `emptyText` placeholder string (rendered as `<p class="hint">`)
+ * or a custom `Document` instance for non-browser tests.
  */
-export function renderGuideBlocks(container, blocks, doc = globalThis.document) {
-  if (!container || !doc) return;
+export function renderGuideBlocks(container, blocks, emptyTextOrDoc = '', maybeDoc = globalThis.document) {
+  const isDocArg = Boolean(emptyTextOrDoc && typeof emptyTextOrDoc === 'object' && typeof emptyTextOrDoc.createElement === 'function');
+  const doc = isDocArg ? emptyTextOrDoc : maybeDoc;
+  const emptyText = isDocArg ? '' : (typeof emptyTextOrDoc === 'string' ? emptyTextOrDoc : '');
+  if (!container || !doc || typeof doc.createElement !== 'function') return;
   const nodes = [];
+  if (!Array.isArray(blocks) || blocks.length === 0) {
+    if (emptyText) {
+      const p = doc.createElement('p');
+      p.className = 'hint';
+      p.textContent = emptyText;
+      nodes.push(p);
+    }
+    container.replaceChildren(...nodes);
+    return;
+  }
   for (const block of blocks) {
     if (block.kind === GuideBlockKind.Heading) {
       const h = doc.createElement('h4');

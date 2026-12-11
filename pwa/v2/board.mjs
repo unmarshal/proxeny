@@ -583,8 +583,28 @@ export function projectBoardThreads({
   categoryFilter = null,
 }) {
   const muted = mutedPks instanceof Set ? mutedPks : new Set(mutedPks ?? []);
-  const sortedPosts = [...postItems].sort((a, b) => (a.createdAt - b.createdAt) || a.objectId.localeCompare(b.objectId));
-  const sortedComments = [...commentItems].sort((a, b) => (a.createdAt - b.createdAt) || a.objectId.localeCompare(b.objectId));
+  const postOpRank = op => {
+    if (op === BoardOp.CreatePost) return 0;
+    if (op === BoardOp.EditPost) return 1;
+    return 2;
+  };
+  const commentOpRank = op => {
+    if (op === BoardOp.CreateComment) return 0;
+    if (op === BoardOp.EditComment) return 1;
+    return 2;
+  };
+  // Coordinator timestamps are quantized to 60s buckets, so Creates must precede Edits and Deletes.
+  const sortedPosts = [...postItems].sort((a, b) => (
+    (postOpRank(a.op) - postOpRank(b.op))
+    || (a.createdAt - b.createdAt)
+    || a.objectId.localeCompare(b.objectId)
+  ));
+  const sortedComments = [...commentItems].sort((a, b) => (
+    (commentOpRank(a.op) - commentOpRank(b.op))
+    || (a.createdAt - b.createdAt)
+    || ((a.fields?.parentCommentId ? 1 : 0) - (b.fields?.parentCommentId ? 1 : 0))
+    || a.objectId.localeCompare(b.objectId)
+  ));
 
   const postsById = new Map();
   for (const item of sortedPosts) {

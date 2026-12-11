@@ -433,6 +433,7 @@ export function assertRolloverActionAllowed({
   progress = emptyRolloverProgress(),
   sessionId,
   expectedPersonaPkHex = null,
+  expectedJoinCommitment = null,
   peerWrapCount = 1,
 }) {
   if (!Object.values(RolloverMode).includes(mode)) {
@@ -448,7 +449,13 @@ export function assertRolloverActionAllowed({
 
   switch (action) {
     case RolloverAction.Join: {
-      if (p.joinedEpoch === epochStr) {
+      const sameJoinIdentity = !(
+        typeof expectedJoinCommitment === 'string'
+        && expectedJoinCommitment.length > 0
+        && p.joinCommitment !== null
+        && p.joinCommitment !== expectedJoinCommitment
+      );
+      if (p.joinedEpoch === epochStr && sameJoinIdentity) {
         if (p.joinStatus === JoinStatus.Confirmed) {
           throw new Error('Rollover join already recorded for target epoch');
         }
@@ -470,7 +477,13 @@ export function assertRolloverActionAllowed({
         throw new Error('Persona claim slot must be 0 or 1');
       }
       const existing = p.claimedSlots[`${epochStr}:${slotStr}`];
-      if (existing) {
+      const differentConfirmedIdentity = Boolean(
+        existing?.status === ClaimSlotStatus.Confirmed
+        && typeof expectedPersonaPkHex === 'string'
+        && existing.personaPkHex !== null
+        && expectedPersonaPkHex.toLowerCase() !== existing.personaPkHex,
+      );
+      if (existing && !differentConfirmedIdentity) {
         if (existing.status === ClaimSlotStatus.Confirmed) {
           throw new Error(`Slot ${slotStr} already claimed in epoch ${epochStr}`);
         }

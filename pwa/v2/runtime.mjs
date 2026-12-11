@@ -1175,6 +1175,11 @@ export async function bootV2BrowserRuntime({
           onError: onHeartbeatError,
         });
 
+        let lastSyncSignature = (() => {
+          const st = session.getState?.();
+          const p = session.getPosture?.();
+          return `${p?.gate ?? ''}:${String(st?.treeSize ?? '')}:${String(st?.liveEpoch ?? '')}:${String(st?.latestEpoch ?? '')}`;
+        })();
         periodicSync = startPeriodicSync({
           session,
           intervalMs: syncIntervalMs,
@@ -1183,7 +1188,15 @@ export async function bootV2BrowserRuntime({
           clearIntervalFn,
           visibilityTarget,
           shouldSync: () => !leaseRenewalPaused,
-          onPosture: () => {},
+          onPosture: nextPosture => {
+            if (disposed) return;
+            const st = session?.getState?.();
+            const sig = `${nextPosture?.gate ?? ''}:${String(st?.treeSize ?? '')}:${String(st?.liveEpoch ?? '')}:${String(st?.latestEpoch ?? '')}`;
+            if (sig !== lastSyncSignature) {
+              lastSyncSignature = sig;
+              onPosture(nextPosture, session);
+            }
+          },
           onError: onSyncError,
         });
       } else {

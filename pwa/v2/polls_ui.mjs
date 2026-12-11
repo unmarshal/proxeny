@@ -69,6 +69,7 @@ export function mountPollsController({
   let pendingConfirm = null;
   let polls = [];
   let loadedKey = null;
+  const selectedChoiceByPoll = new Map();
 
   function makeReadToken(ctx) {
     const token = deriveReadToken(hexToBytes(ctx.boardKeyHex), ctx.config.deploymentId, BigInt(ctx.targetEpoch));
@@ -196,7 +197,7 @@ export function mountPollsController({
   function buildPollCard({ poll, ctx, isModerator, votedChoice, disabled }) {
     if (poll.modHidden) {
       return el('article', { className: 'feed-item' }, [
-        el('div', { className: 'outline-footer', style: 'margin: 0; border-top: 0; padding-top: 0;' }, [
+        el('div', { className: 'outline-footer outline-footer-flush' }, [
           el('span', { className: 'outline-meta', textContent: '[poll hidden by moderator]' }),
           isModerator
             ? el('button', {
@@ -251,9 +252,7 @@ export function mountPollsController({
             el('span', { textContent: chosen ? `${opt} (your vote)` : opt }),
             el('strong', { textContent: `${count} (${pct}%)` }),
           ]),
-          el('div', { className: 'verify-track' }, [
-            el('div', { className: 'verify-fill', style: `width: ${pct}%` }),
-          ]),
+          el('progress', { className: 'poll-progress', max: '100', value: String(pct) }),
         ]);
       }));
       bodyNodes.push(list);
@@ -271,18 +270,20 @@ export function mountPollsController({
         }),
       ]));
     } else {
-      let selectedIdx = null;
+      let selectedIdx = selectedChoiceByPoll.has(poll.pollId) ? selectedChoiceByPoll.get(poll.pollId) : null;
       const radioName = `poll-${poll.pollId}`;
       const voteBtn = el('button', {
         type: 'button',
         className: 'compact',
-        disabled: true,
+        disabled: disabled || selectedIdx === null,
         textContent: 'Cast anonymous vote',
       });
       const optionsStack = el('div', { className: 'stack' }, poll.options.map((opt, idx) => {
         const radio = el('input', { type: 'radio', name: radioName, value: String(idx) });
+        if (selectedIdx === idx) radio.checked = true;
         radio.addEventListener('change', () => {
           selectedIdx = idx;
+          selectedChoiceByPoll.set(poll.pollId, idx);
           voteBtn.disabled = disabled;
         });
         return el('label', { className: 'onboarding-check' }, [
@@ -295,7 +296,7 @@ export function mountPollsController({
         const choice = selectedIdx;
         const optionLabel = poll.options[choice] ?? `Option ${choice + 1}`;
         pendingConfirm = {
-          key: `poll:${poll.pollId}`,
+          key: `vote:${poll.pollId}`,
           title: 'Cast anonymous vote',
           does: `Casts your one anonymous vote in “${poll.question}” for “${optionLabel}”.`,
           finalNote: 'A vote cannot be changed or withdrawn.',
@@ -319,6 +320,7 @@ export function mountPollsController({
               entropy: hexToBytes(ctx.vaultRecord.entropyHex),
               credential: makeReadToken(ctx),
             });
+            selectedChoiceByPoll.delete(poll.pollId);
             await onRecordVote(poll.pollId, choice);
             statusMessage = 'Anonymous vote cast (one vote per member enforced by zero-knowledge nullifier).';
           }),
@@ -326,10 +328,18 @@ export function mountPollsController({
         render();
       });
       bodyNodes.push(optionsStack, el('div', { className: 'actions' }, [voteBtn]));
+      if (pendingConfirm?.key === `vote:${poll.pollId}`) {
+        bodyNodes.push(buildInlineConfirmCard({
+          ...pendingConfirm,
+          disabled,
+          onConfirm: () => { const fn = pendingConfirm.run; pendingConfirm = null; void fn(); },
+          onCancel: () => { pendingConfirm = null; render(); },
+        }));
+      }
     }
 
     if (isModerator) {
-      bodyNodes.push(el('div', { className: 'outline-footer', style: 'margin: 6px 0 0;' }, [
+      bodyNodes.push(el('div', { className: 'outline-footer outline-footer-spaced' }, [
         el('span', { className: 'outline-meta', textContent: 'Moderator' }),
         el('button', {
           type: 'button',
@@ -507,6 +517,9 @@ export function mountPollsController({
       if (active) {
         void fetchPolls();
       } else {
+        statusMessage = null;
+        errorMessage = null;
+        pendingConfirm = null;
         render();
       }
     },

@@ -122,6 +122,7 @@ export function mountAdminController({
   openQrScanner,
   onBoardKeyOpened,
   onSettingsUpdated = () => {},
+  onSynced = () => {},
 }) {
   let active = false;
   let busyMessage = null;
@@ -143,6 +144,7 @@ export function mountAdminController({
   let draftGuideTitle = 'Community guide';
   let draftGuideBody = '';
   let draftPostingPolicy = null;
+  let lastRenderedEpoch = null;
 
   async function publishCommunitySetting(ctx, op, fields) {
     if (!ctx?.standing?.confirmedClaimSeq || !ctx?.identity?.personaSeed0 || !ctx?.vaultRecord?.entropyHex) {
@@ -236,6 +238,11 @@ export function mountAdminController({
     const disabled = Boolean(busyMessage);
     const state = ctx.protocolState;
     const ep = BigInt(ctx.targetEpoch);
+    if (lastRenderedEpoch !== null && lastRenderedEpoch !== ctx.targetEpoch) {
+      statusMessage = null;
+      confirmOpenNextEpoch = false;
+    }
+    lastRenderedEpoch = ctx.targetEpoch;
     const adminSet = state?.adminSet ?? { threshold_m: '1', members: [] };
     const directory = state?.directory ?? [];
     const activeMods = state?.activeModerators instanceof Map ? state.activeModerators : new Map();
@@ -288,7 +295,10 @@ export function mountAdminController({
           className: 'ghost compact',
           disabled,
           textContent: 'Refresh',
-          onClick: () => void runBusy('Syncing state log…', () => ctx.runtime.sync()),
+          onClick: () => void runBusy('Syncing state log…', async () => {
+            await ctx.runtime.sync();
+            await onSynced();
+          }),
         }),
       ]),
     ]);
@@ -1243,6 +1253,11 @@ export function mountAdminController({
   return {
     setActive(isActive) {
       active = Boolean(isActive);
+      if (!active) {
+        statusMessage = null;
+        errorMessage = null;
+        pendingConfirm = null;
+      }
       render();
     },
     refresh() {

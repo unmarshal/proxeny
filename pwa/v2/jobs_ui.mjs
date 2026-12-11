@@ -524,7 +524,7 @@ export function mountJobsController({
       },
     }, [
       el('label', {}, [isRole ? 'Role title' : 'Profile headline', titleInput]),
-      el('div', { className: 'compose-grid' }, [
+      el('div', { className: 'jobs-form-grid' }, [
         el('label', {}, ['Track', trackSelect]),
         el('label', {}, ['Experience', expSelect]),
         el('label', {}, ['Work type', workSelect]),
@@ -532,7 +532,7 @@ export function mountJobsController({
           ? el('label', {}, ['Compensation (optional)', compInput])
           : el('label', {}, ['Availability', availSelect]),
       ]),
-      el('div', { className: 'compose-grid' }, [
+      el('div', { className: 'jobs-form-grid' }, [
         el('label', {}, ['Location', locationInput]),
         el('label', {}, ['Skills (1–12, comma-separated)', skillsInput]),
       ]),
@@ -1139,6 +1139,11 @@ export function mountJobsController({
       if (active && !wasActive) {
         void fetchJobsData({ force: false });
       } else {
+        if (!active) {
+          statusMessage = null;
+          errorMessage = null;
+          pendingConfirm = null;
+        }
         render();
       }
     },

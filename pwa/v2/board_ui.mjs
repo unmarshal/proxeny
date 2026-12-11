@@ -841,14 +841,15 @@ export function mountBoardController({
   function buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, ctx }) {
     const itemCursorKey = `comment:${comment.objectId}`;
     const isCursor = cursorKey === itemCursorKey;
+    const depthClass = `depth-${Math.max(0, Math.min(6, Number(comment.depth) || 0))}`;
 
     if (comment.visibility === BoardVisibility.DeletedByAuthor) {
-      return el('div', { className: 'comment-item', style: `--depth: ${comment.depth}` }, [
+      return el('div', { className: `comment-item ${depthClass}` }, [
         el('span', { className: 'deleted-comment', textContent: '[deleted by author]' }),
       ]);
     }
     if (comment.visibility === BoardVisibility.HiddenByMod) {
-      return el('div', { className: 'comment-item', style: `--depth: ${comment.depth}` }, [
+      return el('div', { className: `comment-item ${depthClass}` }, [
         el('div', { className: 'outline-footer' }, [
           el('span', { className: 'outline-meta', textContent: '[hidden by moderator]' }),
           isModerator
@@ -885,7 +886,7 @@ export function mountBoardController({
       ]);
     }
     if (comment.visibility === BoardVisibility.MutedByViewer) {
-      return el('div', { className: 'comment-item', style: `--depth: ${comment.depth}` }, [
+      return el('div', { className: `comment-item ${depthClass}` }, [
         el('div', { className: 'outline-footer' }, [
           el('span', { className: 'outline-meta' }, [
             '[muted] ',
@@ -901,8 +902,7 @@ export function mountBoardController({
     const isEditing = activeInline?.kind === 'edit_comment' && activeInline.targetId === comment.objectId;
 
     const itemEl = el('div', {
-      className: `comment-item${isExpanded ? ' is-expanded' : ''}${isCursor ? ' is-cursor' : ''}`,
-      style: `--depth: ${comment.depth}`,
+      className: `comment-item ${depthClass}${isExpanded ? ' is-expanded' : ''}${isCursor ? ' is-cursor' : ''}`,
     }, [
       el('button', {
         type: 'button',
@@ -1037,7 +1037,7 @@ export function mountBoardController({
     }
     if (post.visibility === BoardVisibility.HiddenByMod) {
       return el('article', { className: 'board-item' }, [
-        el('div', { className: 'outline-footer', style: 'padding: 10px 16px; margin: 0; border-top: 0;' }, [
+        el('div', { className: 'outline-footer outline-footer-flush' }, [
           el('span', { className: 'outline-meta', textContent: '[post hidden by moderator]' }),
           isModerator
             ? el('button', {
@@ -1074,7 +1074,7 @@ export function mountBoardController({
     }
     if (post.visibility === BoardVisibility.MutedByViewer) {
       return el('article', { className: 'board-item' }, [
-        el('div', { className: 'outline-footer', style: 'padding: 10px 16px; margin: 0; border-top: 0;' }, [
+        el('div', { className: 'outline-footer outline-footer-flush' }, [
           el('span', { className: 'outline-meta' }, [
             'Muted post by ',
             buildAuthorControl({ item: post, viewerPkHex, mutedSet, ctx }),
@@ -1710,8 +1710,8 @@ export function mountBoardController({
         el('h3', {
           textContent: `${unreadReplyIds.has(reply.objectId) ? '● ' : ''}Re: ${postSubjectById.get(reply.postObjectId) ?? 'Your post'}`,
         }),
-        el('p', { className: 'outline-body', style: 'margin: 6px 0;', textContent: reply.body }),
-        el('div', { className: 'outline-footer', style: 'margin: 0;' }, [
+        el('p', { className: 'outline-body outline-body-compact', textContent: reply.body }),
+        el('div', { className: 'outline-footer outline-footer-tight' }, [
           el('span', { className: 'outline-meta' }, [
             'From ',
             buildAuthorControl({ item: reply, viewerPkHex, mutedSet, ctx }),
@@ -1751,6 +1751,9 @@ export function mountBoardController({
       if (active) {
         void fetchBoardData();
       } else {
+        statusMessage = null;
+        errorMessage = null;
+        pendingConfirm = null;
         render();
       }
     },

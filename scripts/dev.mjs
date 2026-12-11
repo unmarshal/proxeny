@@ -308,6 +308,7 @@ async function main() {
       relation: sdk.AnchorGenesisRelation.Initial,
     },
     categories: ['General', 'Announcements', 'Discussion'],
+    ...(process.env.PROXENY_DEV_JOBS === '1' ? { features: { jobs: true } } : {}),
   }));
   await refreshBootstrapJson();
 
@@ -354,12 +355,25 @@ async function main() {
       try {
         await refreshBootstrapJson();
         const activeEp = await currentActiveEpoch();
-        await sdk.sealEpoch({ transport: adminTransport, state: session.state, epoch: activeEp, operatorSeed: coordSeed });
-        await refreshBootstrapJson();
-        console.log(`\n[dev] Sealed pending Term ${String(activeEp)} enrollment batch!`);
+        const candidateEpochs = new Set([activeEp]);
+        if (session.state.latestEpoch != null) candidateEpochs.add(session.state.latestEpoch);
+        for (const epToSeal of candidateEpochs) {
+          try {
+            await sdk.sealEpoch({ transport: adminTransport, state: session.state, epoch: epToSeal, operatorSeed: coordSeed });
+            await refreshBootstrapJson();
+            console.log(`\n[dev] Sealed pending Term ${String(epToSeal)} enrollment batch!`);
+            safePrompt();
+          } catch (sealErr) {
+            const msg = String(sealErr?.message || sealErr || '');
+            if (!msg.includes('No pending enrollments')) {
+              console.error(`\n[dev] Seal Term ${String(epToSeal)} error:`, msg);
+              safePrompt();
+            }
+          }
+        }
+      } catch (err) {
+        console.error('\n[dev] Refresh bootstrap error:', err?.message || err);
         safePrompt();
-      } catch {
-        // Expected when no pending joins are queued.
       }
       try {
         await autoWrapConfirmedClaims();
