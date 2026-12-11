@@ -19,7 +19,7 @@ import {
   verifyPinnedWasmSha256,
   wasmGeneration,
 } from '../../sdk/v2/wasm.mjs';
-import { SessionGate } from './alarm.mjs';
+import { SessionGate, UiBannerKind } from './alarm.mjs';
 import { createIndexedDbBlobCache, wrapTransportWithBlobCache } from './blob_cache.mjs';
 import {
   createTabHandoffBus,
@@ -192,33 +192,45 @@ export function evaluateOriginProtocolStickiness({
   return OriginBootDecision.BootV2;
 }
 
-/** Pure posture-to-chrome projection for the PWA header badge and notice banner. */
+/** Pure posture-to-chrome projection for the PWA header badge, telemetry note, and notice banner. */
 export function formatV2PostureStatus(posture) {
-  const topBanner = posture?.banners?.[0] ?? null;
+  const banners = Array.isArray(posture?.banners) ? posture.banners : [];
+  const unwitnessedBanner = banners.find(b => b?.kind === UiBannerKind.WitnessUnwitnessedDisclosure) ?? null;
+  const topBanner = banners[0] ?? null;
+  const topActionableBanner = banners.find(b => b?.kind !== UiBannerKind.WitnessUnwitnessedDisclosure) ?? null;
+  const telemetryNote = unwitnessedBanner ? 'Unwitnessed (k = 0)' : '';
+  const telemetryNoteTitle = unwitnessedBanner?.message ?? '';
+
   switch (posture?.gate) {
     case SessionGate.Parked:
       return {
         badgeText: 'Active in another tab',
         tone: 'neutral',
-        bannerText: topBanner?.message ?? 'This community is open in another tab. Click "Use here" to switch.',
+        bannerText: topActionableBanner?.message ?? 'This community is open in another tab. Click "Use here" to switch.',
         isError: false,
         showTakeOver: true,
+        telemetryNote,
+        telemetryNoteTitle,
       };
     case SessionGate.Ready:
       return {
         badgeText: 'v2 Verified',
         tone: 'standing',
-        bannerText: topBanner?.message ?? '',
+        bannerText: topActionableBanner?.message ?? '',
         isError: false,
         showTakeOver: false,
+        telemetryNote,
+        telemetryNoteTitle,
       };
     case SessionGate.NotSynced:
       return {
         badgeText: 'v2 Offline',
         tone: 'neutral',
-        bannerText: topBanner?.message ?? 'Unable to reach coordinator to sync v2 state log.',
+        bannerText: topActionableBanner?.message ?? 'Unable to reach coordinator to sync v2 state log.',
         isError: false,
         showTakeOver: false,
+        telemetryNote,
+        telemetryNoteTitle,
       };
     case SessionGate.HaltedCompromise:
       return {
@@ -227,6 +239,8 @@ export function formatV2PostureStatus(posture) {
         bannerText: topBanner?.message ?? 'Coordinator compromise detected. Session halted.',
         isError: true,
         showTakeOver: false,
+        telemetryNote,
+        telemetryNoteTitle,
       };
     case SessionGate.HaltedRuntimeFault:
       return {
@@ -235,6 +249,8 @@ export function formatV2PostureStatus(posture) {
         bannerText: topBanner?.message ?? 'Local WebAssembly runtime fault. Reload to retry.',
         isError: true,
         showTakeOver: false,
+        telemetryNote,
+        telemetryNoteTitle,
       };
     case SessionGate.HaltedPinUnavailable:
     case SessionGate.HaltedTransportPolicy:
@@ -245,14 +261,18 @@ export function formatV2PostureStatus(posture) {
         bannerText: topBanner?.message ?? `Session halted (${posture.gate}).`,
         isError: true,
         showTakeOver: false,
+        telemetryNote,
+        telemetryNoteTitle,
       };
     default:
       return {
         badgeText: 'v2 Locked',
         tone: 'neutral',
-        bannerText: topBanner?.message ?? '',
+        bannerText: topActionableBanner?.message ?? '',
         isError: false,
         showTakeOver: false,
+        telemetryNote,
+        telemetryNoteTitle,
       };
   }
 }

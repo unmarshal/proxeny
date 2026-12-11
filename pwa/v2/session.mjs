@@ -2,13 +2,16 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { equalBytes } from '@noble/curves/utils.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import {
+  applyIntroAction,
   bootstrapAndSync,
   claimInviteAndAck,
   claimPersona,
   createBearerInvite,
   createInvite,
+  depositIntro,
   directAdmit,
   fetchDirectAdmit,
+  fetchIntroStatus,
   fetchWrapForClaim,
   joinEpoch,
   openEpoch,
@@ -1704,6 +1707,21 @@ export async function bootV2Session({
     votePoll(options) {
       requireReady();
       return withStateLease(liveState => votePoll({ transport, state: liveState, artifacts: proverArtifacts, ...options }));
+    },
+
+    fetchIntroStatus(options) {
+      requireReady();
+      return withStateLease(liveState => fetchIntroStatus({ transport, state: liveState, ...options }));
+    },
+
+    depositIntro(options) {
+      requireReady();
+      return withStateLease(liveState => depositIntro({ transport, state: liveState, artifacts: proverArtifacts, ...options }));
+    },
+
+    applyIntroAction(action, options) {
+      requireReady();
+      return withStateLease(liveState => applyIntroAction(action, { transport, state: liveState, ...options }));
     },
 
     submitModAccept(options) {

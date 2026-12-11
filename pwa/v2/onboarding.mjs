@@ -288,7 +288,11 @@ export function deriveOnboardingView({
   const rawSlotEntry = progress?.claimedSlots?.[slotKey] ?? null;
   const slotEntry = (
     rawSlotEntry
-    && (!rawSlotEntry.personaPkHex || rawSlotEntry.personaPkHex === identity.personaPk0Hex)
+    && (
+      !rawSlotEntry.personaPkHex
+      || rawSlotEntry.personaPkHex === identity.personaPk0Hex
+      || rawSlotEntry.personaPkHex === identity.rotatedPersonaPk0Hex
+    )
   ) ? rawSlotEntry : null;
 
   if (standing.confirmedClaimSeq !== null) {

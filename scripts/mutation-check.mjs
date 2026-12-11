@@ -1797,6 +1797,14 @@ const MUTANTS = [
     description: 'deriveOnboardingView ignores joinCommitment and traps a second member on AwaitEnrollmentSeal',
   },
   {
+    id: 'OB12',
+    file: 'pwa/v2/onboarding.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '      !rawSlotEntry.personaPkHex\n      || rawSlotEntry.personaPkHex === identity.personaPk0Hex\n      || rawSlotEntry.personaPkHex === identity.rotatedPersonaPk0Hex',
+    replacement: '      true',
+    description: 'deriveOnboardingView accepts an unrelated third-party personaPkHex in claimedSlots',
+  },
+  {
     id: 'AD10',
     file: 'pwa/v2/unread.mjs',
     suite: 'tests/v2/settings_and_jobs.mjs',
@@ -2197,6 +2205,14 @@ const MUTANTS = [
     description: 'projectJobListings allows another member ephemeral key to edit an anonymous listing',
   },
   {
+    id: 'JB06',
+    file: 'pwa/v2/jobs.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '    if (listing.modHidden) {\n      // Do not leak hidden listing metadata or body text via filter/search probing.\n      return !track && !experience && !workType && tokens.length === 0;\n    }',
+    replacement: '    if (false) {}',
+    description: 'filterJobCards leaks modHidden listing text/metadata via search or filter probing',
+  },
+  {
     id: 'BD09',
     file: 'pwa/v2/board.mjs',
     suite: 'tests/v2/settings_and_jobs.mjs',
@@ -2219,6 +2235,74 @@ const MUTANTS = [
     target: '      const authorized = target.anonEditPkHex\n        ? Boolean(item.anonEditPkHex && item.anonEditPkHex === target.anonEditPkHex)\n        : Boolean(item.authorPkHex && item.authorPkHex === target.authorPkHex);\n      if (!authorized) continue;\n      target.subject = item.fields.subject;',
     replacement: '      target.subject = item.fields.subject;',
     description: 'projectBoardThreads allows another member ephemeral key to edit an anonymous post',
+  },
+
+  // --- pwa/v2/intro.mjs ---
+  {
+    id: 'IN01',
+    file: 'pwa/v2/intro.mjs',
+    suite: 'tests/v2/intro.mjs',
+    target: '  if (digest(bytes) !== expectedHash) {\n    return { ok: false, reason: IntroRejectReason.HashMismatch };\n  }',
+    replacement: '  if (false) {}',
+    description: 'openAndVerifyIntroContact skips packageHash verification allowing coordinator ciphertext substitution after Accept',
+  },
+  {
+    id: 'IN02',
+    file: 'pwa/v2/intro.mjs',
+    suite: 'tests/v2/intro.mjs',
+    target: '    sigOk = verifyEd25519StrictBytes(hexToBytes(normSender), sigPreimage, hexToBytes(parsed.senderSig.toLowerCase()));\n  } catch {\n    sigOk = false;\n  }\n  if (!sigOk) {\n    return { ok: false, reason: IntroRejectReason.InvalidSenderSig };\n  }',
+    replacement: '    sigOk = true;\n  } catch {\n    sigOk = true;\n  }',
+    description: 'openAndVerifyIntroContact skips Ed25519 senderSig verification allowing contact spoofing',
+  },
+  {
+    id: 'IN03',
+    file: 'pwa/v2/intro.mjs',
+    suite: 'tests/v2/intro.mjs',
+    target: 'function introKdfKey(sharedSecret, { deploymentId, epoch, hid, role }) {\n  const domain = canonical([\n    \'proxeny-intro-kdf-v2\',\n    deploymentId,\n    String(BigInt(epoch)),\n    hid.toLowerCase(),\n    role,\n  ]);\n  const combined = new Uint8Array(sharedSecret.length + domain.length);\n  combined.set(sharedSecret, 0);\n  combined.set(domain, sharedSecret.length);\n  return sha256(combined);\n}\n\nfunction introAad({ deploymentId, epoch, hid, role }) {\n  return canonical([\n    \'proxeny-intro-aead-v2\',\n    deploymentId,\n    String(BigInt(epoch)),\n    hid.toLowerCase(),\n    role,\n  ]);\n}',
+    replacement: 'function introKdfKey(sharedSecret, { deploymentId }) {\n  const domain = canonical([\'proxeny-intro-kdf-v2\', deploymentId]);\n  const combined = new Uint8Array(sharedSecret.length + domain.length);\n  combined.set(sharedSecret, 0);\n  combined.set(domain, sharedSecret.length);\n  return sha256(combined);\n}\n\nfunction introAad({ deploymentId }) {\n  return canonical([\'proxeny-intro-aead-v2\', deploymentId]);\n}',
+    description: 'intro KDF and AEAD AAD omit epoch, hid, and role allowing cross-handshake ciphertext transplant',
+  },
+
+  // --- pwa/v2/reports.mjs ---
+  {
+    id: 'RP01',
+    file: 'pwa/v2/reports.mjs',
+    suite: 'tests/v2/reports.mjs',
+    target: '  if (!HEX_32B_RE.test(objectId) || targetHash !== expectedTarget) {\n    return { ok: false, reason: ReportRejectReason.WrongTargetHash };\n  }',
+    replacement: '  if (!HEX_32B_RE.test(objectId)) {\n    return { ok: false, reason: ReportRejectReason.WrongTargetHash };\n  }',
+    description: 'openAndVerifyReportItem accepts non-report responses by skipping targetHash domain check',
+  },
+  {
+    id: 'RP02',
+    file: 'pwa/v2/reports.mjs',
+    suite: 'tests/v2/reports.mjs',
+    target: '      const sigMatches = verifyIntroContactEvidence({',
+    replacement: '      const sigMatches = true || verifyIntroContactEvidence({',
+    description: 'openAndVerifyReportItem marks forged contact evidence as VerifiedSignedContact',
+  },
+  {
+    id: 'RP03',
+    file: 'pwa/v2/reports.mjs',
+    suite: 'tests/v2/reports.mjs',
+    target: '      const authorMatches = Boolean(targetAuthorPkHex && cleanEvidence.senderPkHex === targetAuthorPkHex);',
+    replacement: '      const authorMatches = true;',
+    description: 'openAndVerifyReportItem accepts contact evidence signed by someone other than the reported member',
+  },
+  {
+    id: 'RP04',
+    file: 'pwa/v2/reports.mjs',
+    suite: 'tests/v2/reports.mjs',
+    target: '    if (!authorized) {\n      return { ok: false, reason: ReportRejectReason.UnauthorizedMod };\n    }',
+    replacement: '    if (false) {}',
+    description: 'openAndVerifyReportItem allows an unauthorized non-steward member to resolve/dismiss abuse reports',
+  },
+  {
+    id: 'RP05',
+    file: 'pwa/v2/reports.mjs',
+    suite: 'tests/v2/reports.mjs',
+    target: '      if (!sigOk) {\n        return { ok: false, reason: ReportRejectReason.InvalidReporterSig };\n      }',
+    replacement: '      if (false) {}',
+    description: 'openAndVerifyReportItem accepts forged reporter Ed25519 signature on named abuse report',
   },
 
   // --- scripts/mutation-check.mjs ---

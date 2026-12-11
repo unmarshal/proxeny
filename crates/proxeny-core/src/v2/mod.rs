@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod crypto;
 pub mod groth16;
+pub mod intro;
 pub mod payloads;
 pub(crate) mod poseidon;
 pub mod pow;

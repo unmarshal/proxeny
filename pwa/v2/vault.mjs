@@ -173,6 +173,9 @@ export function deriveMemberIdentity({ entropy, deploymentId, epoch, initialEpoc
   const persistentSeed = derivePersonaSeed(entropy, deploymentId, anchorEpoch, 0);
   const persistentPk = ed25519.getPublicKey(persistentSeed);
   const persistentPkHex = bytesToHex(persistentPk).toLowerCase();
+  const rotatedPkHex = targetEpoch === anchorEpoch
+    ? persistentPkHex
+    : bytesToHex(ed25519.getPublicKey(derivePersonaSeed(entropy, deploymentId, targetEpoch, 0))).toLowerCase();
   const wrapOwnerPkHex = bytesToHex(deriveWrapOwnerKeypair(entropy, deploymentId, targetEpoch).publicKey).toLowerCase();
 
   let personaSeed0 = persistentSeed;
@@ -255,6 +258,7 @@ export function deriveMemberIdentity({ entropy, deploymentId, epoch, initialEpoc
     personaPk0,
     personaPk0Hex,
     persistentPersonaPk0Hex: persistentPkHex,
+    rotatedPersonaPk0Hex: rotatedPkHex,
     wrapOwnerPkHex,
   };
 }
@@ -451,6 +455,43 @@ export function normalizeVaultRecord(raw) {
   const seenReplyIds = normalizePkList(raw.seenReplyIds, 'seenReplyIds');
   const seenDmIds = normalizePkList(raw.seenDmIds, 'seenDmIds');
   const seenJobsReplyIds = normalizePkList(raw.seenJobsReplyIds, 'seenJobsReplyIds');
+  const revealedContacts = {};
+  if (raw.revealedContacts != null) {
+    if (typeof raw.revealedContacts !== 'object' || Array.isArray(raw.revealedContacts)) {
+      throw new Error('Invalid vault revealedContacts map');
+    }
+    for (const [hid, entry] of Object.entries(raw.revealedContacts)) {
+      const normHid = hid.toLowerCase();
+      if (
+        !HEX_32B_RE.test(normHid)
+        || !entry
+        || typeof entry !== 'object'
+        || Array.isArray(entry)
+        || typeof entry.peerPkHex !== 'string'
+        || !HEX_32B_RE.test(entry.peerPkHex.toLowerCase())
+        || typeof entry.name !== 'string'
+        || !entry.name.trim()
+        || entry.name.length > 120
+        || typeof entry.contact !== 'string'
+        || !entry.contact.trim()
+        || entry.contact.length > 240
+        || (entry.note != null && (typeof entry.note !== 'string' || entry.note.length > 400))
+        || (entry.senderSig != null && (typeof entry.senderSig !== 'string' || !/^[0-9a-f]{128}$/u.test(entry.senderSig.toLowerCase())))
+        || (entry.senderRole != null && entry.senderRole !== 'requester' && entry.senderRole !== 'responder')
+      ) {
+        throw new Error('Invalid vault revealedContacts entry');
+      }
+      revealedContacts[normHid] = {
+        peerPkHex: entry.peerPkHex.toLowerCase(),
+        epoch: entry.epoch != null ? String(entry.epoch) : '',
+        name: entry.name.trim(),
+        contact: entry.contact.trim(),
+        note: typeof entry.note === 'string' ? entry.note.trim() : '',
+        ...(entry.senderSig ? { senderSig: entry.senderSig.toLowerCase() } : {}),
+        ...(entry.senderRole ? { senderRole: entry.senderRole } : {}),
+      };
+    }
+  }
   return {
     version: 1,
     entropyHex: raw.entropyHex,
@@ -465,6 +506,7 @@ export function normalizeVaultRecord(raw) {
     seenReplyIds,
     seenDmIds,
     seenJobsReplyIds,
+    revealedContacts,
   };
 }
 

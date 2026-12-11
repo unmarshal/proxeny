@@ -689,6 +689,23 @@ impl V2ProtocolState {
                 .any(|c| c.persona_pk == *pk && self.global_bans.contains(&c.ban_entry))
     }
 
+    #[must_use]
+    pub fn is_muted_persona(&self, pk: &Ed25519PubKeyBytes) -> bool {
+        let mut muted = false;
+        for payload in self.moderation_log.values() {
+            match payload {
+                ModerationPayload::MutePersona {
+                    target_persona_pk, ..
+                } if target_persona_pk == pk => muted = true,
+                ModerationPayload::UnmutePersona {
+                    target_persona_pk, ..
+                } if target_persona_pk == pk => muted = false,
+                _ => {}
+            }
+        }
+        muted
+    }
+
     /// # Errors
     /// Rejects an unknown epoch.
     pub fn current_r_root(&self, epoch: Epoch) -> Result<Bn254Scalar, Rejection> {
@@ -2747,5 +2764,55 @@ mod tests {
             state.current_r_root(epoch),
             Err(Rejection::bad("Unknown epoch"))
         );
+    }
+
+    #[test]
+    fn server_mute_tracks_latest_mute_and_unmute_per_persona() {
+        let (mut state, claim) = state_with_claim_fixture();
+        let pk = claim.persona_pk;
+        let other_pk = Ed25519PubKeyBytes::from_bytes(
+            ed25519_dalek::SigningKey::from_bytes(&[0x99; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .unwrap();
+        let seq = claim.leaf.header().log_seq;
+        let epoch = claim.epoch;
+        assert!(!state.is_muted_persona(&pk));
+        assert!(!state.is_muted_persona(&other_pk));
+
+        state.moderation_log.insert(
+            LogSeq::new(10),
+            ModerationPayload::MutePersona {
+                epoch,
+                target_persona_pk: pk,
+                target_claim_log_seq: seq,
+                reason: "mute".to_owned().try_into().unwrap(),
+            },
+        );
+        assert!(state.is_muted_persona(&pk));
+        assert!(!state.is_muted_persona(&other_pk));
+
+        state.moderation_log.insert(
+            LogSeq::new(11),
+            ModerationPayload::UnmutePersona {
+                epoch,
+                target_persona_pk: pk,
+                target_claim_log_seq: seq,
+                reason: "unmute".to_owned().try_into().unwrap(),
+            },
+        );
+        assert!(!state.is_muted_persona(&pk));
+
+        state.moderation_log.insert(
+            LogSeq::new(12),
+            ModerationPayload::MutePersona {
+                epoch,
+                target_persona_pk: pk,
+                target_claim_log_seq: seq,
+                reason: "remute".to_owned().try_into().unwrap(),
+            },
+        );
+        assert!(state.is_muted_persona(&pk));
     }
 }

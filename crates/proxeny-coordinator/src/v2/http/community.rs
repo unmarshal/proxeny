@@ -1,11 +1,13 @@
 use super::*;
 use proxeny_core::v2::{
     audit::WrapSlotOutcome,
+    intro::IntroAction,
     payloads::WrapDeletePayload,
     tlog,
     types::{Ed25519PubKeyBytes, Ed25519SigBytes, PersonaSlot},
 };
 use service::content::{ContentKind, ContentSubmission};
+use service::intros::{IntroActionSubmission, IntroDepositSubmission, parse_intro_hid};
 
 pub(super) fn pow(n: &V2Node, c: &Call) -> Result<Response> {
     let p = n.pow_params(c.epoch()?)?;
@@ -151,4 +153,57 @@ pub(super) fn vote(n: &V2Node, c: &Call) -> Result<Response> {
     n.reserve_live_content(&c.body, credential.borrow())?
         .vote(&c.body)?;
     Ok(ok())
+}
+
+pub(super) fn intro_status(n: &V2Node, c: &Call) -> Result<Response> {
+    let hid = parse_intro_hid(c.param("hid"))?;
+    let status = n.intro_status(c.epoch()?, hid, c.credential()?.borrow())?;
+    Ok(json_reply(&status))
+}
+
+pub(super) fn intro_deposit(n: &V2Node, c: &Call) -> Result<Response> {
+    let credential = c.credential()?;
+    let epoch = c.epoch()?;
+    let v = c.json()?;
+    let submission = IntroDepositSubmission {
+        epoch,
+        hid: from_value(v["hid"].clone())?,
+        role: from_value(v["role"].clone())?,
+        req_pk: from_value(v["req_pk"].clone())?,
+        resp_pk: from_value(v["resp_pk"].clone())?,
+        ciphertext: &wire::bytes(&v["ciphertext"])?,
+        claim_seq: from_value(v["claim_seq"].clone())?,
+        persona_sig: from_value(v["persona_sig"].clone())?,
+        merkle_root: from_value(v["merkle_root"].clone())?,
+        nullifier: from_value(v["nullifier"].clone())?,
+        proof: &from_value(v["proof"].clone())?,
+    };
+    let status = n.deposit_intro(&c.body, &submission, credential.borrow())?;
+    Ok(json_reply(&status))
+}
+
+fn run_intro_action(n: &V2Node, c: &Call, action: IntroAction) -> Result<Response> {
+    let credential = c.credential()?;
+    let epoch = c.epoch()?;
+    let v = c.json()?;
+    let submission = IntroActionSubmission {
+        epoch,
+        hid: from_value(v["hid"].clone())?,
+        role: from_value(v["role"].clone())?,
+        signature: from_value(v["signature"].clone())?,
+    };
+    let status = n.apply_intro_action(action, &c.body, &submission, credential.borrow())?;
+    Ok(json_reply(&status))
+}
+
+pub(super) fn intro_accept(n: &V2Node, c: &Call) -> Result<Response> {
+    run_intro_action(n, c, IntroAction::Accept)
+}
+
+pub(super) fn intro_ack(n: &V2Node, c: &Call) -> Result<Response> {
+    run_intro_action(n, c, IntroAction::Ack)
+}
+
+pub(super) fn intro_cancel(n: &V2Node, c: &Call) -> Result<Response> {
+    run_intro_action(n, c, IntroAction::Cancel)
 }

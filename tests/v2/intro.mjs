@@ -1,0 +1,338 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ed25519 } from '@noble/curves/ed25519.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
+import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
+import {
+  deriveIntroHid,
+  deriveIntroView,
+  IntroAction,
+  IntroPhase,
+  IntroRejectReason,
+  IntroRole,
+  introActionSigningValue,
+  openAndVerifyIntroContact,
+  resolveIntroRoleAndKeys,
+  sealIntroContact,
+  signIntroAction,
+} from '../../pwa/v2/intro.mjs';
+import { parseTabSession, serializeTabSession } from '../../pwa/v2/unread.mjs';
+import { createMemoryVaultKeyring, openVaultRecord, sealVaultRecord } from '../../pwa/v2/vault.mjs';
+
+const DEPLOYMENT = 'intro-escrow-test-v2';
+
+function makeActor(byte) {
+  const seed = new Uint8Array(32).fill(byte);
+  const pk = ed25519.getPublicKey(seed);
+  const pkHex = bytesToHex(pk).toLowerCase();
+  const kem = xwing.keygen(new Uint8Array(32).fill(byte + 0x40));
+  return { seed, pk, pkHex, kem };
+}
+
+test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and strict negative guards', async () => {
+  const actorA = makeActor(0x11);
+  const actorB = makeActor(0x22);
+  const actorC = makeActor(0x33);
+
+  // Self-exchange MUST reject
+  assert.throws(
+    () => resolveIntroRoleAndKeys({ viewerPkHex: actorA.pkHex, peerPkHex: actorA.pkHex }),
+    /yourself/u,
+  );
+
+  // Both peers derive identical (reqPkHex, respPkHex, hid) and complementary roles
+  const fromA = resolveIntroRoleAndKeys({ viewerPkHex: actorA.pkHex, peerPkHex: actorB.pkHex });
+  const fromB = resolveIntroRoleAndKeys({ viewerPkHex: actorB.pkHex, peerPkHex: actorA.pkHex });
+  assert.equal(fromA.reqPkHex, fromB.reqPkHex);
+  assert.equal(fromA.respPkHex, fromB.respPkHex);
+  assert.notEqual(fromA.role, fromB.role);
+  assert.equal(fromA.peerRole, fromB.role);
+  assert.ok(fromA.reqPkHex < fromA.respPkHex);
+
+  const hidA = deriveIntroHid({ deploymentId: DEPLOYMENT, epoch: 1n, reqPkHex: fromA.reqPkHex, respPkHex: fromA.respPkHex });
+  const hidB = deriveIntroHid({ deploymentId: DEPLOYMENT, epoch: 1n, reqPkHex: fromB.reqPkHex, respPkHex: fromB.respPkHex });
+  assert.equal(hidA, hidB);
+
+  // Reversed keys MUST reject
+  assert.throws(
+    () => deriveIntroHid({ deploymentId: DEPLOYMENT, epoch: 1n, reqPkHex: fromA.respPkHex, respPkHex: fromA.reqPkHex }),
+    /Invalid introduction keys/u,
+  );
+
+  // Short and long contact packets MUST produce identical fixed ciphertext length (zero length leak)
+  const shortSealed = await sealIntroContact({
+    recipientKemPub: actorB.kem.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    role: fromA.role,
+    contact: { name: 'Al', contact: 'a@b.c', note: '' },
+    personaSeed: actorA.seed,
+  });
+  const longSealed = await sealIntroContact({
+    recipientKemPub: actorB.kem.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    role: fromA.role,
+    contact: {
+      name: 'Alice Example-Longer-Name',
+      contact: 'signal:+1-555-0199 / alice@example.org',
+      note: 'Happy to chat Tuesday or Thursday afternoon.\nLet me know what works best!',
+    },
+    personaSeed: actorA.seed,
+  });
+  assert.equal(shortSealed.ciphertext.length, longSealed.ciphertext.length, 'Padded escrow ciphertexts must be identical size');
+  assert.equal(shortSealed.ciphertext.length, 1120 + 12 + 2048 + 16);
+
+  const ctHex = bytesToHex(longSealed.ciphertext);
+
+  // Happy path: recipient decrypts and verifies exact hash + Ed25519 signature
+  const opened = await openAndVerifyIntroContact({
+    ciphertextHex: ctHex,
+    expectedPackageHash: longSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(opened.ok, true);
+  assert.equal(opened.contact.name, 'Alice Example-Longer-Name');
+  assert.equal(opened.contact.contact, 'signal:+1-555-0199 / alice@example.org');
+
+  // Guard 1: Coordinator substitutes a ciphertext that does not match committed packageHash -> HashMismatch
+  const wrongHash = await openAndVerifyIntroContact({
+    ciphertextHex: ctHex,
+    expectedPackageHash: shortSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(wrongHash.ok, false);
+  assert.equal(wrongHash.reason, IntroRejectReason.HashMismatch);
+
+  // Guard 2: Wrong recipient KEM key -> DecryptFailed
+  const wrongKem = await openAndVerifyIntroContact({
+    ciphertextHex: ctHex,
+    expectedPackageHash: longSealed.packageHash,
+    recipientSecretKey: actorC.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(wrongKem.ok, false);
+  assert.equal(wrongKem.reason, IntroRejectReason.DecryptFailed);
+
+  // Guard 3: Cross-role / cross-hid / cross-epoch AAD transplant -> DecryptFailed
+  const wrongRole = await openAndVerifyIntroContact({
+    ciphertextHex: ctHex,
+    expectedPackageHash: longSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.peerRole,
+  });
+  assert.equal(wrongRole.ok, false);
+  assert.equal(wrongRole.reason, IntroRejectReason.DecryptFailed);
+
+  const wrongEpoch = await openAndVerifyIntroContact({
+    ciphertextHex: ctHex,
+    expectedPackageHash: longSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 2n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(wrongEpoch.ok, false);
+  assert.equal(wrongEpoch.reason, IntroRejectReason.DecryptFailed);
+
+  // Guard 4: Wrong sender public key (spoofed identity) -> InvalidSenderSig
+  const wrongSender = await openAndVerifyIntroContact({
+    ciphertextHex: ctHex,
+    expectedPackageHash: longSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorC.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(wrongSender.ok, false);
+  assert.equal(wrongSender.reason, IntroRejectReason.InvalidSenderSig);
+
+  // Guard 5: Malformed / short hex fails closed
+  const badHex = await openAndVerifyIntroContact({
+    ciphertextHex: 'zz-not-hex',
+    expectedPackageHash: longSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(badHex.ok, false);
+  assert.equal(badHex.reason, IntroRejectReason.InvalidHex);
+
+  const tooShort = await openAndVerifyIntroContact({
+    ciphertextHex: 'aa'.repeat(32),
+    expectedPackageHash: longSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(tooShort.ok, false);
+  assert.equal(tooShort.reason, IntroRejectReason.TooShort);
+
+  // Action signing payloads match canonical Rust format
+  const acceptVal = introActionSigningValue({
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    role: IntroRole.Requester,
+    action: IntroAction.Accept,
+    reqPkgHash: shortSealed.packageHash,
+    respPkgHash: longSealed.packageHash,
+  });
+  assert.deepEqual(acceptVal, [
+    'proxeny-intro-accept-v2',
+    DEPLOYMENT,
+    '1',
+    hidA,
+    'requester',
+    shortSealed.packageHash,
+    longSealed.packageHash,
+  ]);
+  const sig = signIntroAction({
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    role: IntroRole.Requester,
+    action: IntroAction.Cancel,
+    personaSeed: actorA.seed,
+  });
+  assert.match(sig, /^[0-9a-f]{128}$/u);
+});
+
+test('intro: deriveIntroView projects all 6 phases and vault/tab-session persist revealedContacts', async () => {
+  const hid = 'ab'.repeat(32);
+  const peerPkHex = 'cd'.repeat(32);
+  const reqHash = '11'.repeat(32);
+  const respHash = '22'.repeat(32);
+
+  assert.equal(deriveIntroView({ status: null, role: IntroRole.Requester }).phase, IntroPhase.Idle);
+  assert.equal(
+    deriveIntroView({
+      status: { exists: true, has_req_deposit: true, has_resp_deposit: false, committed: false },
+      role: IntroRole.Requester,
+    }).phase,
+    IntroPhase.WaitingPeerDeposit,
+  );
+  assert.equal(
+    deriveIntroView({
+      status: { exists: true, has_req_deposit: true, has_resp_deposit: false, committed: false },
+      role: IntroRole.Responder,
+    }).phase,
+    IntroPhase.PeerDeposited,
+  );
+  assert.equal(
+    deriveIntroView({
+      status: { exists: true, has_req_deposit: true, has_resp_deposit: true, req_accepted: false, resp_accepted: false, committed: false, req_pkg_hash: reqHash, resp_pkg_hash: respHash },
+      role: IntroRole.Requester,
+    }).phase,
+    IntroPhase.ReadyToAccept,
+  );
+  assert.equal(
+    deriveIntroView({
+      status: { exists: true, has_req_deposit: true, has_resp_deposit: true, req_accepted: true, resp_accepted: false, committed: false },
+      role: IntroRole.Requester,
+    }).phase,
+    IntroPhase.WaitingPeerAccept,
+  );
+
+  const committedView = deriveIntroView({
+    status: {
+      exists: true,
+      has_req_deposit: true,
+      has_resp_deposit: true,
+      req_accepted: true,
+      resp_accepted: true,
+      committed: true,
+      req_acked: false,
+      resp_acked: false,
+      req_pkg_hash: reqHash,
+      resp_pkg_hash: respHash,
+      req_ciphertext: 'aa'.repeat(64),
+      resp_ciphertext: 'bb'.repeat(64),
+    },
+    role: IntroRole.Requester,
+    savedContact: null,
+  });
+  assert.equal(committedView.phase, IntroPhase.Committed);
+  assert.equal(committedView.needsDecrypt, true);
+  assert.equal(committedView.peerCiphertextHex, 'bb'.repeat(64));
+  assert.equal(committedView.canCancel, false);
+
+  // Vault persistence + strict negative rejection of bad revealedContacts
+  const keyring = createMemoryVaultKeyring();
+  const key = await keyring.getOrCreateKey(DEPLOYMENT);
+  const env = await sealVaultRecord({
+    deploymentId: DEPLOYMENT,
+    key,
+    record: {
+      version: 1,
+      entropyHex: '12'.repeat(16),
+      backedUp: true,
+      boardKeys: { 1: 'ef'.repeat(32) },
+      revealedContacts: {
+        [hid]: { peerPkHex, epoch: '1', name: 'Bob', contact: 'bob@example.org', note: 'Hi!' },
+      },
+    },
+  });
+  const loaded = await openVaultRecord({ rawEnvelope: env, deploymentId: DEPLOYMENT, key });
+  assert.equal(loaded.revealedContacts[hid].name, 'Bob');
+  assert.equal(loaded.revealedContacts[hid].contact, 'bob@example.org');
+
+  await assert.rejects(
+    () => sealVaultRecord({
+      deploymentId: DEPLOYMENT,
+      key,
+      record: {
+        version: 1,
+        entropyHex: '12'.repeat(16),
+        backedUp: true,
+        revealedContacts: { 'bad-hid': { peerPkHex, name: 'X', contact: 'Y' } },
+      },
+    }),
+    /Invalid vault revealedContacts entry/u,
+  );
+
+  // Tab session preserves revealedContacts across same-tab refresh
+  const genHash = 'de'.repeat(32);
+  const encoded = serializeTabSession({
+    entropyHex: '12'.repeat(16),
+    genesisHash: genHash,
+    snapshot: {
+      boardKeys: { 1: 'ef'.repeat(32) },
+      revealedContacts: {
+        [hid]: { peerPkHex, epoch: '1', name: 'Bob', contact: 'bob@example.org', note: 'Hi!' },
+      },
+    },
+  });
+  const parsed = parseTabSession(encoded, genHash);
+  assert.equal(parsed?.snapshot?.revealedContacts?.[hid]?.name, 'Bob');
+});

@@ -41,7 +41,8 @@ import {
   recoveryKeyFilename,
 } from './passkey.mjs';
 import { MAX_WRAPS_PER_OPEN, RolloverMode, selectUnwrappedPeerClaims } from './rollover.mjs';
-import { mergeSeenObjectIds, parseTabSession, serializeTabSession } from './unread.mjs';
+import { createReportsQueueController } from './reports_ui.mjs';
+import { isServerMutedPersona, mergeSeenObjectIds, parseTabSession, serializeTabSession } from './unread.mjs';
 import {
   createProtectedMemberVault,
   deriveRolloverPersonaKeypair,
@@ -171,7 +172,17 @@ export function mountOnboardingController({
   let activeSessionRef = null;
   let busyMessage = null;
   let errorMessage = null;
+  let pendingModAcceptPkHex = null;
+  let autoFocusedUnlockPassphrase = false;
   let sealPollTimer = null;
+  const modReportsQueue = createReportsQueueController({
+    getContext: () => buildContextSnapshot(),
+    onChange: () => render(),
+    onModerationApplied: async () => {
+      await getRuntime()?.sync?.();
+      render();
+    },
+  });
   let pauseCountdownTimer = null;
   let draftInvite = readHashInvite();
   let inviteModeDismissed = false;
@@ -217,11 +228,15 @@ export function mountOnboardingController({
     return config?.deploymentId ? `proxeny-v2-session:${config.deploymentId}` : null;
   }
 
-  function persistTabSession(config, entropyHex) {
+  function persistTabSession(config, recordOrEntropy) {
     const key = tabSessionKey(config);
-    if (!key || !config?.genesisHash || !entropyHex) return;
+    if (!key || !config?.genesisHash || !recordOrEntropy) return;
+    const isRecord = typeof recordOrEntropy === 'object' && typeof recordOrEntropy.entropyHex === 'string';
+    const entropyHex = isRecord ? recordOrEntropy.entropyHex : recordOrEntropy;
+    if (typeof entropyHex !== 'string' || !entropyHex) return;
+    const snapshot = isRecord ? recordOrEntropy : null;
     try {
-      sessionStorage.setItem(key, serializeTabSession({ entropyHex, genesisHash: config.genesisHash }));
+      sessionStorage.setItem(key, serializeTabSession({ entropyHex, genesisHash: config.genesisHash, snapshot }));
     } catch { /* Ignore unavailable sessionStorage. */ }
   }
 
@@ -234,23 +249,28 @@ export function mountOnboardingController({
   function tryRestoreTabSession(vault, config) {
     const key = tabSessionKey(config);
     if (!key || !config?.genesisHash || vault.isUnlocked()) return;
-    // Do not bypass saved passkey/passphrase wraps with an empty in-memory record:
-    // unlocking via passkey/passphrase restores cached boardKeys, handle, and live re-wrap keys.
-    if (vault.hasSavedPasskey() || vault.hasSavedPassphrase()) return;
     if (tabSessionRestoredFor === key) return;
     tabSessionRestoredFor = key;
     try {
       const raw = sessionStorage.getItem(key);
       const parsed = parseTabSession(raw, config.genesisHash);
       if (!parsed) return;
+      const snap = parsed.snapshot ?? {};
       vault.unlockInMemory({
         version: 1,
         entropyHex: parsed.entropyHex,
         backedUp: true,
-        boardKeys: {},
-        handle: null,
-        handleClaimSeq: null,
-        mutedPks: [],
+        boardKeys: snap.boardKeys ?? {},
+        handle: snap.handle ?? null,
+        handleClaimSeq: snap.handleClaimSeq ?? null,
+        mutedPks: snap.mutedPks ?? [],
+        ignoredPks: snap.ignoredPks ?? [],
+        savedHandles: snap.savedHandles ?? [],
+        votedPolls: snap.votedPolls ?? {},
+        seenReplyIds: snap.seenReplyIds ?? [],
+        seenDmIds: snap.seenDmIds ?? [],
+        seenJobsReplyIds: snap.seenJobsReplyIds ?? [],
+        revealedContacts: snap.revealedContacts ?? {},
       });
     } catch { /* Ignore unavailable or invalid sessionStorage. */ }
   }
@@ -296,13 +316,24 @@ export function mountOnboardingController({
     if (activeSessionRef === session && activeVault) {
       return activeVault;
     }
-    const vault = createProtectedMemberVault({
+    const rawVault = createProtectedMemberVault({
       config: runtime.config,
       readPasskeyEnvelope: () => session.readPasskeyEnvelope(),
       savePasskeyEnvelope: (prev, next) => session.savePasskeyEnvelope(prev, next),
       readPassphraseEnvelope: () => session.readPassphraseEnvelope(),
       savePassphraseEnvelope: (prev, next) => session.savePassphraseEnvelope(prev, next),
     });
+    const vault = {
+      ...rawVault,
+      async save(nextRecord) {
+        const res = await rawVault.save(nextRecord);
+        const latest = rawVault.getCached();
+        if (res.status === VaultStatus.Saved && latest?.backedUp) {
+          persistTabSession(runtime.config, latest);
+        }
+        return res;
+      },
+    };
     await vault.inspectSavedMethods();
     tryRestoreTabSession(vault, runtime.config);
     activeVault = vault;
@@ -599,9 +630,25 @@ export function mountOnboardingController({
       protocolState,
       personaPkHex: view.identity?.personaPk0Hex,
     });
+    if (modStatus.isAccepted || modStatus.isActive) {
+      pendingModAcceptPkHex = null;
+    }
+    const modAcceptPending = Boolean(
+      pendingModAcceptPkHex
+      && pendingModAcceptPkHex === view.identity?.personaPk0Hex
+      && !modStatus.isAccepted
+      && !modStatus.isActive,
+    );
+    const isServerMuted = isServerMutedPersona({
+      protocolState,
+      personaPkHex: view.identity?.personaPk0Hex,
+    });
+    const isBanned = Boolean(view.standing?.bannedInEpoch);
     const modStatusLabel = modStatus.isActive
       ? 'Active moderator'
-      : (modStatus.isAccepted ? 'Eligible (ModAccept confirmed)' : 'Not registered');
+      : (modStatus.isAccepted
+        ? 'Eligible (ModAccept confirmed)'
+        : (modAcceptPending ? 'Confirming (~15s)…' : 'Not registered'));
 
     const unlockPolicy = resolveAllowedUnlockMethods(config?.unlockMethods);
     const onboardingMode = config?.onboardingMode ?? 'InviteAndQr';
@@ -621,7 +668,20 @@ export function mountOnboardingController({
       })()
       : null;
 
+    const isAdminForReports = Boolean(
+      vaultRecord && config && protocolState
+      && deriveAdminSigningActor({
+        entropy: hexToBytes(vaultRecord.entropyHex),
+        deploymentId: config.deploymentId,
+        adminSet: protocolState.adminSet,
+      }).isAdmin,
+    );
+    const modReportsCard = (modStatus.isActive && !isAdminForReports)
+      ? modReportsQueue.buildSection()
+      : null;
+
     const leftStack = el('div', { className: 'panel-stack' }, [
+      modReportsCard,
       guideCard,
       el('section', { className: 'card' }, [
         el('div', { className: 'panel-head' }, [el('h3', { textContent: 'Community handle' })]),
@@ -640,7 +700,9 @@ export function mountOnboardingController({
               className: 'badge neutral',
               textContent: unlockMethod === VaultUnlockMethod.Passkey
                 ? 'Passkey'
-                : (unlockMethod === VaultUnlockMethod.Passphrase ? 'Passphrase' : 'In-memory only'),
+                : (unlockMethod === VaultUnlockMethod.Passphrase
+                  ? 'Passphrase'
+                  : (hasPasskey || hasPassphrase ? 'Tab session' : 'In-memory only')),
             }),
           ]),
           el('div', { className: 'stack divider' }, [
@@ -651,7 +713,7 @@ export function mountOnboardingController({
                 textContent: modStatusLabel,
               }),
             ]),
-            !modStatus.isAccepted && view.standing?.confirmedClaimSeq
+            !modStatus.isAccepted && !modAcceptPending && view.standing?.confirmedClaimSeq
               ? el('div', { className: 'actions' }, [
                 el('button', {
                   id: 'btn-submit-mod-accept',
@@ -666,12 +728,28 @@ export function mountOnboardingController({
                       personaSeed: view.identity.personaSeed0,
                       moderator: modKeys,
                     });
+                    pendingModAcceptPkHex = view.identity.personaPk0Hex;
                     await runtime.sync();
-                    membershipMessage = 'Moderator eligibility published (ModAccept confirmed). An administrator can now appoint you.';
+                    const freshModStatus = resolvePersonaModeratorStatus({
+                      protocolState: runtime?.session?.getState?.() ?? null,
+                      personaPkHex: view.identity.personaPk0Hex,
+                    });
+                    if (freshModStatus.isAccepted || freshModStatus.isActive) {
+                      pendingModAcceptPkHex = null;
+                      membershipMessage = 'Moderator eligibility published (ModAccept confirmed). An administrator can now appoint you.';
+                    } else {
+                      membershipMessage = 'Moderator eligibility submitted. Confirming in the next checkpoint (~15s)…';
+                    }
                   }),
                 }),
               ])
-              : null,
+              : (modAcceptPending
+                ? el('p', {
+                  id: 'mod-accept-pending-hint',
+                  className: 'hint',
+                  textContent: 'Waiting for the next checkpoint (~15s) to confirm your ModAccept leaf…',
+                })
+                : null),
           ]),
         ]),
       ]),
@@ -900,10 +978,23 @@ export function mountOnboardingController({
         el('div', { className: 'field-row' }, [
           el('span', { className: 'eyebrow', textContent: 'Standing' }),
           el('span', {
-            className: `badge ${view.standing.confirmedClaimSeq ? 'standing' : 'neutral'}`,
-            textContent: view.standing.confirmedClaimSeq ? 'Active on roll' : 'Pending',
+            id: 'membership-standing-badge',
+            className: `badge ${isBanned || isServerMuted ? 'danger' : (view.standing.confirmedClaimSeq ? 'standing' : 'neutral')}`,
+            textContent: isBanned
+              ? 'Suspended (banned)'
+              : (isServerMuted
+                ? 'Muted by moderation'
+                : (view.standing.confirmedClaimSeq ? 'Active on roll' : 'Pending')),
           }),
         ]),
+        isServerMuted
+          ? el('p', {
+            id: 'membership-server-muted-notice',
+            className: 'notice error',
+            role: 'status',
+            textContent: 'Your handle is currently muted by moderation. You can read boards and messages, but posting is disabled until a moderator unmutes you.',
+          })
+          : null,
         el('div', { className: 'field-row' }, [
           el('span', { className: 'eyebrow', textContent: 'Community key' }),
           el('strong', { textContent: view.boardKeyHex ? 'Verified' : 'Awaiting wrap' }),
@@ -968,7 +1059,10 @@ export function mountOnboardingController({
     const children = [
       el('div', { className: 'view-head' }, [
         el('div', {}, [
-          el('span', { className: 'eyebrow', textContent: '04 / Standing and terms' }),
+          el('span', {
+            className: 'eyebrow',
+            textContent: config?.features?.jobs ? '05 / Standing and terms' : '04 / Standing and terms',
+          }),
           el('h2', { textContent: 'Membership' }),
         ]),
         el('div', { className: 'view-actions' }, [
@@ -1109,11 +1203,26 @@ export function mountOnboardingController({
       runtime?.setLeaseRenewalPaused?.(false);
     }
 
+    let modAcceptAwaitingCheckpoint = false;
+    if (pendingModAcceptPkHex && view.identity?.personaPk0Hex === pendingModAcceptPkHex) {
+      const currentModStatus = resolvePersonaModeratorStatus({
+        protocolState: runtime?.session?.getState?.() ?? null,
+        personaPkHex: pendingModAcceptPkHex,
+      });
+      if (currentModStatus.isAccepted || currentModStatus.isActive) {
+        pendingModAcceptPkHex = null;
+        membershipMessage = 'Moderator eligibility published (ModAccept confirmed). An administrator can now appoint you.';
+      } else {
+        modAcceptAwaitingCheckpoint = true;
+      }
+    }
+
     const shouldPollCheckpoint = (
       view.step === OnboardingStep.AwaitEnrollmentSeal
       || view.step === OnboardingStep.AwaitClaimConfirmation
       || view.step === OnboardingStep.AwaitRolloverWrap
       || (view.step === OnboardingStep.AwaitAdmission && Boolean(view.boardKeyHex))
+      || modAcceptAwaitingCheckpoint
     );
     if (shouldPollCheckpoint) {
       if (sealPollTimer === null) {
@@ -1292,6 +1401,15 @@ export function mountOnboardingController({
       children.push(card);
     }
     rootEl.replaceChildren(...children);
+    if (view.step === OnboardingStep.CreateOrRestoreSeed && !busyMessage) {
+      const unlockInput = rootEl.querySelector?.('#unlock-passphrase') ?? null;
+      if (unlockInput && !autoFocusedUnlockPassphrase) {
+        autoFocusedUnlockPassphrase = true;
+        queueMicrotask(() => unlockInput.focus?.());
+      }
+    } else {
+      autoFocusedUnlockPassphrase = false;
+    }
   }
 
   function buildStepCard({ view, vaultRecord, config, runtime, session, hasPendingInvite }) {
@@ -1529,7 +1647,7 @@ export function mountOnboardingController({
               onClick: () => void runBusy('Unlocking with passkey…', async () => {
                 const vault = await ensureVault(runtime);
                 const rec = await vault.unlockWithPasskey();
-                if (rec?.entropyHex) persistTabSession(config, rec.entropyHex);
+                if (rec?.entropyHex) persistTabSession(config, rec);
                 await ensureResolvedHandles(runtime, { force: true });
               }),
             }),
@@ -1549,7 +1667,7 @@ export function mountOnboardingController({
                 const vault = await ensureVault(runtime);
                 const rec = await vault.unlockWithPassphrase(passphraseInput.value);
                 passphraseInput.value = '';
-                if (rec?.entropyHex) persistTabSession(config, rec.entropyHex);
+                if (rec?.entropyHex) persistTabSession(config, rec);
                 await ensureResolvedHandles(runtime, { force: true });
               });
             },
@@ -1742,7 +1860,7 @@ export function mountOnboardingController({
             if (saved.status !== VaultStatus.Saved) {
               throw new Error(`Could not update vault (${saved.status})`);
             }
-            persistTabSession(config, vaultRecord.entropyHex);
+            persistTabSession(config, activeVault.getCached() ?? { ...vaultRecord, backedUp: true });
             quickUnlockPending = unlockPolicy.allowPasskey || unlockPolicy.allowPassword;
             quickUnlockError = null;
           }),
@@ -2856,6 +2974,45 @@ export function mountOnboardingController({
     }
   }
 
+  function buildContextSnapshot() {
+    const runtime = getRuntime();
+    const vaultRecord = activeVault?.getCached?.() ?? null;
+    const config = runtime?.config ?? null;
+    const protocolState = runtime?.session?.getState?.() ?? null;
+    const admin = (vaultRecord && config && protocolState)
+      ? deriveAdminSigningActor({
+        entropy: hexToBytes(vaultRecord.entropyHex),
+        deploymentId: config.deploymentId,
+        adminSet: protocolState.adminSet,
+      })
+      : { isAdmin: false, index: -1, actor: null, ed25519PkHex: null };
+    const modStatus = resolvePersonaModeratorStatus({
+      protocolState,
+      personaPkHex: lastView?.identity?.personaPk0Hex,
+    });
+    const moderator = (vaultRecord && config && modStatus.isActive)
+      ? {
+        ...modStatus,
+        actor: deriveModeratorSigningKeypairs(hexToBytes(vaultRecord.entropyHex), config.deploymentId),
+      }
+      : { ...modStatus, actor: null };
+    return {
+      runtime,
+      session: runtime?.session ?? null,
+      config,
+      protocolState,
+      vaultRecord,
+      resolvedHandles,
+      view: lastView,
+      admin,
+      moderator,
+      targetEpoch: lastView?.targetEpoch ?? null,
+      boardKeyHex: lastView?.boardKeyHex ?? null,
+      identity: lastView?.identity ?? null,
+      standing: lastView?.standing ?? null,
+    };
+  }
+
   return {
     async refresh() {
       const runtime = getRuntime();
@@ -2871,44 +3028,7 @@ export function mountOnboardingController({
     },
     getStep: () => lastView?.step ?? null,
     isUnlocked: () => Boolean(activeVault?.isUnlocked?.()),
-    getContext: () => {
-      const runtime = getRuntime();
-      const vaultRecord = activeVault?.getCached?.() ?? null;
-      const config = runtime?.config ?? null;
-      const protocolState = runtime?.session?.getState?.() ?? null;
-      const admin = (vaultRecord && config && protocolState)
-        ? deriveAdminSigningActor({
-          entropy: hexToBytes(vaultRecord.entropyHex),
-          deploymentId: config.deploymentId,
-          adminSet: protocolState.adminSet,
-        })
-        : { isAdmin: false, index: -1, actor: null, ed25519PkHex: null };
-      const modStatus = resolvePersonaModeratorStatus({
-        protocolState,
-        personaPkHex: lastView?.identity?.personaPk0Hex,
-      });
-      const moderator = (vaultRecord && config && modStatus.isActive)
-        ? {
-          ...modStatus,
-          actor: deriveModeratorSigningKeypairs(hexToBytes(vaultRecord.entropyHex), config.deploymentId),
-        }
-        : { ...modStatus, actor: null };
-      return {
-        runtime,
-        session: runtime?.session ?? null,
-        config,
-        protocolState,
-        vaultRecord,
-        resolvedHandles,
-        view: lastView,
-        admin,
-        moderator,
-        targetEpoch: lastView?.targetEpoch ?? null,
-        boardKeyHex: lastView?.boardKeyHex ?? null,
-        identity: lastView?.identity ?? null,
-        standing: lastView?.standing ?? null,
-      };
-    },
+    getContext: () => buildContextSnapshot(),
     async saveBoardKeyForEpoch(epochStr, boardKeyHex) {
       const current = activeVault?.getCached?.();
       if (!current) throw new Error('Membership is locked');
@@ -2929,6 +3049,9 @@ export function mountOnboardingController({
         showMembershipTab = nextMembership;
         membershipMessage = null;
         errorMessage = null;
+        if (nextMembership) {
+          void modReportsQueue.refresh({ force: true });
+        }
         render();
       }
     },
@@ -3005,6 +3128,28 @@ export function mountOnboardingController({
       if (next.length === prev.length && next.every((id, i) => id === prev[i])) return;
       await activeVault.save({ ...current, seenJobsReplyIds: next }).catch(() => {});
     },
+    async saveRevealedContact(hid, entry) {
+      const current = activeVault?.getCached?.();
+      if (!current) throw new Error('Membership is locked');
+      const normHid = String(hid).toLowerCase();
+      const nextMap = {
+        ...(current.revealedContacts ?? {}),
+        [normHid]: {
+          peerPkHex: String(entry.peerPkHex).toLowerCase(),
+          epoch: String(entry.epoch ?? ''),
+          name: String(entry.name),
+          contact: String(entry.contact),
+          note: String(entry.note ?? ''),
+          ...(entry.senderSig ? { senderSig: String(entry.senderSig).toLowerCase() } : {}),
+          ...(entry.senderRole ? { senderRole: String(entry.senderRole) } : {}),
+        },
+      };
+      const saved = await activeVault.save({ ...current, revealedContacts: nextMap });
+      if (saved.status !== VaultStatus.Saved) {
+        throw new Error(`Could not save revealed contact (${saved.status})`);
+      }
+      render();
+    },
     getBoardKeyBytes: epoch => {
       const rec = activeVault?.getCached?.();
       const hex = rec?.boardKeys?.[String(epoch)] ?? null;
@@ -3015,6 +3160,7 @@ export function mountOnboardingController({
       stopPauseCountdown();
       getRuntime()?.setLeaseRenewalPaused?.(false);
       clearTabSession(getRuntime()?.config);
+      tabSessionRestoredFor = null;
       activeVault?.lock?.();
       quickUnlockPending = false;
       quickUnlockError = null;
@@ -3023,6 +3169,7 @@ export function mountOnboardingController({
       directAdmitState = null;
       resolvedHandles = null;
       resolvedHandlesCacheKey = null;
+      pendingModAcceptPkHex = null;
       resolveHandlesInFlight = null;
       wrapRecoverAttemptedKey = null;
       wrapRecoverInFlight = null;
@@ -3031,7 +3178,9 @@ export function mountOnboardingController({
       peerWrapAttemptedKey = null;
       peerWrapInFlight = null;
       usedPeerWrapSlotsByEpoch.clear();
+      modReportsQueue.reset();
       membershipMessage = null;
+      autoFocusedUnlockPassphrase = false;
       errorMessage = null;
       showMembershipTab = false;
       suppressCard = false;
@@ -3045,12 +3194,14 @@ export function mountOnboardingController({
       stopPauseCountdown();
       getRuntime()?.setLeaseRenewalPaused?.(false);
       clearTabSession(getRuntime()?.config);
+      tabSessionRestoredFor = null;
       activeVault?.lock?.();
       activeVault = null;
       activeSessionRef = null;
       directAdmitState = null;
       resolvedHandles = null;
       resolvedHandlesCacheKey = null;
+      pendingModAcceptPkHex = null;
       resolveHandlesInFlight = null;
       wrapRecoverAttemptedKey = null;
       wrapRecoverInFlight = null;
@@ -3059,6 +3210,7 @@ export function mountOnboardingController({
       peerWrapAttemptedKey = null;
       peerWrapInFlight = null;
       usedPeerWrapSlotsByEpoch.clear();
+      modReportsQueue.reset();
     },
   };
 }

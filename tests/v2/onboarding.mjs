@@ -154,6 +154,7 @@ test('encrypted member vault uses non-extractable WebCrypto AES-GCM with deploym
     seenReplyIds: [],
     seenDmIds: [],
     seenJobsReplyIds: [],
+    revealedContacts: {},
   };
   const sealed = await sealVaultRecord({ record, deploymentId: d, key });
   assert.equal(sealed.includes(inputs.entropy), false, 'Ciphertext must never contain plaintext entropy');

@@ -41,6 +41,8 @@ pub(in crate::v2) fn upgrade(db: &Connection) -> Result<SchemaUpgrade> {
             )?;
         }
         relax_poll_author(db)?;
+        // Ensure newer additive v2 tables (e.g. v2_intros) exist on existing databases.
+        db.execute_batch(SCHEMA)?;
         return Ok(SchemaUpgrade::Current);
     }
 

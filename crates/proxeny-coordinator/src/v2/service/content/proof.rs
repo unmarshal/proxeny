@@ -34,6 +34,9 @@ pub(super) fn verify_content(
     if claim.epoch != s.epoch || state.is_suspended_persona(&claim.persona_pk) {
         return Err(invalid("Inactive author claim"));
     }
+    if state.is_muted_persona(&claim.persona_pk) {
+        return Err(invalid("Persona muted by moderation"));
+    }
     if s.ciphertext.is_empty() {
         return Err(invalid("Empty content ciphertext"));
     }

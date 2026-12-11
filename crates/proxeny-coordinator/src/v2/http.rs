@@ -185,7 +185,12 @@ fn routes() -> Router<Tenants> {
         .route("/wraps/delete", write(community::delete))
         .route("/wraps/{page}", read(community::page))
         .route("/wrap-bitmap", read(community::bitmap))
-        .route("/content/{kind}", read(community::read));
+        .route("/content/{kind}", read(community::read))
+        .route("/intros/deposit", write(community::intro_deposit))
+        .route("/intros/accept", write(community::intro_accept))
+        .route("/intros/ack", write(community::intro_ack))
+        .route("/intros/cancel", write(community::intro_cancel))
+        .route("/intros/{hid}", read(community::intro_status));
     Router::new()
         .route("/health", endpoint(Input::Read, Target::Health))
         .route("/checkpoint", read(log::checkpoint))

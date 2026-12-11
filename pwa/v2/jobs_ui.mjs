@@ -30,7 +30,9 @@ import {
   workTypeLabel,
 } from './jobs.mjs';
 import { attachLinkGuard } from './link_guard.mjs';
-import { countUnreadPrivateReplies } from './unread.mjs';
+import { ReportReason, ReportTargetKind } from './reports.mjs';
+import { buildInlineReportForm, submitAbuseReport } from './reports_ui.mjs';
+import { countUnreadPrivateReplies, isServerMutedPersona } from './unread.mjs';
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -125,6 +127,7 @@ export function mountJobsController({
 
   let editingListingId = null;
   let replyingListingId = null;
+  let reportingListingId = null;
   let pendingConfirm = null;
 
   function makeReadToken(ctx) {
@@ -565,7 +568,12 @@ export function mountJobsController({
     const settings = getCommunitySettings();
     const allowAnon = settings?.postingPolicy === PostingPolicy.AllowAnonymous;
     const viewerHandle = ctx.view?.handle || ctx.vaultRecord?.handle || null;
-    const canWrite = Boolean(ctx.standing?.confirmedClaimSeq) && (allowAnon || Boolean(viewerHandle));
+    const viewerServerMuted = isServerMutedPersona({
+      protocolState: ctx.protocolState,
+      personaPkHex: ctx.identity?.personaPk0Hex,
+    });
+    if (viewerServerMuted && openComposerKind) openComposerKind = null;
+    const canWrite = Boolean(ctx.standing?.confirmedClaimSeq) && !viewerServerMuted && (allowAnon || Boolean(viewerHandle));
     const isAdmin = Boolean(ctx.admin?.isAdmin);
     const isMod = Boolean(ctx.moderator?.isActive);
     const canModerate = isAdmin || isMod;
@@ -574,8 +582,8 @@ export function mountJobsController({
     const allListings = projectJobListings({ items: verifiedItems, mutedPks: mutedSet });
     const visibility = showClosed ? JobVisibility.IncludeClosed : JobVisibility.ActiveOnly;
 
-    const talentCount = filterJobCards(allListings, { kind: JobCardKind.Talent, visibility }).length;
-    const roleCount = filterJobCards(allListings, { kind: JobCardKind.Role, visibility }).length;
+    const talentCount = filterJobCards(allListings, { kind: JobCardKind.Talent, visibility }).filter(l => !l.modHidden).length;
+    const roleCount = filterJobCards(allListings, { kind: JobCardKind.Role, visibility }).filter(l => !l.modHidden).length;
     const visibleListings = filterJobCards(allListings, {
       kind: subviewKind,
       track: filterTrack,
@@ -592,7 +600,7 @@ export function mountJobsController({
 
     const head = el('div', { className: 'view-head' }, [
       el('div', {}, [
-        el('span', { className: 'eyebrow', textContent: '06 / Blind talent & roles' }),
+        el('span', { className: 'eyebrow', textContent: '04 / Blind talent & roles' }),
         el('h2', { textContent: 'Roles and talent' }),
       ]),
       el('div', { className: 'view-actions' }, [
@@ -633,7 +641,14 @@ export function mountJobsController({
     if (statusMessage) notices.push(el('p', { className: 'notice', role: 'status', textContent: statusMessage }));
     if (errorMessage) notices.push(el('p', { className: 'notice error', role: 'alert', textContent: errorMessage }));
     if (busyMessage) notices.push(buildStatusRow(busyMessage));
-    if (!canWrite) {
+    if (viewerServerMuted) {
+      notices.push(el('p', {
+        id: 'jobs-server-muted-banner',
+        className: 'notice error',
+        role: 'status',
+        textContent: 'Your handle is muted by moderation. Posting and replying in Roles are disabled until unmuted.',
+      }));
+    } else if (!canWrite) {
       notices.push(el('p', {
         className: 'notice',
         textContent: 'Claim a @handle in Membership before posting profiles or roles.',
@@ -777,7 +792,73 @@ export function mountJobsController({
     };
     const cards = visibleListings.length > 0
       ? visibleListings.map(listing => {
+        if (listing.modHidden) {
+          const confirmUnhideNode = pendingConfirm?.key === `unhide:${listing.objectId}`
+            ? buildInlineConfirmCard({
+              title: pendingConfirm.title,
+              does: pendingConfirm.does,
+              confirmLabel: pendingConfirm.confirmLabel,
+              tone: pendingConfirm.tone,
+              disabled,
+              onConfirm: () => {
+                const fn = pendingConfirm.run;
+                pendingConfirm = null;
+                void fn();
+              },
+              onCancel: () => {
+                pendingConfirm = null;
+                render();
+              },
+            })
+            : null;
+          return el('article', { className: 'card job-card' }, [
+            el('div', { className: 'panel-body stack' }, [
+              el('div', { className: 'outline-footer outline-footer-flush' }, [
+                el('span', { className: 'outline-meta', textContent: '[listing hidden by moderator]' }),
+                canModerate
+                  ? el('button', {
+                    type: 'button',
+                    className: 'ghost compact',
+                    disabled,
+                    textContent: 'Unhide',
+                    onClick: () => {
+                      pendingConfirm = {
+                        key: `unhide:${listing.objectId}`,
+                        title: 'Restore hidden listing',
+                        does: 'Publishes a signed UnhideObject moderation leaf so this listing is visible to members again.',
+                        tone: ConfirmTone.Normal,
+                        confirmLabel: 'Restore listing',
+                        run: () => runBusy('Submitting UnhideObject moderation leaf…', async () => {
+                          const modOpts = isAdmin
+                            ? { admin: ctx.admin.actor }
+                            : { moderator: ctx.moderator.actor };
+                          await ctx.session.submitModeration({
+                            action: {
+                              kind: 'UnhideObject',
+                              epoch: String(listing.epoch),
+                              object_kind: 'Post',
+                              object_id: listing.objectId,
+                              reason: 'restored by moderator',
+                            },
+                            ...modOpts,
+                          });
+                          await ctx.runtime.sync();
+                          await fetchJobsData({ force: true });
+                          statusMessage = 'Listing restored by moderation.';
+                        }),
+                      };
+                      render();
+                    },
+                  })
+                  : null,
+              ]),
+              confirmUnhideNode,
+            ]),
+          ]);
+        }
+
         const isOwn = isOwnListing(listing);
+        const writeDisabled = disabled || viewerServerMuted;
         const isAnon = listing.attribution === 'anonymous';
         const authorLabel = isAnon
           ? (isOwn ? 'Anonymous (you)' : 'Anonymous')
@@ -792,7 +873,7 @@ export function mountJobsController({
             el('button', {
               type: 'button',
               className: 'secondary compact',
-              disabled,
+              disabled: writeDisabled,
               textContent: editingListingId === listing.objectId ? 'Close edit' : 'Edit',
               onClick: () => {
                 editingListingId = editingListingId === listing.objectId ? null : listing.objectId;
@@ -802,7 +883,7 @@ export function mountJobsController({
             el('button', {
               type: 'button',
               className: 'secondary compact',
-              disabled,
+              disabled: writeDisabled,
               textContent: isClosed ? 'Reopen' : (isRole ? 'Mark filled' : 'Pause'),
               onClick: () => void runBusy('Updating listing status…', async () => {
                 await publishJobOp({
@@ -821,7 +902,7 @@ export function mountJobsController({
             el('button', {
               type: 'button',
               className: 'danger compact',
-              disabled,
+              disabled: writeDisabled,
               textContent: 'Delete',
               onClick: () => {
                 pendingConfirm = {
@@ -848,7 +929,7 @@ export function mountJobsController({
             el('button', {
               type: 'button',
               className: 'secondary compact',
-              disabled: disabled || !ctx.standing?.confirmedClaimSeq,
+              disabled: writeDisabled || !ctx.standing?.confirmedClaimSeq,
               textContent: replyingListingId === listing.objectId ? 'Close reply' : 'Private reply',
               onClick: () => {
                 replyingListingId = replyingListingId === listing.objectId ? null : listing.objectId;
@@ -867,6 +948,18 @@ export function mountJobsController({
               }),
             );
           }
+          footerActions.push(
+            el('button', {
+              type: 'button',
+              className: 'ghost compact',
+              disabled: writeDisabled,
+              textContent: 'Report',
+              onClick: () => {
+                reportingListingId = reportingListingId === listing.objectId ? null : listing.objectId;
+                render();
+              },
+            }),
+          );
         }
 
         if (canModerate) {
@@ -1032,6 +1125,38 @@ export function mountJobsController({
           })
           : null;
 
+        const reportNode = reportingListingId === listing.objectId
+          ? buildInlineReportForm({
+            targetLabel: `listing “${listing.title}”`,
+            defaultReason: ReportReason.Spam,
+            allowAnonymous: true,
+            disabled: writeDisabled,
+            onCancel: () => {
+              reportingListingId = null;
+              render();
+            },
+            onSubmit: async ({ reason, note, anonymous }) => {
+              await runBusy('Encrypting abuse report to moderators…', async () => {
+                await submitAbuseReport({
+                  ctx,
+                  targetKind: ReportTargetKind.Listing,
+                  targetId: listing.objectId,
+                  targetEpoch: String(listing.epoch ?? ctx.targetEpoch),
+                  targetAuthorPkHex: listing.authorPkHex ?? null,
+                  targetAuthorClaimSeq: listing.authorClaimSeq ?? null,
+                  targetAuthorHandle: listing.authorHandle ?? null,
+                  targetSnippet: `${listing.title}: ${listing.body}`.slice(0, 200),
+                  reason,
+                  note,
+                  anonymous,
+                });
+                reportingListingId = null;
+                statusMessage = 'Encrypted abuse report sent to community moderators.';
+              });
+            },
+          })
+          : null;
+
         return el('article', { className: 'card job-card' }, [
           el('div', { className: 'panel-head' }, [
             el('div', {}, [
@@ -1058,6 +1183,7 @@ export function mountJobsController({
             el('div', { className: 'actions' }, listing.job.skills.map(s => el('code', { textContent: s }))),
             el('div', { className: 'actions' }, footerActions),
             confirmNode,
+            reportNode,
             editNode,
             replyNode,
           ]),

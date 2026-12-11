@@ -2468,6 +2468,10 @@ tr:last-child td { border-bottom: 0; }
   gap: 6px;
 }
 
+#global-motd {
+  margin-bottom: 18px;
+}
+
 .motd-head {
   display: flex;
   align-items: center;

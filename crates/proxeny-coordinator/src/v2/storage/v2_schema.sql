@@ -91,3 +91,20 @@ CREATE TABLE IF NOT EXISTS v2_content_nullifiers (
     epoch INTEGER NOT NULL, scope TEXT NOT NULL, nullifier TEXT NOT NULL, created_at INTEGER NOT NULL CHECK(created_at % 60 = 0),
     PRIMARY KEY(epoch,scope,nullifier)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS v2_intros (
+    epoch INTEGER NOT NULL,
+    hid TEXT NOT NULL,
+    req_pk TEXT NOT NULL,
+    resp_pk TEXT NOT NULL,
+    req_pkg_hash TEXT,
+    resp_pkg_hash TEXT,
+    req_ciphertext BLOB,
+    resp_ciphertext BLOB,
+    req_accepted INTEGER NOT NULL DEFAULT 0 CHECK(req_accepted IN (0, 1)),
+    resp_accepted INTEGER NOT NULL DEFAULT 0 CHECK(resp_accepted IN (0, 1)),
+    committed INTEGER NOT NULL DEFAULT 0 CHECK(committed IN (0, 1)),
+    req_acked INTEGER NOT NULL DEFAULT 0 CHECK(req_acked IN (0, 1)),
+    resp_acked INTEGER NOT NULL DEFAULT 0 CHECK(resp_acked IN (0, 1)),
+    created_at INTEGER NOT NULL CHECK(created_at % 60 = 0),
+    PRIMARY KEY(epoch,hid)
+) STRICT;

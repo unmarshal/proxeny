@@ -31,12 +31,12 @@
       </div>
 
       <nav id="member-tabs" class="member-tabs" role="tablist" aria-label="Member sections" hidden>
-        <button id="tab-board" type="button" role="tab" aria-selected="true"><span class="nav-num">1</span> Boards <span id="badge-board" class="nav-count" aria-label="Private replies" hidden></span></button>
+        <button id="tab-board" type="button" role="tab" aria-selected="true"><span class="nav-num">1</span> Boards</button>
         <button id="tab-messages" type="button" role="tab" aria-selected="false" tabindex="-1"><span class="nav-num">2</span> Messages <span id="badge-messages" class="nav-count" aria-label="Direct messages" hidden></span></button>
         <button id="tab-polls" type="button" role="tab" aria-selected="false" tabindex="-1"><span class="nav-num">3</span> Polls</button>
-        <button id="tab-membership" type="button" role="tab" aria-selected="false" tabindex="-1"><span class="nav-num">4</span> Membership</button>
-        <button id="tab-admin" type="button" role="tab" aria-selected="false" tabindex="-1" hidden><span class="nav-num">5</span> Administration</button>
-        <button id="tab-jobs" type="button" role="tab" aria-selected="false" tabindex="-1" hidden><span class="nav-num">6</span> Roles <span id="badge-jobs" class="nav-count" aria-label="Unread replies to your listings" hidden></span></button>
+        <button id="tab-jobs" type="button" role="tab" aria-selected="false" tabindex="-1" hidden><span class="nav-num">4</span> Roles <span id="badge-jobs" class="nav-count" aria-label="Unread replies to your listings" hidden></span></button>
+        <button id="tab-membership" type="button" role="tab" aria-selected="false" tabindex="-1"><span class="nav-num">5</span> Membership</button>
+        <button id="tab-admin" type="button" role="tab" aria-selected="false" tabindex="-1" hidden><span class="nav-num">6</span> Administration</button>
       </nav>
 
       <div class="rail-controls">
@@ -52,6 +52,7 @@
     <div class="telemetry-inner">
       <div class="telemetry-group">
         <span id="badge" class="badge neutral" role="status">Locked</span>
+        <span id="telemetry-posture-note" class="badge neutral" hidden></span>
         <span id="tagline" class="telemetry-tagline" hidden></span>
       </div>
       <div class="telemetry-group">
@@ -65,6 +66,7 @@
     <p id="tab-handoff-actions" hidden>
       <button id="take-over-tab" type="button" class="secondary compact">Use here</button>
     </p>
+    <aside id="global-motd" class="motd-banner" aria-label="Community notice" hidden></aside>
     <section id="onboarding-root" class="onboarding-wizard" aria-live="polite" hidden></section>
     <section id="board-root" class="board-stack" aria-live="polite" hidden></section>
     <section id="messages-root" class="board-stack" aria-live="polite" hidden></section>

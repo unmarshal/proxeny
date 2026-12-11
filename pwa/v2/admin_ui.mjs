@@ -31,6 +31,7 @@ import {
 } from './community_settings.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import { parseGuideBlocks, renderGuideBlocks } from './guide.mjs';
+import { createReportsQueueController } from './reports_ui.mjs';
 import {
   buildRevokeBanGovernancePayload,
   buildServerMuteAction,
@@ -143,6 +144,14 @@ export function mountAdminController({
   let completedDirectAdmit = null;
   // Minted invites kept in memory for printing / CSV download until cleared.
   let mintedInvites = [];
+  const reportsQueue = createReportsQueueController({
+    getContext,
+    onChange: () => { if (active) render(); },
+    onModerationApplied: async () => {
+      await onSynced();
+      if (active) render();
+    },
+  });
   let confirmOpenNextEpoch = false;
   // Pending inline confirmation for unmuting or directory revocation: { key, title, does, affects, final, confirmLabel, tone, run }
   let pendingConfirm = null;
@@ -302,7 +311,10 @@ export function mountAdminController({
 
     const head = el('div', { className: 'view-head wide' }, [
       el('div', {}, [
-        el('span', { className: 'eyebrow', textContent: '05 / Administration' }),
+        el('span', {
+          className: 'eyebrow',
+          textContent: ctx.config?.features?.jobs ? '06 / Administration' : '05 / Administration',
+        }),
         el('h2', { textContent: 'Administration' }),
       ]),
       el('div', { className: 'view-actions' }, [
@@ -1396,9 +1408,13 @@ export function mountAdminController({
       ]),
     ]);
 
+    const reportsCard = reportsQueue.buildSection();
+    if (reportsCard) reportsCard.classList.add('wide');
+
     rootEl.replaceChildren(
       head,
       ...notices,
+      ...(reportsCard ? [reportsCard] : []),
       termsCard,
       admitCard,
       mintedCard,
@@ -1412,7 +1428,9 @@ export function mountAdminController({
   return {
     setActive(isActive) {
       active = Boolean(isActive);
-      if (!active) {
+      if (active) {
+        void reportsQueue.refresh({ force: true });
+      } else {
         stopPendingEpochTimer();
         statusMessage = null;
         errorMessage = null;
@@ -1421,11 +1439,15 @@ export function mountAdminController({
       render();
     },
     refresh() {
-      if (active) render();
+      if (active) {
+        void reportsQueue.refresh();
+        render();
+      }
     },
     dispose() {
       stopPendingEpochTimer();
       active = false;
+      reportsQueue.reset();
       pendingDirectAdmit = null;
       completedDirectAdmit = null;
       mintedInvites = [];

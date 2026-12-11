@@ -2,8 +2,11 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import { resolvePersonaModeratorStatus } from './admin.mjs';
+import { isServerMutedPersona } from './unread.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import { attachLinkGuard } from './link_guard.mjs';
+import { ReportReason, ReportTargetKind } from './reports.mjs';
+import { buildInlineReportForm, submitAbuseReport } from './reports_ui.mjs';
 import {
   MAX_POLL_OPTIONS,
   MAX_POLL_QUESTION_LEN,
@@ -67,6 +70,7 @@ export function mountPollsController({
   let errorMessage = null;
   let statusMessage = null;
   let pendingConfirm = null;
+  let pendingReportPollId = null;
   let polls = [];
   let loadedKey = null;
   const selectedChoiceByPoll = new Map();
@@ -194,7 +198,7 @@ export function mountPollsController({
     await fetchPolls({ force: true });
   }
 
-  function buildPollCard({ poll, ctx, isModerator, votedChoice, disabled }) {
+  function buildPollCard({ poll, ctx, isModerator, viewerServerMuted, votedChoice, disabled }) {
     if (poll.modHidden) {
       return el('article', { className: 'feed-item' }, [
         el('div', { className: 'outline-footer outline-footer-flush' }, [
@@ -338,26 +342,71 @@ export function mountPollsController({
       }
     }
 
+    const isOwnPoll = Boolean(poll.authorPkHex && ctx.identity?.personaPk0Hex && poll.authorPkHex === ctx.identity.personaPk0Hex);
+    const pollFooterBtns = [];
+    if (!isOwnPoll && !poll.isArchivedTerm) {
+      pollFooterBtns.push(el('button', {
+        type: 'button',
+        disabled: disabled || viewerServerMuted,
+        textContent: 'Report',
+        onClick: () => {
+          pendingReportPollId = pendingReportPollId === poll.pollId ? null : poll.pollId;
+          render();
+        },
+      }));
+    }
     if (isModerator) {
+      pollFooterBtns.push(el('button', {
+        type: 'button',
+        disabled,
+        textContent: 'Hide',
+        onClick: () => {
+          pendingConfirm = {
+            key: `poll:${poll.pollId}`,
+            title: 'Hide poll',
+            does: 'Hides this poll from members via a signed moderation leaf.',
+            confirmLabel: 'Hide poll',
+            tone: ConfirmTone.Danger,
+            run: () => runBusy('Hiding poll…', () => toggleHidePoll(poll.pollId, true)),
+          };
+          render();
+        },
+      }));
+    }
+    if (pollFooterBtns.length > 0) {
       bodyNodes.push(el('div', { className: 'outline-footer outline-footer-spaced' }, [
-        el('span', { className: 'outline-meta', textContent: 'Moderator' }),
-        el('button', {
-          type: 'button',
-          disabled,
-          textContent: 'Hide',
-          onClick: () => {
-            pendingConfirm = {
-              key: `poll:${poll.pollId}`,
-              title: 'Hide poll',
-              does: 'Hides this poll from members via a signed moderation leaf.',
-              confirmLabel: 'Hide poll',
-              tone: ConfirmTone.Danger,
-              run: () => runBusy('Hiding poll…', () => toggleHidePoll(poll.pollId, true)),
-            };
-            render();
-          },
-        }),
+        el('span', { className: 'outline-meta', textContent: isModerator ? 'Moderator' : '' }),
+        ...pollFooterBtns,
       ]));
+    }
+
+    if (pendingReportPollId === poll.pollId) {
+      bodyNodes.push(buildInlineReportForm({
+        targetLabel: `poll “${poll.question}”`,
+        defaultReason: ReportReason.Policy,
+        allowAnonymous: true,
+        disabled: disabled || viewerServerMuted,
+        onCancel: () => { pendingReportPollId = null; render(); },
+        onSubmit: async ({ reason, note, anonymous }) => {
+          await runBusy('Encrypting abuse report to moderators…', async () => {
+            await submitAbuseReport({
+              ctx,
+              targetKind: ReportTargetKind.Poll,
+              targetId: poll.pollId,
+              targetEpoch: String(poll.epoch ?? ctx.targetEpoch),
+              targetAuthorPkHex: poll.authorPkHex ?? null,
+              targetAuthorClaimSeq: poll.authorClaimSeq ?? null,
+              targetAuthorHandle: poll.authorHandle ?? null,
+              targetSnippet: poll.question.slice(0, 200),
+              reason,
+              note,
+              anonymous,
+            });
+            pendingReportPollId = null;
+            statusMessage = 'Encrypted abuse report sent to community moderators.';
+          });
+        },
+      }));
     }
 
     if (pendingConfirm?.key === `poll:${poll.pollId}`) {
@@ -383,6 +432,10 @@ export function mountPollsController({
 
     rootEl.hidden = false;
     const disabled = Boolean(busyMessage || loading);
+    const viewerServerMuted = isServerMutedPersona({
+      protocolState: ctx.protocolState,
+      personaPkHex: ctx.identity?.personaPk0Hex,
+    });
     const isModerator = Boolean(ctx.admin?.isAdmin || ctx.moderator?.isActive);
     const linkPolicy = ctx.config.links === LinkPolicy.Disallow ? LinkPolicy.Disallow : LinkPolicy.Plain;
     const votedMap = ctx.vaultRecord?.votedPolls ?? {};
@@ -406,6 +459,14 @@ export function mountPollsController({
       ]),
     ];
 
+    if (viewerServerMuted) {
+      children.push(el('p', {
+        id: 'polls-server-muted-banner',
+        className: 'notice error',
+        role: 'status',
+        textContent: 'Your handle is muted by moderation. Creating new polls is disabled until unmuted.',
+      }));
+    }
     if (statusMessage) {
       children.push(el('p', { className: 'notice', role: 'status', textContent: statusMessage }));
     }
@@ -424,6 +485,7 @@ export function mountPollsController({
         poll,
         ctx,
         isModerator,
+        viewerServerMuted,
         votedChoice: Object.hasOwn(votedMap, poll.pollId) ? votedMap[poll.pollId] : null,
         disabled,
       }))
@@ -451,7 +513,7 @@ export function mountPollsController({
     const publishBtn = el('button', {
       id: 'btn-publish-poll',
       type: 'button',
-      disabled,
+      disabled: disabled || viewerServerMuted,
       textContent: 'Publish poll',
       onClick: () => void runBusy('Generating membership proof & publishing encrypted poll…', async () => {
         pollGuard.assertAllowed();

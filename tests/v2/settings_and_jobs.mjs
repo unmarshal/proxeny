@@ -1501,4 +1501,154 @@ test('walkthrough regressions: 60s-quantized same-minute edits/deletes, renderGu
     protocolState: stateAfterRotate2,
   });
   assert.equal(idCarry3.personaPk0Hex, rotated.personaPkHex, 'Term 3 rollover must automatically carry forward Term 2 rotated handle');
+
+  // 12. Unwitnessed k=0 disclosure routes to telemetryNote rather than cluttering top banner slot
+  const { formatV2PostureStatus } = await import('../../pwa/v2/runtime.mjs');
+  const { UiBannerKind } = await import('../../pwa/v2/alarm.mjs');
+  const readyUnwitnessed = formatV2PostureStatus({
+    gate: SessionGate.Ready,
+    banners: [{
+      kind: UiBannerKind.WitnessUnwitnessedDisclosure,
+      message: 'Unwitnessed static mode (k = 0): no external witness cosignatures protect against split-view equivocation.',
+    }],
+  });
+  assert.equal(readyUnwitnessed.telemetryNote, 'Unwitnessed (k = 0)');
+  assert.equal(readyUnwitnessed.bannerText, '');
+  // Compromise alarms MUST still surface prominently in bannerText
+  const alarmWithUnwitnessed = formatV2PostureStatus({
+    gate: SessionGate.HaltedCompromise,
+    banners: [
+      { kind: UiBannerKind.CompromiseAlarm, message: 'Fork detected' },
+      { kind: UiBannerKind.WitnessUnwitnessedDisclosure, message: 'Unwitnessed static mode (k = 0)' },
+    ],
+  });
+  assert.equal(alarmWithUnwitnessed.isError, true);
+  assert.equal(alarmWithUnwitnessed.bannerText, 'Fork detected');
+
+  // 13. Tab session snapshot round-trip preserves unlocked state across same-tab refresh
+  const { parseTabSession, serializeTabSession } = await import('../../pwa/v2/unread.mjs');
+  const genHash = 'de'.repeat(32);
+  const entHex = '12'.repeat(16);
+  const bkHex = 'ab'.repeat(32);
+  const pollIdHex = 'cd'.repeat(32);
+  const encodedSnap = serializeTabSession({
+    entropyHex: entHex,
+    genesisHash: genHash,
+    snapshot: {
+      boardKeys: { 1: bkHex, bad: 'nope' },
+      handle: 'alice-v2',
+      handleClaimSeq: '42',
+      mutedPks: [bkHex, 'invalid'],
+      votedPolls: { [pollIdHex]: 1 },
+      seenReplyIds: [pollIdHex],
+    },
+  });
+  const parsedSnap = parseTabSession(encodedSnap, genHash);
+  assert.equal(parsedSnap?.entropyHex, entHex);
+  assert.equal(parsedSnap?.snapshot?.handle, 'alice-v2');
+  assert.deepEqual(parsedSnap?.snapshot?.boardKeys, { 1: bkHex });
+  assert.deepEqual(parsedSnap?.snapshot?.mutedPks, [bkHex]);
+  assert.deepEqual(parsedSnap?.snapshot?.votedPolls, { [pollIdHex]: 1 });
+  assert.equal(parseTabSession(encodedSnap, 'ff'.repeat(32)), null, 'Mismatched genesisHash must reject tab session');
+
+  // 14. Roles Hide/Unhide parity: projectJobListings retains modHidden for placeholder/Unhide,
+  // while filterJobCards refuses to leak hidden metadata via search/filter queries.
+  const hiddenJobId = 'ee'.repeat(32);
+  const visibleJobId = 'dd'.repeat(32);
+  const sampleJob = {
+    kind: JobCardKind.Role,
+    status: JobStatus.Open,
+    track: 'Engineering / Software',
+    experience: ExperienceBand.Mid,
+    work_type: WorkType.Remote,
+    location: 'US',
+    compensation: '$150k',
+    skills: ['rust', 'secret-keyword'],
+  };
+  const projectedWithHidden = projectJobListings({
+    items: [
+      {
+        op: JobsOp.CreateListing,
+        objectId: hiddenJobId,
+        epoch: 1n,
+        createdAt: 200,
+        modHidden: true,
+        attribution: 'handle',
+        authorClaimSeq: '10',
+        authorPkHex: 'aa'.repeat(32),
+        authorHandle: 'alice',
+        fields: { title: 'Hidden Secret Role', body: 'Classified details', job: sampleJob },
+      },
+      {
+        op: JobsOp.CreateListing,
+        objectId: visibleJobId,
+        epoch: 1n,
+        createdAt: 100,
+        modHidden: false,
+        attribution: 'handle',
+        authorClaimSeq: '10',
+        authorPkHex: 'aa'.repeat(32),
+        authorHandle: 'alice',
+        fields: { title: 'Public Role', body: 'Open to all', job: { ...sampleJob, skills: ['rust'] } },
+      },
+    ],
+  });
+  assert.equal(projectedWithHidden.length, 2, 'projectJobListings must retain modHidden listings for Unhide placeholder');
+  assert.equal(projectedWithHidden.find(l => l.objectId === hiddenJobId)?.modHidden, true);
+  // Unfiltered view includes hidden placeholder
+  const unfilteredRoles = filterJobCards(projectedWithHidden, { kind: JobCardKind.Role });
+  assert.equal(unfilteredRoles.length, 2);
+  // Filtered or searched views MUST NOT match hidden listings (prevent oracle leak)
+  assert.equal(
+    filterJobCards(projectedWithHidden, { kind: JobCardKind.Role, query: 'secret-keyword' }).length,
+    0,
+    'Search query must not reveal modHidden listings',
+  );
+  assert.equal(
+    filterJobCards(projectedWithHidden, { kind: JobCardKind.Role, track: 'Engineering / Software' }).length,
+    1,
+    'Track filter must exclude modHidden listings',
+  );
+
+  // 15. RotateFresh immediate pre-checkpoint transition to AwaitClaimConfirmation (+ fail-closed cross-account guard)
+  const stateBeforeRotate2Checkpoint = {
+    liveEpoch: 2n,
+    latestEpoch: 2n,
+    policy: { open_epoch_lead_secs_min: '0' },
+    admissionRoster: () => [idRot1.directoryId],
+    epochRecord: () => ({ enrollmentMembers: [idRot2Initial.epochCommitment], frozenBans: [] }),
+    claims: new Map([
+      [3n, { epoch: 1n, slot: 0, pk: idRot1.personaPk0Hex, wrapOwnerPkE: bytesToHex(deriveWrapOwnerKeypair(entA, DEPLOYMENT, 1n).publicKey).toLowerCase() }],
+    ]),
+    names: new Map([[4n, { epoch: 1n, claimSeq: 3n }]]),
+  };
+  const viewPendingRotate2 = deriveOnboardingView({
+    deploymentId: DEPLOYMENT,
+    initialEpoch: 1n,
+    vault: { entropyHex: bytesToHex(entA), backedUp: true, boardKeys: { 2: bytesToHex(BOARD_KEY) } },
+    protocolState: stateBeforeRotate2Checkpoint,
+    progress: { claimedSlots: { '2:0': { status: 'confirmed', personaPkHex: rotated.personaPkHex } } },
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-2',
+  });
+  assert.equal(
+    viewPendingRotate2.step,
+    OnboardingStep.AwaitClaimConfirmation,
+    'RotateFresh claim must immediately advance to AwaitClaimConfirmation before checkpoint seals',
+  );
+  // Negative guard: an unrelated third-party personaPkHex in claimedSlots MUST be ignored
+  const viewWrongPkSlot = deriveOnboardingView({
+    deploymentId: DEPLOYMENT,
+    initialEpoch: 1n,
+    vault: { entropyHex: bytesToHex(entA), backedUp: true, boardKeys: { 2: bytesToHex(BOARD_KEY) } },
+    protocolState: stateBeforeRotate2Checkpoint,
+    progress: { claimedSlots: { '2:0': { status: 'confirmed', personaPkHex: '99'.repeat(32) } } },
+    sessionPosture: readyPosture,
+    effectiveOpenId: 'open-2',
+  });
+  assert.equal(
+    viewWrongPkSlot.step,
+    OnboardingStep.ClaimRolloverPersona,
+    'Unrelated personaPkHex in claimedSlots must fail closed and stay on ClaimRolloverPersona',
+  );
 });

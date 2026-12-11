@@ -74,11 +74,84 @@ export function mergeSeenObjectIds(existingIds = [], newlySeenIds = [], maxSize 
   return out;
 }
 
+function sanitizeTabSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    return null;
+  }
+  const boardKeys = {};
+  if (snapshot.boardKeys && typeof snapshot.boardKeys === 'object' && !Array.isArray(snapshot.boardKeys)) {
+    for (const [ep, hex] of Object.entries(snapshot.boardKeys)) {
+      if (DECIMAL_RE.test(ep) && typeof hex === 'string' && HEX_32B_RE.test(hex.toLowerCase())) {
+        boardKeys[ep] = hex.toLowerCase();
+      }
+    }
+  }
+  const cleanHexList = list => (
+    Array.isArray(list)
+      ? list.filter(x => typeof x === 'string' && HEX_32B_RE.test(x.toLowerCase())).map(x => x.toLowerCase())
+      : []
+  );
+  const votedPolls = {};
+  if (snapshot.votedPolls && typeof snapshot.votedPolls === 'object' && !Array.isArray(snapshot.votedPolls)) {
+    for (const [pid, idx] of Object.entries(snapshot.votedPolls)) {
+      if (HEX_32B_RE.test(pid.toLowerCase()) && Number.isInteger(idx) && idx >= 0) {
+        votedPolls[pid.toLowerCase()] = idx;
+      }
+    }
+  }
+  const revealedContacts = {};
+  if (snapshot.revealedContacts && typeof snapshot.revealedContacts === 'object' && !Array.isArray(snapshot.revealedContacts)) {
+    for (const [hid, entry] of Object.entries(snapshot.revealedContacts)) {
+      const normHid = hid.toLowerCase();
+      if (
+        HEX_32B_RE.test(normHid)
+        && entry
+        && typeof entry === 'object'
+        && typeof entry.peerPkHex === 'string'
+        && HEX_32B_RE.test(entry.peerPkHex.toLowerCase())
+        && typeof entry.name === 'string'
+        && entry.name.trim()
+        && typeof entry.contact === 'string'
+        && entry.contact.trim()
+      ) {
+        revealedContacts[normHid] = {
+          peerPkHex: entry.peerPkHex.toLowerCase(),
+          epoch: typeof entry.epoch === 'string' ? entry.epoch : '',
+          name: entry.name.trim().slice(0, 120),
+          contact: entry.contact.trim().slice(0, 240),
+          note: typeof entry.note === 'string' ? entry.note.trim().slice(0, 400) : '',
+          ...(typeof entry.senderSig === 'string' && /^[0-9a-f]{128}$/u.test(entry.senderSig.toLowerCase())
+            ? { senderSig: entry.senderSig.toLowerCase() }
+            : {}),
+          ...(entry.senderRole === 'requester' || entry.senderRole === 'responder'
+            ? { senderRole: entry.senderRole }
+            : {}),
+        };
+      }
+    }
+  }
+  return {
+    boardKeys,
+    handle: typeof snapshot.handle === 'string' && snapshot.handle.trim() ? snapshot.handle.trim() : null,
+    handleClaimSeq: typeof snapshot.handleClaimSeq === 'string' && DECIMAL_RE.test(snapshot.handleClaimSeq)
+      ? snapshot.handleClaimSeq
+      : null,
+    mutedPks: cleanHexList(snapshot.mutedPks),
+    ignoredPks: cleanHexList(snapshot.ignoredPks),
+    savedHandles: cleanHexList(snapshot.savedHandles),
+    votedPolls,
+    seenReplyIds: mergeSeenObjectIds([], snapshot.seenReplyIds ?? []),
+    seenDmIds: mergeSeenObjectIds([], snapshot.seenDmIds ?? []),
+    seenJobsReplyIds: mergeSeenObjectIds([], snapshot.seenJobsReplyIds ?? []),
+    revealedContacts,
+  };
+}
+
 /**
  * Serializes an ephemeral in-tab unlock session bound to `genesisHash` for `sessionStorage`.
  * Strictly cleared on Lock or tab close; never persisted to `localStorage` or IndexedDB.
  */
-export function serializeTabSession({ entropyHex, genesisHash }) {
+export function serializeTabSession({ entropyHex, genesisHash, snapshot = null }) {
   const cleanEntropy = typeof entropyHex === 'string' ? entropyHex.toLowerCase() : '';
   const cleanGenesis = typeof genesisHash === 'string' ? genesisHash.toLowerCase() : '';
   if (!HEX_16B_RE.test(cleanEntropy)) {
@@ -87,7 +160,12 @@ export function serializeTabSession({ entropyHex, genesisHash }) {
   if (!HEX_32B_RE.test(cleanGenesis)) {
     throw new Error('Invalid genesisHash for tab session');
   }
-  return JSON.stringify({ v: 2, entropyHex: cleanEntropy, genesisHash: cleanGenesis });
+  const cleanSnapshot = sanitizeTabSnapshot(snapshot);
+  return JSON.stringify(
+    cleanSnapshot
+      ? { v: 2, entropyHex: cleanEntropy, genesisHash: cleanGenesis, snapshot: cleanSnapshot }
+      : { v: 2, entropyHex: cleanEntropy, genesisHash: cleanGenesis },
+  );
 }
 
 /**
@@ -114,10 +192,17 @@ export function parseTabSession(raw, expectedGenesisHash) {
   ) {
     return null;
   }
-  return {
-    entropyHex: parsed.entropyHex.toLowerCase(),
-    genesisHash: expected,
-  };
+  const cleanSnapshot = sanitizeTabSnapshot(parsed.snapshot);
+  return cleanSnapshot
+    ? {
+      entropyHex: parsed.entropyHex.toLowerCase(),
+      genesisHash: expected,
+      snapshot: cleanSnapshot,
+    }
+    : {
+      entropyHex: parsed.entropyHex.toLowerCase(),
+      genesisHash: expected,
+    };
 }
 
 /**

@@ -308,7 +308,7 @@ async function main() {
       relation: sdk.AnchorGenesisRelation.Initial,
     },
     categories: ['General', 'Announcements', 'Discussion'],
-    ...(process.env.PROXENY_DEV_JOBS === '1' ? { features: { jobs: true } } : {}),
+    ...(process.env.PROXENY_DEV_JOBS === '0' ? {} : { features: { jobs: true } }),
   }));
   await refreshBootstrapJson();
 

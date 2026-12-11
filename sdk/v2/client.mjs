@@ -597,3 +597,79 @@ export async function readContentPage(options) {
   }
   return { ...result, items: result.items.map(item => ({ ...item, visibility: hidden.has(item.object_id) ? 'hidden' : 'visible' })) };
 }
+
+export async function fetchIntroStatus(options) {
+  const { transport, epoch, hid } = options;
+  return transport.fetchIntroStatus(epoch, hid, await routeCredential(options, PowScope.ReadFetch));
+}
+
+export async function depositIntro(options) {
+  const {
+    transport,
+    state,
+    epoch,
+    hid,
+    role,
+    reqPkHex,
+    respPkHex,
+    ciphertext,
+    claimSeq,
+    personaSeed,
+    entropy,
+  } = options;
+  if (role !== 'requester' && role !== 'responder') throw new Error('Invalid intro role');
+  const d = state.deploymentId;
+  const epStr = String(epoch);
+  const pkgHash = c.digest(ciphertext);
+  const scope = signal(['proxeny-intro-scope-v2', d, epStr, hid, role, pkgHash]);
+  const scopeField = bytesToNumberBE(keccak_256(numberToBytesBE(BigInt(scope), 32))) >> 8n;
+  const scalar = c.deriveEpochSecretScalar(c.deploymentHash(d), c.deriveRootSecretS(entropy, d), epoch);
+  const nullifier = String(poseidon2([scopeField, scalar]));
+  const root = state.epochRecord(epoch).sealRoots.at(-1);
+  if (root === undefined) throw new Error('Missing enrollment seal');
+  const statement = [
+    'proxeny-intro-deposit-v2',
+    d,
+    epStr,
+    hid,
+    role,
+    reqPkHex.toLowerCase(),
+    respPkHex.toLowerCase(),
+    pkgHash,
+    String(claimSeq),
+    String(root),
+    nullifier,
+  ];
+  const proof = await proveSemaphoreMember({ ...proofContext(options), message: signal(statement), scope });
+  if (proof.nullifier !== nullifier || proof.merkleTreeRoot !== String(root)) {
+    throw new Error('Unexpected intro deposit proof signals');
+  }
+  return transport.depositIntro(
+    epoch,
+    {
+      hid,
+      role,
+      req_pk: reqPkHex.toLowerCase(),
+      resp_pk: respPkHex.toLowerCase(),
+      ciphertext: bytesToHex(ciphertext),
+      claim_seq: String(claimSeq),
+      persona_sig: sign(personaSeed, statement),
+      merkle_root: String(root),
+      nullifier,
+      proof: proof.proof,
+    },
+    await routeCredential(options, PowScope.BlobUpload),
+  );
+}
+
+export async function applyIntroAction(action, options) {
+  const { transport, epoch, hid, role, signature } = options;
+  const cred = await routeCredential(options, PowScope.BlobUpload);
+  const body = { hid, role, signature };
+  switch (action) {
+    case 'accept': return transport.acceptIntro(epoch, body, cred);
+    case 'ack': return transport.ackIntro(epoch, body, cred);
+    case 'cancel': return transport.cancelIntro(epoch, body, cred);
+    default: throw new Error(`Unknown intro action: ${String(action)}`);
+  }
+}

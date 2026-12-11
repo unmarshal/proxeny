@@ -208,3 +208,301 @@ fn board_post_rejects_a_previous_epochs_author_claim() {
         "Inactive author claim"
     );
 }
+
+#[test]
+fn server_muted_persona_is_rejected_until_unmuted() {
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    let claim = enroll_primary(&app, &dir, &g, &TIME);
+    let submit_mod = |action: ModerationPayload, nonce_byte: u8| {
+        let nonce = [nonce_byte; 16];
+        let msg = moderation_sig_preimage(
+            &g.deployment_id,
+            epoch(),
+            action.kind(),
+            ModerationActorRole::Admin,
+            canonical_json_digest(&action).unwrap(),
+            &nonce,
+        );
+        app.post(
+            "moderation",
+            &json!({
+                "action": action,
+                "nonce": hex::encode(nonce),
+                "authorization": ["admin", indexed(&msg)]
+            }),
+            &[],
+            StatusCode::OK.as_u16(),
+        );
+    };
+
+    submit_mod(
+        ModerationPayload::MutePersona {
+            epoch: epoch(),
+            target_persona_pk: pk(0x33),
+            target_claim_log_seq: claim,
+            reason: "cooldown".to_owned().try_into().unwrap(),
+        },
+        21,
+    );
+    let post = content::submission(
+        &g,
+        claim,
+        ContentKind::BoardPost,
+        "post",
+        root("commitmentRoot"),
+    );
+    assert_eq!(
+        app.post(
+            "content/board",
+            &post,
+            &[TOKEN],
+            StatusCode::BAD_REQUEST.as_u16()
+        )["error"],
+        "Persona muted by moderation"
+    );
+
+    submit_mod(
+        ModerationPayload::UnmutePersona {
+            epoch: epoch(),
+            target_persona_pk: pk(0x33),
+            target_claim_log_seq: claim,
+            reason: "restored".to_owned().try_into().unwrap(),
+        },
+        22,
+    );
+    app.post("content/board", &post, &[TOKEN], StatusCode::OK.as_u16());
+}
+
+fn ordered_intro_seeds() -> (u8, u8, [Ed25519PubKeyBytes; 2]) {
+    if pk(0x33).as_bytes() < pk(0x44).as_bytes() {
+        (0x33, 0x44, [pk(0x33), pk(0x44)])
+    } else {
+        (0x44, 0x33, [pk(0x44), pk(0x33)])
+    }
+}
+
+fn intro_record_for_signing(
+    hid: Sha256Digest,
+    keys: [Ed25519PubKeyBytes; 2],
+    req_hash: Option<Sha256Digest>,
+    resp_hash: Option<Sha256Digest>,
+) -> proxeny_core::v2::intro::IntroRecord {
+    use proxeny_core::v2::intro::{IntroParty, IntroRecord};
+    IntroRecord {
+        epoch: epoch(),
+        hid,
+        parties: [
+            IntroParty {
+                public_key: keys[0],
+                package_hash: req_hash,
+                ciphertext: None,
+                accepted: false,
+                acked: false,
+            },
+            IntroParty {
+                public_key: keys[1],
+                package_hash: resp_hash,
+                ciphertext: None,
+                accepted: false,
+                acked: false,
+            },
+        ],
+        committed: false,
+    }
+}
+
+#[test]
+fn intro_escrow_http_rejects_bad_inputs_and_cancels_before_commit() {
+    use proxeny_core::v2::intro::{
+        IntroAction, IntroRole, MIN_INTRO_CIPHERTEXT_BYTES, derive_intro_hid,
+        hash_intro_ciphertext, intro_action_signing_value,
+    };
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    let _claim = enroll_primary(&app, &dir, &g, &TIME);
+    let (req_seed, resp_seed, keys) = ordered_intro_seeds();
+    let hid = derive_intro_hid(&g.deployment_id, epoch(), keys).unwrap();
+    let ep_path = format!("epochs/{}/intros", epoch().get());
+
+    let empty = app
+        .get(&format!("{ep_path}/{}", hid.to_hex()), &[TOKEN], 200)
+        .json();
+    assert_eq!(empty["exists"], false);
+    assert!(empty["req_ciphertext"].is_null());
+    assert!(empty["resp_ciphertext"].is_null());
+    assert_eq!(
+        app.get(&format!("{ep_path}/not-a-hid"), &[TOKEN], 400)
+            .json()["error"],
+        "Invalid introduction handshake ID"
+    );
+
+    let bad_deposit = json!({
+        "hid": hex::encode([0xaa; 32]),
+        "role": "requester",
+        "req_pk": keys[0],
+        "resp_pk": keys[1],
+        "ciphertext": hex::encode([1u8; 32]),
+        "claim_seq": "0",
+        "persona_sig": hex::encode([0u8; 64]),
+        "merkle_root": root("commitmentRoot"),
+        "nullifier": "1",
+        "proof": PROOFS["content"]["post"]["proof"],
+    });
+    assert_eq!(
+        app.post(&format!("{ep_path}/deposit"), &bad_deposit, &[TOKEN], 400)["error"],
+        "Introduction handshake ID mismatch"
+    );
+
+    let ct_req = vec![0xab; MIN_INTRO_CIPHERTEXT_BYTES + 32];
+    let hash_req = hash_intro_ciphertext(&ct_req).unwrap();
+    dir.db(&g.deployment_id)
+        .execute(
+            "INSERT INTO v2_intros(epoch,hid,req_pk,resp_pk,req_pkg_hash,req_ciphertext,created_at)
+             VALUES(?,?,?,?,?,?,120)",
+            rusqlite::params![
+                epoch().get(),
+                hid.to_hex(),
+                keys[0].to_hex(),
+                keys[1].to_hex(),
+                hash_req.to_hex(),
+                &ct_req,
+            ],
+        )
+        .unwrap();
+
+    let one_dep = app
+        .get(&format!("{ep_path}/{}", hid.to_hex()), &[TOKEN], 200)
+        .json();
+    assert_eq!(one_dep["has_req_deposit"], true);
+    assert_eq!(one_dep["committed"], false);
+    assert!(one_dep["req_ciphertext"].is_null());
+
+    let row = intro_record_for_signing(hid, keys, Some(hash_req), None);
+    let cancel_msg = intro_action_signing_value(
+        &g.deployment_id,
+        IntroRole::Requester,
+        IntroAction::Cancel,
+        &row,
+    )
+    .unwrap();
+    assert_eq!(
+        app.post(
+            &format!("{ep_path}/cancel"),
+            &json!({"hid": hid, "role": "requester", "signature": sign_value(&key(resp_seed), &cancel_msg)}),
+            &[TOKEN],
+            403
+        )["error"],
+        "Invalid introduction signature"
+    );
+    let cancelled = app.post(
+        &format!("{ep_path}/cancel"),
+        &json!({"hid": hid, "role": "requester", "signature": sign_value(&key(req_seed), &cancel_msg)}),
+        &[TOKEN],
+        200,
+    );
+    assert_eq!(cancelled["exists"], false);
+}
+
+#[test]
+fn intro_escrow_http_releases_simultaneously_and_erases_on_ack() {
+    use proxeny_core::v2::intro::{
+        IntroAction, IntroRole, MIN_INTRO_CIPHERTEXT_BYTES, derive_intro_hid,
+        hash_intro_ciphertext, intro_action_signing_value,
+    };
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    let _claim = enroll_primary(&app, &dir, &g, &TIME);
+    let (req_seed, resp_seed, keys) = ordered_intro_seeds();
+    let hid = derive_intro_hid(&g.deployment_id, epoch(), keys).unwrap();
+    let ep_path = format!("epochs/{}/intros", epoch().get());
+
+    let ct_req = vec![0xab; MIN_INTRO_CIPHERTEXT_BYTES + 32];
+    let ct_resp = vec![0xcd; MIN_INTRO_CIPHERTEXT_BYTES + 32];
+    let hash_req = hash_intro_ciphertext(&ct_req).unwrap();
+    let hash_resp = hash_intro_ciphertext(&ct_resp).unwrap();
+    dir.db(&g.deployment_id)
+        .execute(
+            "INSERT INTO v2_intros(epoch,hid,req_pk,resp_pk,req_pkg_hash,resp_pkg_hash,req_ciphertext,resp_ciphertext,created_at)
+             VALUES(?,?,?,?,?,?,?,?,120)",
+            rusqlite::params![
+                epoch().get(),
+                hid.to_hex(),
+                keys[0].to_hex(),
+                keys[1].to_hex(),
+                hash_req.to_hex(),
+                hash_resp.to_hex(),
+                &ct_req,
+                &ct_resp,
+            ],
+        )
+        .unwrap();
+
+    let row = intro_record_for_signing(hid, keys, Some(hash_req), Some(hash_resp));
+    let sign_act = |role, action, seed| {
+        let msg = intro_action_signing_value(&g.deployment_id, role, action, &row).unwrap();
+        sign_value(&key(seed), &msg)
+    };
+
+    let half = app.post(
+        &format!("{ep_path}/accept"),
+        &json!({"hid": hid, "role": "requester", "signature": sign_act(IntroRole::Requester, IntroAction::Accept, req_seed)}),
+        &[TOKEN],
+        200,
+    );
+    assert_eq!(half["committed"], false);
+    assert!(half["req_ciphertext"].is_null());
+    assert!(half["resp_ciphertext"].is_null());
+    assert_eq!(
+        app.post(
+            &format!("{ep_path}/ack"),
+            &json!({"hid": hid, "role": "requester", "signature": sign_act(IntroRole::Requester, IntroAction::Ack, req_seed)}),
+            &[TOKEN],
+            409
+        )["error"],
+        "Both parties must accept first"
+    );
+
+    let committed = app.post(
+        &format!("{ep_path}/accept"),
+        &json!({"hid": hid, "role": "responder", "signature": sign_act(IntroRole::Responder, IntroAction::Accept, resp_seed)}),
+        &[TOKEN],
+        200,
+    );
+    assert_eq!(committed["committed"], true);
+    assert_eq!(committed["req_ciphertext"], hex::encode(&ct_req));
+    assert_eq!(committed["resp_ciphertext"], hex::encode(&ct_resp));
+    assert_eq!(
+        app.post(
+            &format!("{ep_path}/cancel"),
+            &json!({"hid": hid, "role": "requester", "signature": sign_act(IntroRole::Requester, IntroAction::Cancel, req_seed)}),
+            &[TOKEN],
+            409
+        )["error"],
+        "Cannot cancel a committed introduction"
+    );
+
+    let after_req = app.post(
+        &format!("{ep_path}/ack"),
+        &json!({"hid": hid, "role": "requester", "signature": sign_act(IntroRole::Requester, IntroAction::Ack, req_seed)}),
+        &[TOKEN],
+        200,
+    );
+    assert_eq!(after_req["req_ciphertext"], hex::encode(&ct_req));
+    assert!(after_req["resp_ciphertext"].is_null());
+
+    let after_both = app.post(
+        &format!("{ep_path}/ack"),
+        &json!({"hid": hid, "role": "responder", "signature": sign_act(IntroRole::Responder, IntroAction::Ack, resp_seed)}),
+        &[TOKEN],
+        200,
+    );
+    assert!(after_both["req_ciphertext"].is_null());
+    assert!(after_both["resp_ciphertext"].is_null());
+}

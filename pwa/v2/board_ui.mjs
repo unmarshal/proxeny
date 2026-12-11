@@ -1,7 +1,6 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
-import { deriveEpochKemKeypair, deriveReadToken } from '../../sdk/v2/crypto.mjs';
+import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
-import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
 import {
   buildNextModeratorRoster,
   ModeratorRosterOp,
@@ -19,10 +18,8 @@ import {
   MAX_SUBJECT_LEN,
   nextOutlineIndex,
   openAndVerifyBoardItem,
-  openAndVerifyPrivateReply,
   projectBoardThreads,
   sealBoardPayload,
-  sealPrivateReply,
 } from './board.mjs';
 import {
   defaultCommunitySettings,
@@ -31,12 +28,12 @@ import {
   projectCommunitySettings,
 } from './community_settings.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
-import { motdDismissalKey } from './guide.mjs';
 import { attachLinkGuard } from './link_guard.mjs';
+import { ReportReason, ReportTargetKind } from './reports.mjs';
+import { buildInlineReportForm, submitAbuseReport } from './reports_ui.mjs';
 import {
   buildBanHandleTagAction,
   buildServerMuteAction,
-  countUnreadPrivateReplies,
   isServerMutedPersona,
   ServerMuteOp,
 } from './unread.mjs';
@@ -102,18 +99,15 @@ function isTypingTarget(target) {
  * Mounts the v1-parity Encrypted Boards UI (`#board-root`):
  * - Threaded outline with keyboard navigation (`j/k/o/h/r/e/n/gg/G/R/?/Esc`)
  * - Link privacy guardrail (tracking-param cleaner + identity-host warnings)
- * - Post-quantum X-Wing Private Replies on posts + "Private replies to your posts"
- * - Strictly separated content actions (Reply, Private reply, Edit, Delete, Hide/Unhide)
- *   vs. person actions (Mute/Unmute on non-self `@handle` author menus)
+ * - Strictly separated content actions (Reply, Edit, Delete, Hide/Unhide)
+ *   vs. person actions (Direct message, Mute/Unmute, Mod on non-self `@handle` author menus)
  */
 export function mountBoardController({
   rootEl,
-  badgeEl = null,
   getContext,
   getCommunitySettings = () => null,
   onToggleMute,
   onDirectMessage = null,
-  onMarkRepliesSeen = null,
   onCommunitySettings = null,
   onOpenMembership = null,
 }) {
@@ -130,13 +124,14 @@ export function mountBoardController({
   let pendingGTimer = null;
   let expandedPosts = new Set();
   let expandedComments = new Set();
-  // Active inline action: { kind: 'reply_post' | 'reply_comment' | 'edit_post' | 'edit_comment' | 'private_reply', postId, targetId? }
+  // Active inline action: { kind: 'reply_post' | 'reply_comment' | 'edit_post' | 'edit_comment', postId, targetId? }
   let activeInline = null;
   // Pending irreversible confirmation: { key, title, does, finalNote, confirmLabel, tone, run }
   let pendingConfirm = null;
+  // Pending abuse report form: { key, targetKind, targetId, targetEpoch, targetAuthorPkHex, targetAuthorClaimSeq, targetAuthorHandle, targetSnippet, targetLabel }
+  let pendingReport = null;
   let openHandleMenuKey = null;
   let epochBatches = [];
-  let privateReplies = [];
   let loadedEpochKey = null;
 
   function resolveEpochBoardKeys(ctx) {
@@ -160,17 +155,6 @@ export function mountBoardController({
     return { kind: 'read-token', token };
   }
 
-  function updateBoardBadge() {
-    if (!badgeEl) return;
-    const ctx = getContext();
-    const { unreadCount } = countUnreadPrivateReplies({
-      privateReplies,
-      seenReplyIds: ctx?.vaultRecord?.seenReplyIds ?? [],
-    });
-    badgeEl.textContent = unreadCount > 0 ? String(unreadCount) : '';
-    badgeEl.hidden = unreadCount === 0;
-  }
-
   async function runBusy(label, fn) {
     busyMessage = label;
     errorMessage = null;
@@ -190,9 +174,7 @@ export function mountBoardController({
     const ctx = getContext();
     if (!ctx?.session || !ctx?.config || !ctx?.boardKeyHex || !ctx?.targetEpoch || !ctx?.vaultRecord) {
       epochBatches = [];
-      privateReplies = [];
       loadedEpochKey = null;
-      updateBoardBadge();
       render();
       return;
     }
@@ -208,16 +190,13 @@ export function mountBoardController({
       const liveEp = BigInt(ctx.targetEpoch);
       const credential = makeReadToken(ctx);
       const epochKeyPairs = resolveEpochBoardKeys(ctx);
-      const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
       const nextBatches = [];
-      const allResponses = [];
       const allSettingsItems = [];
 
       for (const [ep, boardKey] of epochKeyPairs) {
-        const [rawPosts, rawComments, rawResponses] = await Promise.all([
+        const [rawPosts, rawComments] = await Promise.all([
           ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }).catch(() => []),
           ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Comments, credential }).catch(() => []),
-          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Responses, credential }).catch(() => []),
         ]);
 
         const verifiedPosts = [];
@@ -267,64 +246,12 @@ export function mountBoardController({
           postItems: verifiedPosts,
           commentItems: verifiedComments,
         });
-
-        const ownPks = new Set(
-          [ctx.identity?.personaPk0Hex, ctx.identity?.persistentPersonaPk0Hex].filter(Boolean),
-        );
-        const ownPostIds = new Set();
-        const ownAnonPostIds = new Set();
-        for (const p of verifiedPosts) {
-          if (p.op !== BoardOp.CreatePost) continue;
-          if (p.anonEditPkHex) {
-            const derived = deriveAnonEditKeypair({
-              entropy,
-              deploymentId: ctx.config.deploymentId,
-              epoch: ep,
-              objectId: p.objectId,
-            });
-            if (derived.publicKeyHex === p.anonEditPkHex) {
-              ownAnonPostIds.add(p.objectId);
-            }
-          } else if (ownPks.has(p.authorPkHex)) {
-            ownPostIds.add(p.objectId);
-          }
-        }
-        if ((ownPostIds.size > 0 || ownAnonPostIds.size > 0) && rawResponses.length > 0) {
-          const kemKeypair = ownPostIds.size > 0 ? deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep) : null;
-          for (const rawResp of rawResponses) {
-            const targetId = typeof rawResp?.target_hash === 'string' ? rawResp.target_hash.toLowerCase() : '';
-            let recipientSecretKey = null;
-            if (ownAnonPostIds.has(targetId)) {
-              recipientSecretKey = deriveAnonReplyKemKeypair({
-                entropy,
-                deploymentId: ctx.config.deploymentId,
-                epoch: ep,
-                objectId: targetId,
-              }).secretKey;
-            } else if (ownPostIds.has(targetId) && kemKeypair) {
-              recipientSecretKey = kemKeypair.secretKey;
-            } else {
-              continue;
-            }
-            const opened = await openAndVerifyPrivateReply({
-              rawItem: rawResp,
-              recipientSecretKey,
-              deploymentId: ctx.config.deploymentId,
-              epoch: ep,
-              protocolState: ctx.protocolState,
-              resolvedHandles: ctx.resolvedHandles,
-            });
-            if (opened.ok) allResponses.push({ ...opened.reply, epoch: String(ep) });
-          }
-        }
       }
 
       epochBatches = nextBatches;
-      privateReplies = allResponses.sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
       loadedEpochKey = epochKey;
       const projectedSettings = projectCommunitySettings({ items: allSettingsItems, config: ctx.config });
       onCommunitySettings?.(projectedSettings);
-      updateBoardBadge();
     } catch (err) {
       errorMessage = err?.message || String(err);
     } finally {
@@ -395,59 +322,6 @@ export function mountBoardController({
     });
     await fetchBoardData({ force: true });
     return objectId;
-  }
-
-  async function publishPrivateReply({ post, body, attribution = AttributionMode.Handle, guard = null }) {
-    const ctx = getContext();
-    if (!ctx?.session || !ctx?.config || !ctx?.identity || !ctx?.standing?.confirmedClaimSeq) {
-      throw new Error('Board session or verified claim is not ready.');
-    }
-    guard?.assertAllowed?.();
-    const ep = BigInt(ctx.targetEpoch);
-    const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
-    let recipientKemPub;
-    if (post.anonKemPub) {
-      recipientKemPub = decodeBase64(post.anonKemPub);
-    } else {
-      const recipientClaim = post.authorClaimSeq != null
-        ? ctx.protocolState?.claims?.get(BigInt(post.authorClaimSeq))
-        : null;
-      if (!recipientClaim?.kemPubE) {
-        throw new Error('Post author encryption key is unavailable.');
-      }
-      recipientKemPub = decodeBase64(recipientClaim.kemPubE);
-    }
-    const objectId = randomHex32();
-    const isAnonSender = attribution === AttributionMode.Anonymous;
-    const anonSender = isAnonSender
-      ? deriveAnonEditKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId })
-      : null;
-    const ciphertext = await sealPrivateReply({
-      recipientKemPub,
-      deploymentId: ctx.config.deploymentId,
-      epoch: ep,
-      objectId,
-      postObjectId: post.objectId,
-      body,
-      ...(isAnonSender
-        ? { anonSenderSeed: anonSender.seed }
-        : {
-          attribution,
-          senderClaimSeq: ctx.standing.confirmedClaimSeq,
-          personaSeed: ctx.identity.personaSeed0,
-        }),
-    });
-    await ctx.session.postContent(BoardContentKind.Responses, {
-      epoch: ep,
-      claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
-      personaSeed: ctx.identity.personaSeed0,
-      entropy,
-      ciphertext,
-      objectId,
-      targetHash: post.objectId,
-      credential: makeReadToken(ctx),
-    });
-    statusMessage = 'Private reply sent (end-to-end encrypted to the post author).';
   }
 
   function resolveModerationAuth(ctx) {
@@ -707,6 +581,30 @@ export function mountBoardController({
         }));
       }
 
+      menuItems.push(el('button', {
+        type: 'button',
+        role: 'menuitem',
+        className: 'handle-menu-danger',
+        'aria-label': `Report ${label}`,
+        textContent: 'Report member',
+        onClick: ev => {
+          ev.stopPropagation();
+          openHandleMenuKey = null;
+          pendingReport = {
+            key: 'global',
+            targetKind: ReportTargetKind.Member,
+            targetId: pk,
+            targetEpoch: String(ctx.targetEpoch),
+            targetAuthorPkHex: pk,
+            targetAuthorClaimSeq: claimSeq,
+            targetAuthorHandle: item.authorHandle ?? null,
+            targetSnippet: '',
+            targetLabel: label,
+          };
+          render();
+        },
+      }));
+
       wrap.appendChild(el('span', { className: 'handle-menu', role: 'menu' }, menuItems));
     }
     return wrap;
@@ -715,7 +613,6 @@ export function mountBoardController({
   function buildInlineComposer({ mode, post, comment = null, categories, linkPolicy, disabled }) {
     const isPostEdit = mode === 'edit_post';
     const isCommentEdit = mode === 'edit_comment';
-    const isPrivateReply = mode === 'private_reply';
 
     const subjectInput = isPostEdit
       ? el('input', {
@@ -737,31 +634,16 @@ export function mountBoardController({
     const bodyInput = el('textarea', {
       rows: '3',
       maxlength: String(MAX_BODY_LEN),
-      placeholder: isPrivateReply
-        ? `Private reply to ${formatAuthorLabel(post)} (readable only by the post author)…`
-        : (isPostEdit || isCommentEdit ? 'Update text…' : 'Write a reply (plain text, end-to-end encrypted)…'),
+      placeholder: (isPostEdit || isCommentEdit)
+        ? 'Update text…'
+        : 'Write a reply (plain text, end-to-end encrypted)…',
     });
     if (isPostEdit) bodyInput.value = post.body;
     else if (isCommentEdit && comment) bodyInput.value = comment.body;
 
-    const ctxForReply = getContext();
-    const replySettings = getCommunitySettings() ?? defaultCommunitySettings(ctxForReply?.config);
-    const replyAllowAnon = isPrivateReply && replySettings.postingPolicy === PostingPolicy.AllowAnonymous;
-    const replyAttrSelect = replyAllowAnon
-      ? el('select', { id: 'private-reply-attribution', disabled }, [
-        el('option', {
-          value: AttributionMode.Handle,
-          textContent: (ctxForReply?.view?.handle || ctxForReply?.vaultRecord?.handle)
-            ? `@${ctxForReply.view?.handle || ctxForReply.vaultRecord?.handle}`
-            : 'Your handle',
-        }),
-        el('option', { value: AttributionMode.Anonymous, textContent: 'No handle (anonymous)' }),
-      ])
-      : null;
-
     const submitLabel = isPostEdit
       ? 'Save post edit'
-      : (isCommentEdit ? 'Save reply edit' : (isPrivateReply ? 'Send private reply' : 'Post reply'));
+      : (isCommentEdit ? 'Save reply edit' : 'Post reply');
 
     const actionsRow = el('div', { className: 'actions' }, [
       el('button', {
@@ -770,16 +652,9 @@ export function mountBoardController({
         disabled,
         textContent: submitLabel,
         onClick: () => void runBusy(
-          isPrivateReply ? 'Encrypting private reply (X-Wing) & proving membership…' : 'Generating membership proof & encrypting…',
+          'Generating membership proof & encrypting…',
           async () => {
-            if (isPrivateReply) {
-              await publishPrivateReply({
-                post,
-                body: bodyInput.value,
-                attribution: replyAttrSelect ? replyAttrSelect.value : AttributionMode.Handle,
-                guard,
-              });
-            } else if (isPostEdit) {
+            if (isPostEdit) {
               await publishBoardOp({
                 kind: BoardContentKind.Board,
                 op: BoardOp.EditPost,
@@ -833,7 +708,6 @@ export function mountBoardController({
 
     const container = el('div', { className: 'inline-composer stack' }, [
       isPostEdit ? el('div', { className: 'compose-grid' }, [subjectInput, categorySelect]) : null,
-      replyAttrSelect ? el('label', {}, ['Reply as', replyAttrSelect]) : null,
       bodyInput,
       actionsRow,
     ]);
@@ -842,14 +716,14 @@ export function mountBoardController({
       container,
       fields: [subjectInput, bodyInput],
       policy: linkPolicy,
-      surface: isPrivateReply ? LinkSurface.Message : LinkSurface.Board,
+      surface: LinkSurface.Board,
       insertBefore: actionsRow,
     });
 
     return container;
   }
 
-  function buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, ctx }) {
+  function buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, writeDisabled, ctx }) {
     const itemCursorKey = `comment:${comment.objectId}`;
     const isCursor = cursorKey === itemCursorKey;
     const depthClass = `depth-${Math.max(0, Math.min(6, Number(comment.depth) || 0))}`;
@@ -945,7 +819,7 @@ export function mountBoardController({
       if (!isArchivedTerm) {
         footerActions.push(el('button', {
           type: 'button',
-          disabled,
+          disabled: writeDisabled,
           textContent: 'Reply',
           onClick: () => {
             activeInline = { kind: 'reply_comment', postId: post.objectId, targetId: comment.objectId };
@@ -957,7 +831,7 @@ export function mountBoardController({
         footerActions.push(
           el('button', {
             type: 'button',
-            disabled,
+            disabled: writeDisabled,
             textContent: 'Edit',
             onClick: () => {
               activeInline = { kind: 'edit_comment', postId: post.objectId, targetId: comment.objectId };
@@ -966,7 +840,7 @@ export function mountBoardController({
           }),
           el('button', {
             type: 'button',
-            disabled,
+            disabled: writeDisabled,
             textContent: 'Delete',
             onClick: () => {
               pendingConfirm = {
@@ -989,6 +863,29 @@ export function mountBoardController({
             },
           }),
         );
+      }
+      if (!isOwn && !isArchivedTerm) {
+        footerActions.push(el('button', {
+          type: 'button',
+          disabled: writeDisabled,
+          textContent: 'Report',
+          onClick: () => {
+            pendingReport = pendingReport?.key === `comment:${comment.objectId}`
+              ? null
+              : {
+                key: `comment:${comment.objectId}`,
+                targetKind: ReportTargetKind.Comment,
+                targetId: comment.objectId,
+                targetEpoch: String(post.epoch ?? ctx.targetEpoch),
+                targetAuthorPkHex: comment.authorPkHex ?? null,
+                targetAuthorClaimSeq: comment.authorClaimSeq ?? null,
+                targetAuthorHandle: comment.authorHandle ?? null,
+                targetSnippet: comment.body.slice(0, 200),
+                targetLabel: `reply by ${formatAuthorLabel(comment)}`,
+              };
+            render();
+          },
+        }));
       }
       if (isModerator && !isArchivedTerm) {
         footerActions.push(el('button', {
@@ -1022,6 +919,23 @@ export function mountBoardController({
           onCancel: () => { pendingConfirm = null; render(); },
         }));
       }
+      if (pendingReport?.key === `comment:${comment.objectId}`) {
+        const rep = pendingReport;
+        itemEl.appendChild(buildInlineReportForm({
+          targetLabel: rep.targetLabel,
+          defaultReason: ReportReason.Harassment,
+          allowAnonymous: true,
+          disabled: writeDisabled,
+          onCancel: () => { pendingReport = null; render(); },
+          onSubmit: async ({ reason, note, anonymous }) => {
+            await runBusy('Encrypting abuse report to moderators…', async () => {
+              await submitAbuseReport({ ctx, ...rep, reason, note, anonymous });
+              pendingReport = null;
+              statusMessage = 'Encrypted abuse report sent to community moderators.';
+            });
+          },
+        }));
+      }
 
       if (isReplying || isEditing) {
         itemEl.appendChild(buildInlineComposer({
@@ -1037,7 +951,7 @@ export function mountBoardController({
     return itemEl;
   }
 
-  function buildPostNode({ post, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, ctx }) {
+  function buildPostNode({ post, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, writeDisabled, ctx }) {
     const itemCursorKey = `post:${post.objectId}`;
     const isCursor = cursorKey === itemCursorKey;
 
@@ -1099,7 +1013,6 @@ export function mountBoardController({
     const isArchivedTerm = Boolean(post.isArchivedTerm);
     const isReplying = activeInline?.kind === 'reply_post' && activeInline.postId === post.objectId;
     const isEditing = activeInline?.kind === 'edit_post' && activeInline.postId === post.objectId;
-    const isPrivateReplying = activeInline?.kind === 'private_reply' && activeInline.postId === post.objectId;
 
     const article = el('article', {
       className: `board-item${isExpanded ? ' is-expanded' : ''}${isCursor ? ' is-cursor' : ''}`,
@@ -1146,21 +1059,10 @@ export function mountBoardController({
       if (!isArchivedTerm) {
         footerActions.push(el('button', {
           type: 'button',
-          disabled,
+          disabled: writeDisabled,
           textContent: 'Reply',
           onClick: () => {
             activeInline = { kind: 'reply_post', postId: post.objectId };
-            render();
-          },
-        }));
-      }
-      if (!isOwn && !isArchivedTerm) {
-        footerActions.push(el('button', {
-          type: 'button',
-          disabled,
-          textContent: 'Private reply',
-          onClick: () => {
-            activeInline = { kind: 'private_reply', postId: post.objectId };
             render();
           },
         }));
@@ -1169,7 +1071,7 @@ export function mountBoardController({
         footerActions.push(
           el('button', {
             type: 'button',
-            disabled,
+            disabled: writeDisabled,
             textContent: 'Edit',
             onClick: () => {
               activeInline = { kind: 'edit_post', postId: post.objectId };
@@ -1178,7 +1080,7 @@ export function mountBoardController({
           }),
           el('button', {
             type: 'button',
-            disabled,
+            disabled: writeDisabled,
             textContent: 'Delete',
             onClick: () => {
               pendingConfirm = {
@@ -1201,6 +1103,29 @@ export function mountBoardController({
             },
           }),
         );
+      }
+      if (!isOwn && !isArchivedTerm) {
+        footerActions.push(el('button', {
+          type: 'button',
+          disabled: writeDisabled,
+          textContent: 'Report',
+          onClick: () => {
+            pendingReport = pendingReport?.key === `post:${post.objectId}`
+              ? null
+              : {
+                key: `post:${post.objectId}`,
+                targetKind: ReportTargetKind.Post,
+                targetId: post.objectId,
+                targetEpoch: String(post.epoch ?? ctx.targetEpoch),
+                targetAuthorPkHex: post.authorPkHex ?? null,
+                targetAuthorClaimSeq: post.authorClaimSeq ?? null,
+                targetAuthorHandle: post.authorHandle ?? null,
+                targetSnippet: `${post.subject}: ${post.body}`.slice(0, 200),
+                targetLabel: `post “${post.subject}”`,
+              };
+            render();
+          },
+        }));
       }
       if (isModerator && !isArchivedTerm) {
         footerActions.push(el('button', {
@@ -1234,10 +1159,27 @@ export function mountBoardController({
           onCancel: () => { pendingConfirm = null; render(); },
         }));
       }
+      if (pendingReport?.key === `post:${post.objectId}`) {
+        const rep = pendingReport;
+        article.appendChild(buildInlineReportForm({
+          targetLabel: rep.targetLabel,
+          defaultReason: ReportReason.Harassment,
+          allowAnonymous: true,
+          disabled: writeDisabled,
+          onCancel: () => { pendingReport = null; render(); },
+          onSubmit: async ({ reason, note, anonymous }) => {
+            await runBusy('Encrypting abuse report to moderators…', async () => {
+              await submitAbuseReport({ ctx, ...rep, reason, note, anonymous });
+              pendingReport = null;
+              statusMessage = 'Encrypted abuse report sent to community moderators.';
+            });
+          },
+        }));
+      }
 
-      if (isReplying || isEditing || isPrivateReplying) {
+      if (isReplying || isEditing) {
         article.appendChild(buildInlineComposer({
-          mode: isEditing ? 'edit_post' : (isPrivateReplying ? 'private_reply' : 'reply_post'),
+          mode: isEditing ? 'edit_post' : 'reply_post',
           post,
           categories,
           linkPolicy,
@@ -1247,7 +1189,7 @@ export function mountBoardController({
 
       if (post.comments.length > 0) {
         article.appendChild(el('div', { className: 'thread-rail' }, post.comments.map(comment => (
-          buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, ctx })
+          buildCommentNode({ post, comment, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, writeDisabled, ctx })
         ))));
       }
     }
@@ -1425,6 +1367,9 @@ export function mountBoardController({
       : ['General'];
     const linkPolicy = ctx.config.links === LinkPolicy.Disallow ? LinkPolicy.Disallow : LinkPolicy.Plain;
     const viewerPkHex = ctx.identity?.personaPk0Hex ?? '';
+    const viewerServerMuted = isServerMutedPersona({ protocolState: ctx.protocolState, personaPkHex: viewerPkHex });
+    const writeDisabled = disabled || viewerServerMuted;
+    if (viewerServerMuted && showComposer) showComposer = false;
     const isModerator = Boolean(ctx.admin?.isAdmin || ctx.moderator?.isActive);
     const mutedSet = new Set(ctx.vaultRecord?.mutedPks ?? []);
     const threads = epochBatches
@@ -1439,7 +1384,6 @@ export function mountBoardController({
         isArchivedTerm: batch.isArchivedTerm,
       })))
       .sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
-    const postSubjectById = new Map(threads.map(t => [t.objectId, t.subject]));
 
     const children = [
       el('div', { className: 'view-head' }, [
@@ -1452,7 +1396,7 @@ export function mountBoardController({
             id: 'btn-new-post',
             type: 'button',
             'aria-expanded': showComposer ? 'true' : 'false',
-            disabled,
+            disabled: writeDisabled,
             textContent: showComposer ? 'Close composer' : '+ New post',
             onClick: () => {
               showComposer = !showComposer;
@@ -1489,7 +1433,7 @@ export function mountBoardController({
     const viewerHandle = ctx.view?.handle || ctx.vaultRecord?.handle || null;
     const hasHandle = Boolean(viewerHandle);
     const canPublishPosts = allowAnon || hasHandle;
-    const maxTabNum = ctx.config.features?.jobs ? '6' : (ctx.admin?.isAdmin ? '5' : '4');
+    const maxTabNum = String(4 + (ctx.config.features?.jobs ? 1 : 0) + (ctx.admin?.isAdmin ? 1 : 0));
 
     if (showShortcuts) {
       children.push(el('div', { className: 'shortcuts-drawer', role: 'note' }, [
@@ -1504,39 +1448,6 @@ export function mountBoardController({
         el('code', { textContent: '1' }), '–', el('code', { textContent: maxTabNum }), ' tabs · ',
         el('code', { textContent: 'Esc' }), ' close',
       ]));
-    }
-
-    // Dismissible community notice (MOTD) from live encrypted settings or config.motd
-    const motdText = typeof effectiveSettings.motd === 'string' ? effectiveSettings.motd.trim() : '';
-    if (motdText) {
-      let dismissed = false;
-      let dismissKey = null;
-      try {
-        dismissKey = motdDismissalKey(ctx.config.deploymentId, motdText);
-        dismissed = localStorage.getItem(dismissKey) === '1';
-      } catch {
-        dismissed = false;
-      }
-      if (!dismissed) {
-        children.push(el('aside', { id: 'board-motd', className: 'motd-banner', 'aria-label': 'Community notice' }, [
-          el('div', { className: 'motd-head' }, [
-            el('span', { className: 'eyebrow', textContent: 'Notice' }),
-            el('button', {
-              id: 'board-motd-dismiss',
-              type: 'button',
-              className: 'ghost compact',
-              textContent: 'Dismiss',
-              onClick: () => {
-                if (dismissKey) {
-                  try { localStorage.setItem(dismissKey, '1'); } catch { /* Ignore unavailable localStorage. */ }
-                }
-                render();
-              },
-            }),
-          ]),
-          el('p', { id: 'board-motd-body', className: 'motd-body', textContent: motdText }),
-        ]));
-      }
     }
 
     // Handle onboarding nudge when viewer has not claimed a @handle yet
@@ -1570,7 +1481,32 @@ export function mountBoardController({
         onCancel: () => { pendingConfirm = null; render(); },
       }));
     }
+    if (pendingReport?.key === 'global') {
+      const rep = pendingReport;
+      children.push(buildInlineReportForm({
+        targetLabel: rep.targetLabel,
+        defaultReason: ReportReason.Harassment,
+        allowAnonymous: true,
+        disabled: writeDisabled,
+        onCancel: () => { pendingReport = null; render(); },
+        onSubmit: async ({ reason, note, anonymous }) => {
+          await runBusy('Encrypting abuse report to moderators…', async () => {
+            await submitAbuseReport({ ctx, ...rep, reason, note, anonymous });
+            pendingReport = null;
+            statusMessage = 'Encrypted abuse report sent to community moderators.';
+          });
+        },
+      }));
+    }
 
+    if (viewerServerMuted) {
+      children.push(el('p', {
+        id: 'board-server-muted-banner',
+        className: 'notice error',
+        role: 'status',
+        textContent: 'Your handle is muted by moderation. You can read posts, but posting and replying are disabled until unmuted.',
+      }));
+    }
     if (statusMessage) {
       children.push(el('p', { className: 'notice', role: 'status', textContent: statusMessage }));
     }
@@ -1702,7 +1638,7 @@ export function mountBoardController({
 
     // Board outline frame
     const outlineChildren = threads.length > 0
-      ? threads.map(post => buildPostNode({ post, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, ctx }))
+      ? threads.map(post => buildPostNode({ post, viewerPkHex, isModerator, mutedSet, categories, linkPolicy, disabled, writeDisabled, ctx }))
       : [el('p', {
         className: 'hint',
         textContent: loading
@@ -1716,50 +1652,6 @@ export function mountBoardController({
         el('span', { className: 'eyebrow', textContent: 'Category · Author' }),
       ]),
       el('div', { className: 'board-outline' }, outlineChildren),
-    ]));
-
-    // Private replies to your posts (v1 parity card with unread indicator)
-    const { unreadCount: unreadRepliesCount, unreadIds: unreadReplyIds } = countUnreadPrivateReplies({
-      privateReplies,
-      seenReplyIds: ctx.vaultRecord?.seenReplyIds ?? [],
-    });
-    updateBoardBadge();
-
-    const responseNodes = privateReplies.length > 0
-      ? privateReplies.map(reply => el('div', { className: 'feed-item' }, [
-        el('h3', {
-          textContent: `${unreadReplyIds.has(reply.objectId) ? '● ' : ''}Re: ${postSubjectById.get(reply.postObjectId) ?? 'Your post'}`,
-        }),
-        el('p', { className: 'outline-body outline-body-compact', textContent: reply.body }),
-        el('div', { className: 'outline-footer outline-footer-tight' }, [
-          el('span', { className: 'outline-meta' }, [
-            'From ',
-            buildAuthorControl({ item: reply, viewerPkHex, mutedSet, ctx }),
-            ` · ${formatTimestamp(reply.createdAt)}`,
-          ]),
-        ]),
-      ]))
-      : [el('p', { className: 'hint', textContent: 'No private replies yet.' })];
-
-    children.push(el('section', { className: 'card' }, [
-      el('div', { className: 'panel-head' }, [
-        el('h3', { textContent: 'Private replies to your posts' }),
-        unreadRepliesCount > 0 && onMarkRepliesSeen
-          ? el('button', {
-            id: 'btn-mark-replies-read',
-            type: 'button',
-            className: 'ghost compact',
-            textContent: `Mark ${unreadRepliesCount} read`,
-            onClick: () => void onMarkRepliesSeen([...unreadReplyIds]).then(() => {
-              updateBoardBadge();
-              render();
-            }),
-          })
-          : el('span', { className: 'eyebrow', textContent: 'Readable by you alone' }),
-      ]),
-      el('div', { className: 'panel-body' }, [
-        el('div', { className: 'feed' }, responseNodes),
-      ]),
     ]));
 
     rootEl.replaceChildren(...children);
@@ -1790,10 +1682,9 @@ export function mountBoardController({
       clearTimeout(pendingGTimer);
       active = false;
       pendingConfirm = null;
+      pendingReport = null;
       epochBatches = [];
-      privateReplies = [];
       loadedEpochKey = null;
-      updateBoardBadge();
       if (rootEl) {
         rootEl.hidden = true;
         rootEl.replaceChildren();

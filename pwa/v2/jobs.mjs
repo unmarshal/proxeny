@@ -732,7 +732,7 @@ export function projectJobListings({ items = [], mutedPks = new Set() } = {}) {
   }
 
   return [...byId.values()]
-    .filter(listing => !listing.deleted && !listing.modHidden && !listing.muted)
+    .filter(listing => !listing.deleted && !listing.muted)
     .sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
 }
 
@@ -748,6 +748,10 @@ export function filterJobCards(listings, {
   return (listings ?? []).filter(listing => {
     const job = listing?.job;
     if (!job || job.kind !== kind) return false;
+    if (listing.modHidden) {
+      // Do not leak hidden listing metadata or body text via filter/search probing.
+      return !track && !experience && !workType && tokens.length === 0;
+    }
     if (visibility === JobVisibility.ActiveOnly && !isJobActive(job)) return false;
     if (track && job.track !== track) return false;
     if (experience && job.experience !== experience) return false;

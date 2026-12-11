@@ -28,6 +28,7 @@ mod enrollment;
 mod error;
 mod evidence;
 mod gate;
+pub mod intros;
 mod log;
 mod mutations;
 mod pages;

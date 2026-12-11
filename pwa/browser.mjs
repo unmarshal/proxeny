@@ -15,7 +15,7 @@ import {
 import { mountAdminController } from './v2/admin_ui.mjs';
 import { mountBoardController } from './v2/board_ui.mjs';
 import { defaultCommunitySettings } from './v2/community_settings.mjs';
-import { parseGuideBlocks, renderGuideBlocks } from './v2/guide.mjs';
+import { motdDismissalKey, parseGuideBlocks, renderGuideBlocks } from './v2/guide.mjs';
 import { mountJobsController } from './v2/jobs_ui.mjs';
 import { mountMessagesController } from './v2/messages_ui.mjs';
 import { formatNavHash, HistoryAction, NavRouteKind, parseNavHash, resolvePermittedTab } from './v2/navigation.mjs';
@@ -122,6 +122,12 @@ function renderV2Posture(posture) {
     ? StatusTone.Alarm
     : (view.tone === 'standing' ? StatusTone.Standing : StatusTone.Neutral);
   badge(view.badgeText, tone);
+  const postureNoteEl = byId('telemetry-posture-note');
+  if (postureNoteEl) {
+    postureNoteEl.textContent = view.telemetryNote || '';
+    postureNoteEl.title = view.telemetryNoteTitle || '';
+    postureNoteEl.hidden = !view.telemetryNote;
+  }
   message(view.bannerText || '', view.isError);
   const handoff = byId('tab-handoff-actions');
   if (handoff) handoff.hidden = !view.showTakeOver;
@@ -335,7 +341,60 @@ async function initialize({ bundledWasmBindings = null } = {}) {
   const memberGuideDialog = byId('member-guide-dialog');
   const memberGuideTitleEl = byId('member-guide-dialog-title');
   const memberGuideBody = byId('member-guide-dialog-body');
+  const globalMotdEl = byId('global-motd');
   let tabStorageKey = null;
+
+  function renderGlobalMotd({ canShowTabs, effectiveSettings }) {
+    if (!globalMotdEl) return;
+    const motdText = canShowTabs && typeof effectiveSettings?.motd === 'string'
+      ? effectiveSettings.motd.trim()
+      : '';
+    const deploymentId = v2Runtime?.config?.deploymentId ?? '';
+    if (!motdText || !deploymentId) {
+      globalMotdEl.hidden = true;
+      globalMotdEl.replaceChildren();
+      return;
+    }
+    let dismissKey = null;
+    let dismissed = false;
+    try {
+      dismissKey = motdDismissalKey(deploymentId, motdText);
+      dismissed = localStorage.getItem(dismissKey) === '1';
+    } catch {
+      dismissed = false;
+    }
+    if (dismissed) {
+      globalMotdEl.hidden = true;
+      globalMotdEl.replaceChildren();
+      return;
+    }
+    const head = document.createElement('div');
+    head.className = 'motd-head';
+    const eyebrow = document.createElement('span');
+    eyebrow.className = 'eyebrow';
+    eyebrow.textContent = 'Notice';
+    const dismissBtn = document.createElement('button');
+    dismissBtn.id = 'board-motd-dismiss';
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'ghost compact';
+    dismissBtn.textContent = 'Dismiss';
+    dismissBtn.addEventListener('click', () => {
+      if (dismissKey) {
+        try { localStorage.setItem(dismissKey, '1'); } catch { /* Ignore unavailable localStorage. */ }
+      }
+      globalMotdEl.hidden = true;
+      globalMotdEl.replaceChildren();
+    });
+    head.append(eyebrow, dismissBtn);
+
+    const body = document.createElement('p');
+    body.id = 'board-motd-body';
+    body.className = 'motd-body';
+    body.textContent = motdText;
+
+    globalMotdEl.replaceChildren(head, body);
+    globalMotdEl.hidden = false;
+  }
 
   try { void navigator.storage?.persist?.().catch(() => {}); } catch { /* Ignore unavailable Storage API. */ }
 
@@ -343,9 +402,9 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     board: byId('tab-board'),
     messages: byId('tab-messages'),
     polls: byId('tab-polls'),
+    jobs: byId('tab-jobs'),
     membership: byId('tab-membership'),
     admin: byId('tab-admin'),
-    jobs: byId('tab-jobs'),
   };
 
   let qrScanCallback = null;
@@ -472,6 +531,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       settingsLoadedOnUnlock = false;
     }
     const effectiveSettings = getEffectiveCommunitySettings();
+    renderGlobalMotd({ canShowTabs, effectiveSettings });
     const guideText = effectiveSettings?.guideBody ?? '';
     const guideTitle = effectiveSettings?.guideTitle || 'Community guide';
     const hasGuide = canShowTabs && Boolean(guideText.trim());
@@ -489,12 +549,18 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       }
     }
     if (memberTabsEl) memberTabsEl.hidden = !canShowTabs;
-    if (tabButtons.admin) tabButtons.admin.hidden = !(canShowTabs && isAdmin);
     if (tabButtons.jobs) tabButtons.jobs.hidden = !(canShowTabs && jobsEnabled);
+    if (tabButtons.admin) tabButtons.admin.hidden = !(canShowTabs && isAdmin);
     if (activeMemberTab === 'admin' && !isAdmin) activeMemberTab = 'board';
     if (activeMemberTab === 'jobs' && !jobsEnabled) activeMemberTab = 'board';
+    let visibleTabNum = 0;
     for (const [key, btn] of Object.entries(tabButtons)) {
       if (!btn) continue;
+      if (!btn.hidden) {
+        visibleTabNum += 1;
+        const numEl = btn.querySelector('.nav-num');
+        if (numEl) numEl.textContent = String(visibleTabNum);
+      }
       const selected = canShowTabs && activeMemberTab === key;
       btn.setAttribute('aria-selected', selected ? 'true' : 'false');
       btn.tabIndex = selected ? 0 : -1;
@@ -545,6 +611,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       messages.refresh();
     },
     onMarkDmsSeen: dmIds => onboarding.markDmsSeen(dmIds),
+    onSaveRevealedContact: (hid, entry) => onboarding.saveRevealedContact(hid, entry),
     onSelectPeer: peerPkHex => {
       activeMessagePeerPk = peerPkHex ?? null;
       updateBrowserHistory({ tab: 'messages', peerPk: activeMessagePeerPk, historyAction: HistoryAction.Push });
@@ -553,7 +620,6 @@ async function initialize({ bundledWasmBindings = null } = {}) {
 
   board = mountBoardController({
     rootEl: boardRoot,
-    badgeEl: byId('badge-board'),
     getContext: () => onboarding.getContext(),
     getCommunitySettings: getEffectiveCommunitySettings,
     onToggleMute: async (pkHex, shouldMute) => {
@@ -563,7 +629,6 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     onDirectMessage: peerPkHex => {
       navigateTo('messages', { peerPk: peerPkHex, historyAction: HistoryAction.Push, focusComposer: true });
     },
-    onMarkRepliesSeen: replyIds => onboarding.markRepliesSeen(replyIds),
     onCommunitySettings: nextSettings => {
       communitySettings = nextSettings;
       const ctx = onboarding.getContext();
@@ -616,7 +681,7 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     onMarkJobsRepliesSeen: replyIds => onboarding.markJobsRepliesSeen(replyIds),
   });
 
-  const tabOrder = ['board', 'messages', 'polls', 'membership', 'admin', 'jobs'];
+  const tabOrder = ['board', 'messages', 'polls', 'jobs', 'membership', 'admin'];
   for (const [key, btn] of Object.entries(tabButtons)) {
     btn?.addEventListener('click', () => {
       navigateTo(key, { historyAction: HistoryAction.Push });
@@ -660,10 +725,11 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     const canShowTabs = ctx?.view?.step === OnboardingStep.EnrolledReady && Boolean(ctx?.view?.boardKeyHex);
     if (!canShowTabs) return;
     if (/^[1-6]$/u.test(ev.key)) {
-      if (ev.key === '5' && !ctx.admin?.isAdmin) return;
-      if (ev.key === '6' && !v2Runtime?.config?.features?.jobs) return;
+      const visibleKeys = tabOrder.filter(k => tabButtons[k] && !tabButtons[k].hidden);
+      const targetTab = visibleKeys[Number(ev.key) - 1];
+      if (!targetTab) return;
       ev.preventDefault();
-      navigateTo(tabOrder[Number(ev.key) - 1], { historyAction: HistoryAction.Push });
+      navigateTo(targetTab, { historyAction: HistoryAction.Push });
     }
   });
 

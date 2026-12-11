@@ -1,0 +1,671 @@
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import {
+  deriveAdminKemKeypair,
+  deriveEpochKemKeypair,
+  deriveReadToken,
+} from '../../sdk/v2/crypto.mjs';
+import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
+import {
+  collectStewardRecipients,
+  deriveReportsTargetHash,
+  EvidenceVerification,
+  MAX_REPORT_NOTE_LEN,
+  openAndVerifyReportItem,
+  projectAbuseReports,
+  ReportAttribution,
+  ReportReason,
+  reportReasonLabel,
+  ReportResolution,
+  ReportTargetKind,
+  reportTargetKindLabel,
+  sealAbuseReport,
+  sealReportResolution,
+} from './reports.mjs';
+import {
+  buildBanHandleTagAction,
+  buildServerMuteAction,
+  isServerMutedPersona,
+  ServerMuteOp,
+} from './unread.mjs';
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, val] of Object.entries(attrs)) {
+    if (val === undefined || val === null || val === false) continue;
+    if (key === 'className') node.className = val;
+    else if (key === 'textContent') node.textContent = val;
+    else if (key === 'hidden') node.hidden = Boolean(val);
+    else if (key === 'disabled') node.disabled = Boolean(val);
+    else if (key === 'checked') node.checked = Boolean(val);
+    else if (key.startsWith('on') && typeof val === 'function') {
+      node.addEventListener(key.slice(2).toLowerCase(), val);
+    } else {
+      node.setAttribute(key, String(val));
+    }
+  }
+  for (const child of Array.isArray(children) ? children : [children]) {
+    if (child == null) continue;
+    node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function randomHex32() {
+  const out = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(out);
+  return bytesToHex(out);
+}
+
+function formatTimestamp(unixSecs) {
+  if (!Number.isFinite(unixSecs) || unixSecs <= 0) return '';
+  try {
+    return new Date(unixSecs * 1000).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+function makeReadToken(ctx) {
+  const token = deriveReadToken(hexToBytes(ctx.boardKeyHex), ctx.config.deploymentId, BigInt(ctx.targetEpoch));
+  return { kind: 'read-token', token };
+}
+
+/**
+ * Encrypts and submits an abuse report to all community Admins and active Moderators via `content/responses`.
+ */
+export async function submitAbuseReport({
+  ctx,
+  targetKind,
+  targetId,
+  targetEpoch = null,
+  targetAuthorPkHex = null,
+  targetAuthorClaimSeq = null,
+  targetAuthorHandle = null,
+  targetSnippet = '',
+  reason,
+  note = '',
+  contactEvidence = null,
+  anonymous = false,
+}) {
+  if (!ctx?.session || !ctx?.config || !ctx?.identity || !ctx?.standing?.confirmedClaimSeq || !ctx?.vaultRecord) {
+    throw new Error('Membership session is not ready to submit a report.');
+  }
+  const ep = BigInt(ctx.targetEpoch);
+  const recipients = collectStewardRecipients({
+    protocolState: ctx.protocolState,
+    targetEpoch: ep,
+  });
+  if (recipients.length === 0) {
+    throw new Error('No administrator or moderator encryption keys are available to receive this report.');
+  }
+  const objectId = randomHex32();
+  const targetHash = deriveReportsTargetHash(ctx.config.deploymentId, ep);
+  const ciphertext = await sealAbuseReport({
+    recipients,
+    deploymentId: ctx.config.deploymentId,
+    epoch: ep,
+    objectId,
+    targetKind,
+    targetId,
+    targetEpoch: targetEpoch ?? ep,
+    targetAuthorPkHex,
+    targetAuthorClaimSeq,
+    targetAuthorHandle,
+    targetSnippet,
+    reason,
+    note,
+    contactEvidence,
+    reporterAttribution: anonymous ? ReportAttribution.Anonymous : ReportAttribution.Handle,
+    reporterClaimSeq: ctx.standing.confirmedClaimSeq,
+    reporterSeed: ctx.identity.personaSeed0,
+  });
+  await ctx.session.postContent('responses', {
+    epoch: ep,
+    claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
+    personaSeed: ctx.identity.personaSeed0,
+    entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+    ciphertext,
+    objectId,
+    targetHash,
+    credential: makeReadToken(ctx),
+  });
+  return { objectId };
+}
+
+/**
+ * Reusable inline Report Abuse form embedded inside Messages, Boards, Polls, and Roles.
+ */
+export function buildInlineReportForm({
+  targetLabel,
+  defaultReason = ReportReason.Harassment,
+  allowAnonymous = true,
+  hasSignedEvidence = false,
+  disabled = false,
+  onSubmit,
+  onCancel,
+}) {
+  const reasonOptions = [
+    ...(defaultReason === ReportReason.FakeContact ? [ReportReason.FakeContact] : []),
+    ReportReason.Harassment,
+    ReportReason.Spam,
+    ReportReason.Doxxing,
+    ReportReason.Policy,
+    ...(defaultReason !== ReportReason.FakeContact ? [ReportReason.FakeContact] : []),
+    ReportReason.Other,
+  ];
+  const reasonSelect = el('select', { id: 'report-reason-select', disabled }, reasonOptions.map(r => {
+    const opt = el('option', { value: r, textContent: reportReasonLabel(r) });
+    if (r === defaultReason) opt.selected = true;
+    return opt;
+  }));
+  const noteInput = el('textarea', {
+    id: 'report-note-input',
+    rows: '2',
+    maxlength: String(MAX_REPORT_NOTE_LEN),
+    disabled,
+    placeholder: hasSignedEvidence
+      ? 'Optional context (the peer’s signed contact details will be attached automatically for cryptographic verification)…'
+      : 'Optional context for community moderators (end-to-end encrypted)…',
+  });
+  const anonCheck = allowAnonymous
+    ? el('input', { id: 'report-anon-checkbox', type: 'checkbox', disabled })
+    : null;
+
+  return el('div', { className: 'confirm-card stack', id: 'inline-report-form', role: 'region', 'aria-label': 'Report abuse' }, [
+    el('strong', { textContent: `Report ${targetLabel}` }),
+    hasSignedEvidence
+      ? el('p', {
+        className: 'hint',
+        textContent: 'Includes the peer’s Ed25519-signed contact packet so moderators can cryptographically verify what they sent. Encrypted end-to-end to Admins & active Moderators.',
+      })
+      : el('p', {
+        className: 'hint',
+        textContent: 'Encrypted end-to-end with post-quantum X-Wing so only community Admins and active Moderators can read it.',
+      }),
+    el('label', {}, ['Reason', reasonSelect]),
+    el('label', {}, ['Details (optional)', noteInput]),
+    anonCheck
+      ? el('label', { className: 'onboarding-check' }, [
+        anonCheck,
+        el('span', { textContent: 'Submit anonymously (hide my @handle from moderators)' }),
+      ])
+      : null,
+    el('div', { className: 'actions' }, [
+      el('button', {
+        id: 'btn-submit-report',
+        type: 'button',
+        className: 'danger compact',
+        disabled,
+        textContent: 'Send encrypted report',
+        onClick: () => void onSubmit({
+          reason: reasonSelect.value,
+          note: noteInput.value,
+          anonymous: Boolean(anonCheck?.checked),
+        }),
+      }),
+      el('button', {
+        id: 'btn-cancel-report',
+        type: 'button',
+        className: 'ghost compact',
+        disabled,
+        textContent: 'Cancel',
+        onClick: () => onCancel?.(),
+      }),
+    ]),
+  ]);
+}
+
+function resolveStewardAuth(ctx) {
+  if (ctx?.admin?.isAdmin && ctx.admin.actor) {
+    return {
+      kind: 'admin',
+      modOpts: { admin: ctx.admin.actor },
+      resolverKind: 'admin',
+      resolverAdminIndex: ctx.admin.index,
+      resolverSeed: ctx.admin.actor.ed25519,
+      actorEd25519Seed: ctx.admin.actor.ed25519,
+    };
+  }
+  if (ctx?.moderator?.isActive && ctx.moderator.actor) {
+    return {
+      kind: 'moderator',
+      modOpts: { moderator: ctx.moderator.actor },
+      resolverKind: 'moderator',
+      resolverAdminIndex: null,
+      resolverSeed: ctx.moderator.actor.ed25519,
+      actorEd25519Seed: ctx.moderator.actor.ed25519,
+    };
+  }
+  return null;
+}
+
+function resolveTargetClaim(protocolState, report) {
+  if (!(protocolState?.claims instanceof Map)) return null;
+  if (report.targetAuthorClaimSeq != null) {
+    const direct = protocolState.claims.get(BigInt(report.targetAuthorClaimSeq));
+    if (direct) return { seq: String(report.targetAuthorClaimSeq), claim: direct };
+  }
+  if (!report.targetAuthorPkHex) return null;
+  const targetPk = report.targetAuthorPkHex.toLowerCase();
+  let best = null;
+  for (const [seq, claim] of protocolState.claims.entries()) {
+    if (typeof claim?.pk === 'string' && claim.pk.toLowerCase() === targetPk) {
+      if (!best || BigInt(seq) > BigInt(best.seq)) {
+        best = { seq: String(seq), claim };
+      }
+    }
+  }
+  return best;
+}
+
+function mapReportTargetToHideKind(targetKind) {
+  switch (targetKind) {
+    case ReportTargetKind.Post:
+    case ReportTargetKind.Listing:
+      return 'Post';
+    case ReportTargetKind.Comment:
+      return 'Comment';
+    case ReportTargetKind.Poll:
+      return 'Poll';
+    default:
+      return null;
+  }
+}
+
+/**
+ * Reusable Abuse Reports Triage Queue mounted inside `Administration` (for Admins)
+ * and `Membership` (for non-Admin active Moderators).
+ */
+export function createReportsQueueController({ getContext, onChange = () => {}, onModerationApplied = async () => {} }) {
+  let loading = false;
+  let busyMessage = null;
+  let statusMessage = null;
+  let errorMessage = null;
+  let verifiedItems = [];
+  let loadedKey = null;
+  let pendingConfirm = null;
+
+  async function runBusy(label, fn) {
+    busyMessage = label;
+    errorMessage = null;
+    statusMessage = null;
+    onChange();
+    try {
+      await fn();
+    } catch (err) {
+      errorMessage = err?.message || String(err);
+    } finally {
+      busyMessage = null;
+      onChange();
+    }
+  }
+
+  async function fetchReports({ force = false } = {}) {
+    const ctx = getContext();
+    const steward = resolveStewardAuth(ctx);
+    if (!steward || !ctx?.session || !ctx?.config || !ctx?.boardKeyHex || !ctx?.targetEpoch || !ctx?.vaultRecord) {
+      verifiedItems = [];
+      loadedKey = null;
+      return;
+    }
+    const cacheKey = `${ctx.config.deploymentId}:${ctx.targetEpoch}:${ctx.identity?.personaPk0Hex ?? ''}:${String(ctx.protocolState?.treeSize ?? 0)}`;
+    if (!force && loadedKey === cacheKey) return;
+    loading = true;
+    errorMessage = null;
+    onChange();
+    try {
+      const liveEp = BigInt(ctx.targetEpoch);
+      const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
+      const credential = makeReadToken(ctx);
+      const adminKem = ctx.admin?.isAdmin ? deriveAdminKemKeypair(entropy, ctx.config.deploymentId) : null;
+      const rawItems = await ctx.session.readAllContent({ epoch: liveEp, kind: 'responses', credential }).catch(() => []);
+      const stewardKeys = [];
+      if (adminKem && ctx.admin.index >= 0) {
+        stewardKeys.push({ id: `admin:${ctx.admin.index}`, secretKey: adminKem.secretKey });
+      }
+      if (ctx.moderator?.isActive && ctx.identity?.personaPk0Hex) {
+        const epochKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, liveEp);
+        stewardKeys.push({ id: `mod:${ctx.identity.personaPk0Hex.toLowerCase()}`, secretKey: epochKem.secretKey });
+      }
+      const openedList = [];
+      for (const rawItem of rawItems) {
+        const opened = await openAndVerifyReportItem({
+          rawItem,
+          stewardKeys,
+          deploymentId: ctx.config.deploymentId,
+          epoch: liveEp,
+          protocolState: ctx.protocolState,
+          resolvedHandles: ctx.resolvedHandles,
+        });
+        if (opened.ok) openedList.push(opened.item);
+      }
+      verifiedItems = openedList;
+      loadedKey = cacheKey;
+    } catch (err) {
+      errorMessage = err?.message || String(err);
+    } finally {
+      loading = false;
+      onChange();
+    }
+  }
+
+  async function publishResolution({ reportObjectId, resolution, note = '' }) {
+    const ctx = getContext();
+    const steward = resolveStewardAuth(ctx);
+    if (!ctx?.session || !ctx?.config || !ctx?.protocolState || !steward) {
+      throw new Error('Steward session is not ready to resolve report.');
+    }
+    const ep = BigInt(ctx.targetEpoch);
+    const recipients = collectStewardRecipients({ protocolState: ctx.protocolState, targetEpoch: ep });
+    const objectId = randomHex32();
+    const ciphertext = await sealReportResolution({
+      recipients,
+      deploymentId: ctx.config.deploymentId,
+      epoch: ep,
+      objectId,
+      reportObjectId,
+      resolution,
+      note,
+      resolverKind: steward.resolverKind,
+      resolverAdminIndex: steward.resolverAdminIndex,
+      resolverSeed: steward.resolverSeed,
+    });
+    await ctx.session.postContent('responses', {
+      epoch: ep,
+      claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
+      personaSeed: ctx.identity.personaSeed0,
+      entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+      ciphertext,
+      objectId,
+      targetHash: deriveReportsTargetHash(ctx.config.deploymentId, ep),
+      credential: makeReadToken(ctx),
+    });
+    await fetchReports({ force: true });
+  }
+
+  function buildReportCard({ report, ctx, steward, disabled }) {
+    const authorLabel = report.targetAuthorHandle
+      ? `@${report.targetAuthorHandle}`
+      : (report.targetAuthorPkHex ? `key:${report.targetAuthorPkHex.slice(0, 10)}…` : 'Anonymous author');
+    const reporterLabel = report.reporterAttribution === ReportAttribution.Anonymous
+      ? 'Anonymous member'
+      : (report.reporterHandle ? `@${report.reporterHandle}` : `claim #${report.reporterClaimSeq}`);
+
+    const hideKind = mapReportTargetToHideKind(report.targetKind);
+    const targetClaim = resolveTargetClaim(ctx.protocolState, report);
+    const alreadyMuted = report.targetAuthorPkHex
+      ? isServerMutedPersona({ protocolState: ctx.protocolState, personaPkHex: report.targetAuthorPkHex })
+      : false;
+
+    const evidenceNodes = [];
+    if (report.evidenceStatus === EvidenceVerification.VerifiedSignedContact && report.contactEvidence) {
+      const ev = report.contactEvidence;
+      evidenceNodes.push(
+        el('div', { className: 'reveal-packet', id: `report-evidence-${report.objectId.slice(0, 8)}` }, [
+          el('div', { className: 'field-row' }, [
+            el('span', { className: 'badge standing', textContent: 'Verified signed contact evidence' }),
+            el('span', { className: 'hint', textContent: `Term ${ev.epoch} · Ed25519 verified` }),
+          ]),
+          el('div', { className: 'reveal-packet-row' }, [
+            el('span', { className: 'eyebrow', textContent: 'Deposited name' }),
+            el('p', { textContent: ev.name }),
+          ]),
+          el('div', { className: 'reveal-packet-row' }, [
+            el('span', { className: 'eyebrow', textContent: 'Deposited contact' }),
+            el('p', { textContent: ev.contact }),
+          ]),
+          ev.note
+            ? el('div', { className: 'reveal-packet-row' }, [
+              el('span', { className: 'eyebrow', textContent: 'Deposited note' }),
+              el('p', { textContent: ev.note }),
+            ])
+            : null,
+        ]),
+      );
+    } else if (report.evidenceStatus === EvidenceVerification.InvalidSignedContact) {
+      evidenceNodes.push(el('p', {
+        className: 'notice error',
+        textContent: 'Warning: attached contact signature failed cryptographic verification and cannot be trusted.',
+      }));
+    }
+
+    const actions = [];
+    if (!report.resolved) {
+      if (hideKind && /^[0-9a-f]{64}$/u.test(report.targetId)) {
+        actions.push(el('button', {
+          type: 'button',
+          className: 'secondary compact',
+          disabled,
+          textContent: `Hide ${reportTargetKindLabel(report.targetKind).toLowerCase()}`,
+          onClick: () => {
+            pendingConfirm = {
+              key: `rep:${report.objectId}`,
+              title: `Hide reported ${reportTargetKindLabel(report.targetKind).toLowerCase()}`,
+              does: `Publishes a signed HideObject leaf for ${authorLabel}’s ${reportTargetKindLabel(report.targetKind).toLowerCase()} and marks this report resolved.`,
+              confirmLabel: 'Hide & resolve',
+              tone: ConfirmTone.Danger,
+              run: () => runBusy('Hiding reported item & resolving…', async () => {
+                const liveCtx = getContext();
+                const liveSteward = resolveStewardAuth(liveCtx);
+                await liveCtx.session.submitModeration({
+                  action: {
+                    kind: 'HideObject',
+                    epoch: String(report.targetEpoch || liveCtx.targetEpoch),
+                    object_kind: hideKind,
+                    object_id: report.targetId,
+                    reason: `reported: ${report.reason}`,
+                  },
+                  ...liveSteward.modOpts,
+                });
+                await liveCtx.runtime.sync();
+                await publishResolution({
+                  reportObjectId: report.objectId,
+                  resolution: ReportResolution.ActionTaken,
+                  note: 'Hidden by moderation',
+                });
+                await onModerationApplied();
+                statusMessage = 'Reported item hidden and report marked resolved.';
+              }),
+            };
+            onChange();
+          },
+        }));
+      }
+
+      if (targetClaim && report.targetAuthorPkHex && !alreadyMuted && report.targetAuthorPkHex !== ctx.identity?.personaPk0Hex) {
+        actions.push(el('button', {
+          type: 'button',
+          className: 'secondary compact',
+          disabled,
+          textContent: `Server mute ${authorLabel}`,
+          onClick: () => {
+            pendingConfirm = {
+              key: `rep:${report.objectId}`,
+              title: `Server mute ${authorLabel}`,
+              does: `Publishes a signed MutePersona leaf blocking ${authorLabel} from posting until unmuted, and marks this report resolved.`,
+              confirmLabel: `Mute ${authorLabel}`,
+              tone: ConfirmTone.Danger,
+              run: () => runBusy(`Server muting ${authorLabel}…`, async () => {
+                const liveCtx = getContext();
+                const liveSteward = resolveStewardAuth(liveCtx);
+                const action = buildServerMuteAction({
+                  epoch: String(liveCtx.targetEpoch),
+                  targetPersonaPkHex: report.targetAuthorPkHex,
+                  targetClaimSeq: targetClaim.seq,
+                  op: ServerMuteOp.Mute,
+                  reason: `reported: ${report.reason}`,
+                });
+                await liveCtx.session.submitModeration({ action, ...liveSteward.modOpts });
+                await liveCtx.runtime.sync();
+                await publishResolution({
+                  reportObjectId: report.objectId,
+                  resolution: ReportResolution.ActionTaken,
+                  note: `Server muted ${authorLabel}`,
+                });
+                await onModerationApplied();
+                statusMessage = `${authorLabel} server muted and report resolved.`;
+              }),
+            };
+            onChange();
+          },
+        }));
+      }
+
+      if (targetClaim && targetClaim.claim.tag != null && report.targetAuthorPkHex && report.targetAuthorPkHex !== ctx.identity?.personaPk0Hex) {
+        actions.push(el('button', {
+          type: 'button',
+          className: 'danger compact',
+          disabled,
+          textContent: `Ban ${authorLabel}`,
+          onClick: () => {
+            pendingConfirm = {
+              key: `rep:${report.objectId}`,
+              title: `Ban ${authorLabel} from community`,
+              does: `Publishes a signed BanHandleTag moderation leaf suspending ${authorLabel} and blocking future term enrollments, then marks this report resolved.`,
+              finalNote: 'Only an administrator can later reverse a ban.',
+              confirmLabel: `Ban ${authorLabel}`,
+              tone: ConfirmTone.Danger,
+              run: () => runBusy(`Banning ${authorLabel}…`, async () => {
+                const liveCtx = getContext();
+                const liveSteward = resolveStewardAuth(liveCtx);
+                const action = buildBanHandleTagAction({
+                  deploymentId: liveCtx.config.deploymentId,
+                  epoch: String(liveCtx.targetEpoch),
+                  targetClaimSeq: targetClaim.seq,
+                  targetTag: targetClaim.claim.tag,
+                  targetPersonaPkHex: report.targetAuthorPkHex,
+                  banSlotIndex: liveCtx.protocolState?.globalBans?.length ?? 0,
+                  actorEd25519Seed: liveSteward.actorEd25519Seed,
+                  reason: `reported: ${report.reason}`,
+                });
+                await liveCtx.session.submitModeration({ action, ...liveSteward.modOpts });
+                await liveCtx.runtime.sync();
+                await publishResolution({
+                  reportObjectId: report.objectId,
+                  resolution: ReportResolution.ActionTaken,
+                  note: `Banned ${authorLabel}`,
+                });
+                await onModerationApplied();
+                statusMessage = `${authorLabel} banned and report resolved.`;
+              }),
+            };
+            onChange();
+          },
+        }));
+      }
+
+      actions.push(el('button', {
+        type: 'button',
+        className: 'ghost compact',
+        disabled,
+        textContent: 'Dismiss',
+        onClick: () => void runBusy('Dismissing report…', async () => {
+          await publishResolution({
+            reportObjectId: report.objectId,
+            resolution: ReportResolution.Dismissed,
+            note: 'Dismissed by moderation',
+          });
+          statusMessage = 'Report dismissed.';
+        }),
+      }));
+    }
+
+    return el('article', { className: 'feed-item stack' }, [
+      el('div', { className: 'field-row' }, [
+        el('div', { className: 'actions' }, [
+          el('span', { className: `badge ${report.resolved ? 'neutral' : 'danger'}`, textContent: reportReasonLabel(report.reason) }),
+          el('span', { className: 'badge neutral', textContent: reportTargetKindLabel(report.targetKind) }),
+        ]),
+        el('span', { className: 'hint', textContent: formatTimestamp(report.createdAt) }),
+      ]),
+      el('p', {
+        className: 'hint',
+        textContent: `Target: ${authorLabel} · Reported by: ${reporterLabel}`,
+      }),
+      report.targetSnippet
+        ? el('blockquote', { className: 'hint wrap', textContent: `“${report.targetSnippet}”` })
+        : null,
+      report.note
+        ? el('p', { className: 'wrap', textContent: report.note })
+        : null,
+      ...evidenceNodes,
+      report.resolved
+        ? el('p', {
+          className: 'hint',
+          textContent: `Resolved (${report.resolution === ReportResolution.ActionTaken ? 'action taken' : 'dismissed'})${report.resolutionNote ? ` · ${report.resolutionNote}` : ''}`,
+        })
+        : el('div', { className: 'actions' }, actions),
+      pendingConfirm?.key === `rep:${report.objectId}`
+        ? buildInlineConfirmCard({
+          ...pendingConfirm,
+          disabled,
+          onConfirm: () => { const fn = pendingConfirm.run; pendingConfirm = null; void fn(); },
+          onCancel: () => { pendingConfirm = null; onChange(); },
+        })
+        : null,
+    ]);
+  }
+
+  return {
+    refresh(opts = {}) {
+      return fetchReports(opts);
+    },
+    reset() {
+      verifiedItems = [];
+      loadedKey = null;
+      pendingConfirm = null;
+      statusMessage = null;
+      errorMessage = null;
+    },
+    buildSection() {
+      const ctx = getContext();
+      const steward = resolveStewardAuth(ctx);
+      if (!steward) return null;
+      const cacheKey = `${ctx.config?.deploymentId ?? ''}:${ctx.targetEpoch ?? ''}:${ctx.identity?.personaPk0Hex ?? ''}:${String(ctx.protocolState?.treeSize ?? 0)}`;
+      if (loadedKey !== cacheKey && !loading) {
+        queueMicrotask(() => void fetchReports());
+      }
+      const disabled = Boolean(busyMessage || loading);
+      const { openReports, resolvedReports } = projectAbuseReports({ items: verifiedItems });
+      return el('section', { className: 'card', id: 'abuse-reports-card' }, [
+        el('div', { className: 'panel-head' }, [
+          el('h3', { textContent: 'Abuse reports' }),
+          el('div', { className: 'actions' }, [
+            el('span', {
+              id: 'abuse-reports-count',
+              className: `badge ${openReports.length > 0 ? 'danger' : 'neutral'}`,
+              textContent: `${openReports.length} open`,
+            }),
+            el('button', {
+              id: 'btn-refresh-reports',
+              type: 'button',
+              className: 'ghost compact',
+              disabled,
+              textContent: loading ? 'Refreshing…' : 'Refresh',
+              onClick: () => void fetchReports({ force: true }),
+            }),
+          ]),
+        ]),
+        el('div', { className: 'panel-body stack' }, [
+          statusMessage ? el('p', { className: 'notice', role: 'status', textContent: statusMessage }) : null,
+          errorMessage ? el('p', { className: 'notice error', role: 'alert', textContent: errorMessage }) : null,
+          busyMessage ? el('p', { className: 'hint', textContent: busyMessage }) : null,
+          openReports.length > 0
+            ? el('div', { className: 'feed' }, openReports.map(report => buildReportCard({ report, ctx, steward, disabled })))
+            : el('p', { className: 'hint', textContent: loading ? 'Decrypting reports…' : 'No open abuse reports.' }),
+          resolvedReports.length > 0
+            ? el('details', { className: 'divider' }, [
+              el('summary', { textContent: `Resolved reports (${resolvedReports.length})` }),
+              el('div', { className: 'feed details-body' }, resolvedReports.map(report => buildReportCard({ report, ctx, steward, disabled }))),
+            ])
+            : null,
+        ]),
+      ]);
+    },
+  };
+}
