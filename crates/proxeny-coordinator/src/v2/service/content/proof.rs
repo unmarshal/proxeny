@@ -31,6 +31,9 @@ pub(super) fn verify_content(
     let claim = state
         .claim_at(s.claim_seq)
         .ok_or_else(|| invalid("Unknown author claim"))?;
+    if claim.slot != PersonaSlot::Primary {
+        return Err(invalid("Content requires primary persona claim"));
+    }
     if claim.epoch != s.epoch || state.is_suspended_persona(&claim.persona_pk) {
         return Err(invalid("Inactive author claim"));
     }

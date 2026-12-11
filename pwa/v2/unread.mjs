@@ -74,84 +74,23 @@ export function mergeSeenObjectIds(existingIds = [], newlySeenIds = [], maxSize 
   return out;
 }
 
-function sanitizeTabSnapshot(snapshot) {
-  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
-    return null;
-  }
-  const boardKeys = {};
-  if (snapshot.boardKeys && typeof snapshot.boardKeys === 'object' && !Array.isArray(snapshot.boardKeys)) {
-    for (const [ep, hex] of Object.entries(snapshot.boardKeys)) {
-      if (DECIMAL_RE.test(ep) && typeof hex === 'string' && HEX_32B_RE.test(hex.toLowerCase())) {
-        boardKeys[ep] = hex.toLowerCase();
-      }
-    }
-  }
-  const cleanHexList = list => (
-    Array.isArray(list)
-      ? list.filter(x => typeof x === 'string' && HEX_32B_RE.test(x.toLowerCase())).map(x => x.toLowerCase())
-      : []
-  );
-  const votedPolls = {};
-  if (snapshot.votedPolls && typeof snapshot.votedPolls === 'object' && !Array.isArray(snapshot.votedPolls)) {
-    for (const [pid, idx] of Object.entries(snapshot.votedPolls)) {
-      if (HEX_32B_RE.test(pid.toLowerCase()) && Number.isInteger(idx) && idx >= 0) {
-        votedPolls[pid.toLowerCase()] = idx;
-      }
-    }
-  }
-  const revealedContacts = {};
-  if (snapshot.revealedContacts && typeof snapshot.revealedContacts === 'object' && !Array.isArray(snapshot.revealedContacts)) {
-    for (const [hid, entry] of Object.entries(snapshot.revealedContacts)) {
-      const normHid = hid.toLowerCase();
-      if (
-        HEX_32B_RE.test(normHid)
-        && entry
-        && typeof entry === 'object'
-        && typeof entry.peerPkHex === 'string'
-        && HEX_32B_RE.test(entry.peerPkHex.toLowerCase())
-        && typeof entry.name === 'string'
-        && entry.name.trim()
-        && typeof entry.contact === 'string'
-        && entry.contact.trim()
-      ) {
-        revealedContacts[normHid] = {
-          peerPkHex: entry.peerPkHex.toLowerCase(),
-          epoch: typeof entry.epoch === 'string' ? entry.epoch : '',
-          name: entry.name.trim().slice(0, 120),
-          contact: entry.contact.trim().slice(0, 240),
-          note: typeof entry.note === 'string' ? entry.note.trim().slice(0, 400) : '',
-          ...(typeof entry.senderSig === 'string' && /^[0-9a-f]{128}$/u.test(entry.senderSig.toLowerCase())
-            ? { senderSig: entry.senderSig.toLowerCase() }
-            : {}),
-          ...(entry.senderRole === 'requester' || entry.senderRole === 'responder'
-            ? { senderRole: entry.senderRole }
-            : {}),
-        };
-      }
-    }
-  }
-  return {
-    boardKeys,
-    handle: typeof snapshot.handle === 'string' && snapshot.handle.trim() ? snapshot.handle.trim() : null,
-    handleClaimSeq: typeof snapshot.handleClaimSeq === 'string' && DECIMAL_RE.test(snapshot.handleClaimSeq)
-      ? snapshot.handleClaimSeq
-      : null,
-    mutedPks: cleanHexList(snapshot.mutedPks),
-    ignoredPks: cleanHexList(snapshot.ignoredPks),
-    savedHandles: cleanHexList(snapshot.savedHandles),
-    votedPolls,
-    seenReplyIds: mergeSeenObjectIds([], snapshot.seenReplyIds ?? []),
-    seenDmIds: mergeSeenObjectIds([], snapshot.seenDmIds ?? []),
-    seenJobsReplyIds: mergeSeenObjectIds([], snapshot.seenJobsReplyIds ?? []),
-    revealedContacts,
-  };
+/**
+ * Returns true only when no local passkey or device passphrase protects the vault.
+ * Passkey/passphrase-protected sessions MUST NEVER write secrets to `sessionStorage`
+ * or bypass the unlock ceremony on refresh or browser tab restore.
+ */
+export function shouldAllowTabSession({ hasSavedPasskey = false, hasSavedPassphrase = false } = {}) {
+  return !hasSavedPasskey && !hasSavedPassphrase;
 }
 
 /**
- * Serializes an ephemeral in-tab unlock session bound to `genesisHash` for `sessionStorage`.
- * Strictly cleared on Lock or tab close; never persisted to `localStorage` or IndexedDB.
+ * Serializes an unprotected in-tab unlock session (entropy only, bound to `genesisHash`)
+ * for `sessionStorage`. Never stores `boardKeys`, `revealedContacts`, or vault snapshots,
+ * and must never be used when a passkey or device passphrase is configured.
+ * Note: browser session-restore / reopen-closed-tab may preserve `sessionStorage` until
+ * explicitly cleared via Lock.
  */
-export function serializeTabSession({ entropyHex, genesisHash, snapshot = null }) {
+export function serializeTabSession({ entropyHex, genesisHash }) {
   const cleanEntropy = typeof entropyHex === 'string' ? entropyHex.toLowerCase() : '';
   const cleanGenesis = typeof genesisHash === 'string' ? genesisHash.toLowerCase() : '';
   if (!HEX_16B_RE.test(cleanEntropy)) {
@@ -160,16 +99,13 @@ export function serializeTabSession({ entropyHex, genesisHash, snapshot = null }
   if (!HEX_32B_RE.test(cleanGenesis)) {
     throw new Error('Invalid genesisHash for tab session');
   }
-  const cleanSnapshot = sanitizeTabSnapshot(snapshot);
-  return JSON.stringify(
-    cleanSnapshot
-      ? { v: 2, entropyHex: cleanEntropy, genesisHash: cleanGenesis, snapshot: cleanSnapshot }
-      : { v: 2, entropyHex: cleanEntropy, genesisHash: cleanGenesis },
-  );
+  return JSON.stringify({ v: 2, entropyHex: cleanEntropy, genesisHash: cleanGenesis });
 }
 
 /**
- * Parses an ephemeral in-tab unlock session, failing closed if `genesisHash` does not match.
+ * Parses an unprotected in-tab unlock session, failing closed if `genesisHash` does not match.
+ * Intentionally ignores any legacy `snapshot` field so `boardKeys`/`revealedContacts` are never
+ * restored from `sessionStorage`.
  */
 export function parseTabSession(raw, expectedGenesisHash) {
   if (typeof raw !== 'string' || !raw.trim()) return null;
@@ -192,17 +128,10 @@ export function parseTabSession(raw, expectedGenesisHash) {
   ) {
     return null;
   }
-  const cleanSnapshot = sanitizeTabSnapshot(parsed.snapshot);
-  return cleanSnapshot
-    ? {
-      entropyHex: parsed.entropyHex.toLowerCase(),
-      genesisHash: expected,
-      snapshot: cleanSnapshot,
-    }
-    : {
-      entropyHex: parsed.entropyHex.toLowerCase(),
-      genesisHash: expected,
-    };
+  return {
+    entropyHex: parsed.entropyHex.toLowerCase(),
+    genesisHash: expected,
+  };
 }
 
 /**
@@ -226,6 +155,39 @@ export function isServerMutedPersona({ protocolState, personaPkHex }) {
     else if (payload.kind === 'UnmutePersona') muted = false;
   }
   return muted;
+}
+
+/**
+ * Checks whether `personaPkHex` is currently suspended by an active ban in `protocolState.globalBans`
+ * (mirroring `V2ProtocolState::is_suspended_persona`).
+ */
+export function isSuspendedPersona({ protocolState, personaPkHex }) {
+  if (typeof personaPkHex !== 'string') return false;
+  const target = personaPkHex.toLowerCase();
+  if (!HEX_32B_RE.test(target)) return false;
+  const globalBans = Array.isArray(protocolState?.globalBans) ? protocolState.globalBans : [];
+  if (globalBans.length === 0 || !(protocolState?.claims instanceof Map)) {
+    return false;
+  }
+  const bannedPairs = new Set(globalBans.map(([nonce, tag]) => `${String(nonce)}:${String(tag)}`));
+  for (const claim of protocolState.claims.values()) {
+    if (typeof claim?.pk !== 'string' || claim.pk.toLowerCase() !== target) continue;
+    if (claim.tagNonce == null || claim.tag == null) continue;
+    if (bannedPairs.has(`${String(claim.tagNonce)}:${String(claim.tag)}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Defense-in-depth reader check: returns true if `personaPkHex` is currently server-muted
+ * OR suspended by an active ban, so honest readers drop their content even if a malicious
+ * Coordinator skips its own write-gate check.
+ */
+export function isModeratedAuthor({ protocolState, personaPkHex }) {
+  return isServerMutedPersona({ protocolState, personaPkHex })
+    || isSuspendedPersona({ protocolState, personaPkHex });
 }
 
 /**

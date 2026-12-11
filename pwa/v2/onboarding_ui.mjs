@@ -44,7 +44,13 @@ import {
 } from './passkey.mjs';
 import { MAX_WRAPS_PER_OPEN, RolloverMode, selectUnwrappedPeerClaims } from './rollover.mjs';
 import { createReportsQueueController } from './reports_ui.mjs';
-import { isServerMutedPersona, mergeSeenObjectIds, parseTabSession, serializeTabSession } from './unread.mjs';
+import {
+  isServerMutedPersona,
+  mergeSeenObjectIds,
+  parseTabSession,
+  serializeTabSession,
+  shouldAllowTabSession,
+} from './unread.mjs';
 import {
   createProtectedMemberVault,
   deriveRolloverPersonaKeypair,
@@ -230,15 +236,19 @@ export function mountOnboardingController({
     return config?.deploymentId ? `proxeny-v2-session:${config.deploymentId}` : null;
   }
 
-  function persistTabSession(config, recordOrEntropy) {
+  function persistTabSession(config, vault, entropyHex) {
     const key = tabSessionKey(config);
-    if (!key || !config?.genesisHash || !recordOrEntropy) return;
-    const isRecord = typeof recordOrEntropy === 'object' && typeof recordOrEntropy.entropyHex === 'string';
-    const entropyHex = isRecord ? recordOrEntropy.entropyHex : recordOrEntropy;
+    if (!key || !config?.genesisHash || !vault) return;
+    if (!shouldAllowTabSession({
+      hasSavedPasskey: vault.hasSavedPasskey(),
+      hasSavedPassphrase: vault.hasSavedPassphrase(),
+    })) {
+      clearTabSession(config);
+      return;
+    }
     if (typeof entropyHex !== 'string' || !entropyHex) return;
-    const snapshot = isRecord ? recordOrEntropy : null;
     try {
-      sessionStorage.setItem(key, serializeTabSession({ entropyHex, genesisHash: config.genesisHash, snapshot }));
+      sessionStorage.setItem(key, serializeTabSession({ entropyHex, genesisHash: config.genesisHash }));
     } catch { /* Ignore unavailable sessionStorage. */ }
   }
 
@@ -251,28 +261,28 @@ export function mountOnboardingController({
   function tryRestoreTabSession(vault, config) {
     const key = tabSessionKey(config);
     if (!key || !config?.genesisHash || vault.isUnlocked()) return;
+    // Never bypass passkey or device passphrase unlock via sessionStorage.
+    if (!shouldAllowTabSession({
+      hasSavedPasskey: vault.hasSavedPasskey(),
+      hasSavedPassphrase: vault.hasSavedPassphrase(),
+    })) {
+      clearTabSession(config);
+      return;
+    }
     if (tabSessionRestoredFor === key) return;
     tabSessionRestoredFor = key;
     try {
       const raw = sessionStorage.getItem(key);
       const parsed = parseTabSession(raw, config.genesisHash);
       if (!parsed) return;
-      const snap = parsed.snapshot ?? {};
       vault.unlockInMemory({
         version: 1,
         entropyHex: parsed.entropyHex,
         backedUp: true,
-        boardKeys: snap.boardKeys ?? {},
-        handle: snap.handle ?? null,
-        handleClaimSeq: snap.handleClaimSeq ?? null,
-        mutedPks: snap.mutedPks ?? [],
-        ignoredPks: snap.ignoredPks ?? [],
-        savedHandles: snap.savedHandles ?? [],
-        votedPolls: snap.votedPolls ?? {},
-        seenReplyIds: snap.seenReplyIds ?? [],
-        seenDmIds: snap.seenDmIds ?? [],
-        seenJobsReplyIds: snap.seenJobsReplyIds ?? [],
-        revealedContacts: snap.revealedContacts ?? {},
+        boardKeys: {},
+        handle: null,
+        handleClaimSeq: null,
+        mutedPks: [],
       });
     } catch { /* Ignore unavailable or invalid sessionStorage. */ }
   }
@@ -327,11 +337,25 @@ export function mountOnboardingController({
     });
     const vault = {
       ...rawVault,
+      async enablePasskey(opts) {
+        const res = await rawVault.enablePasskey(opts);
+        if (res.status === VaultStatus.Saved) {
+          clearTabSession(runtime.config);
+        }
+        return res;
+      },
+      async enablePassphrase(passphrase) {
+        const res = await rawVault.enablePassphrase(passphrase);
+        if (res.status === VaultStatus.Saved) {
+          clearTabSession(runtime.config);
+        }
+        return res;
+      },
       async save(nextRecord) {
         const res = await rawVault.save(nextRecord);
         const latest = rawVault.getCached();
         if (res.status === VaultStatus.Saved && latest?.backedUp) {
-          persistTabSession(runtime.config, latest);
+          persistTabSession(runtime.config, rawVault, latest.entropyHex);
         }
         return res;
       },
@@ -1653,8 +1677,8 @@ export function mountOnboardingController({
               textContent: 'Unlock with passkey',
               onClick: () => void runBusy('Unlocking with passkey…', async () => {
                 const vault = await ensureVault(runtime);
-                const rec = await vault.unlockWithPasskey();
-                if (rec?.entropyHex) persistTabSession(config, rec);
+                await vault.unlockWithPasskey();
+                clearTabSession(config);
                 await ensureResolvedHandles(runtime, { force: true });
               }),
             }),
@@ -1672,9 +1696,9 @@ export function mountOnboardingController({
               if (disabled) return;
               void runBusy('Unlocking saved membership…', async () => {
                 const vault = await ensureVault(runtime);
-                const rec = await vault.unlockWithPassphrase(passphraseInput.value);
+                await vault.unlockWithPassphrase(passphraseInput.value);
                 passphraseInput.value = '';
-                if (rec?.entropyHex) persistTabSession(config, rec);
+                clearTabSession(config);
                 await ensureResolvedHandles(runtime, { force: true });
               });
             },
@@ -1715,7 +1739,7 @@ export function mountOnboardingController({
                     handleClaimSeq: null,
                     mutedPks: [],
                   });
-                  persistTabSession(config, entropyHex);
+                  persistTabSession(config, vault, entropyHex);
                   await ensureResolvedHandles(runtime, { force: true });
                 }),
               }),
@@ -1867,7 +1891,7 @@ export function mountOnboardingController({
             if (saved.status !== VaultStatus.Saved) {
               throw new Error(`Could not update vault (${saved.status})`);
             }
-            persistTabSession(config, activeVault.getCached() ?? { ...vaultRecord, backedUp: true });
+            persistTabSession(config, activeVault, vaultRecord.entropyHex);
             quickUnlockPending = unlockPolicy.allowPasskey || unlockPolicy.allowPassword;
             quickUnlockError = null;
           }),

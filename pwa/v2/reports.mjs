@@ -1,12 +1,13 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import { digest } from '../../sdk/v2/crypto.mjs';
 import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { decodeBase64, encodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
 import { IntroRole, verifyIntroContactEvidence } from './intro.mjs';
+import { isModeratedAuthor } from './unread.mjs';
 
 const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const HEX_64B_RE = /^[0-9a-f]{128}$/u;
@@ -55,11 +56,19 @@ export const EvidenceVerification = Object.freeze({
   InvalidSignedContact: 'invalid_signed_contact',
 });
 
+export const TargetVerification = Object.freeze({
+  VerifiedObject: 'verified_object',
+  VerifiedMember: 'verified_member',
+  VerifiedContactEvidence: 'verified_contact_evidence',
+  Unverified: 'unverified',
+});
+
 export const ReportRejectReason = Object.freeze({
   WrongTargetHash: 'wrong_target_hash',
   DecryptFailed: 'decrypt_failed',
   BadPayload: 'bad_payload',
   UnknownClaim: 'unknown_claim',
+  AuthorModerated: 'author_moderated',
   InvalidReporterSig: 'invalid_reporter_sig',
   UnauthorizedMod: 'unauthorized_mod',
   InvalidModSig: 'invalid_mod_sig',
@@ -182,6 +191,30 @@ export function collectStewardRecipients({ protocolState, targetEpoch }) {
   return recipients;
 }
 
+function deriveReportBoardKey(boardKey, deploymentId, epoch) {
+  if (!(boardKey instanceof Uint8Array) || boardKey.length !== 32) {
+    throw new Error('Expected 32-byte boardKey for abuse report layer');
+  }
+  const domain = canonical([
+    'proxeny-report-board-key-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+  ]);
+  const combined = new Uint8Array(boardKey.length + domain.length);
+  combined.set(boardKey, 0);
+  combined.set(domain, boardKey.length);
+  return sha256(combined);
+}
+
+function reportOuterAad({ deploymentId, epoch, objectId }) {
+  return canonical([
+    'proxeny-report-outer-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+    objectId.toLowerCase(),
+  ]);
+}
+
 function reportAad({ deploymentId, epoch, objectId }) {
   return canonical([
     'proxeny-report-aead-v2',
@@ -208,7 +241,14 @@ function deriveWrapAesKey(sharedSecret, aad) {
   return sha256(combined);
 }
 
-async function sealMultiRecipientPayload({ recipients, deploymentId, epoch, objectId, payload }) {
+/**
+ * Dual-layer report encryption:
+ * 1. Inner layer: multi-recipient X-Wing KEM to Admins + active Moderators (hides reports from regular members).
+ * 2. Outer layer: AES-256-GCM keyed by `boardKey` (prevents an operator-blind Coordinator from forging reports
+ *    or observing steward recipient metadata).
+ */
+async function sealMultiRecipientPayload({ boardKey, recipients, deploymentId, epoch, objectId, payload }) {
+  const reportBoardKey = deriveReportBoardKey(boardKey, deploymentId, epoch);
   if (!Array.isArray(recipients) || recipients.length === 0) {
     throw new Error('No administrator or moderator encryption keys available');
   }
@@ -247,12 +287,20 @@ async function sealMultiRecipientPayload({ recipients, deploymentId, epoch, obje
     });
   }
 
-  return utf8ToBytes(JSON.stringify({
+  const innerBytes = utf8ToBytes(JSON.stringify({
     v: 2,
     iv: encodeBase64(iv),
     ct: encodeBase64(ct),
     wraps,
   }));
+  const outerIv = randomBytes(GCM_IV_LEN);
+  const outerKey = await globalThis.crypto.subtle.importKey('raw', reportBoardKey, 'AES-GCM', false, ['encrypt']);
+  const outerCt = new Uint8Array(await globalThis.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: outerIv, additionalData: reportOuterAad({ deploymentId, epoch, objectId }) },
+    outerKey,
+    innerBytes,
+  ));
+  return concatBytes(outerIv, outerCt);
 }
 
 function submitReportSigPreimage({
@@ -330,9 +378,13 @@ function normalizeContactEvidence(raw) {
 }
 
 /**
- * Encrypts an end-to-end Abuse Report to all community Admins and active Moderators.
+ * Encrypts an end-to-end Abuse Report to all community Admins and active Moderators,
+ * wrapped in an outer `boardKey` AES-GCM layer so an operator-blind Coordinator cannot forge reports.
+ * Reporter-supplied handles, claim sequences, and content snippets are intentionally omitted from
+ * the wire payload so stewards resolve accused identities and excerpts strictly from verified state.
  */
 export async function sealAbuseReport({
+  boardKey,
   recipients,
   deploymentId,
   epoch,
@@ -341,9 +393,6 @@ export async function sealAbuseReport({
   targetId,
   targetEpoch = null,
   targetAuthorPkHex = null,
-  targetAuthorClaimSeq = null,
-  targetAuthorHandle = null,
-  targetSnippet = '',
   reason,
   note = '',
   contactEvidence = null,
@@ -365,13 +414,6 @@ export async function sealAbuseReport({
   if (cleanAuthorPk && !HEX_32B_RE.test(cleanAuthorPk)) {
     throw new Error('Invalid targetAuthorPkHex');
   }
-  const cleanAuthorSeq = targetAuthorClaimSeq != null && String(targetAuthorClaimSeq).length > 0
-    ? String(targetAuthorClaimSeq)
-    : null;
-  if (cleanAuthorSeq && !DECIMAL_RE.test(cleanAuthorSeq)) {
-    throw new Error('Invalid targetAuthorClaimSeq');
-  }
-  const cleanSnippet = cleanText(targetSnippet ?? '', 'Snippet', { min: 0, max: MAX_REPORT_SNIPPET_LEN });
   const cleanNote = cleanText(note ?? '', 'Report note', { min: 0, max: MAX_REPORT_NOTE_LEN, multiline: true });
   const cleanEvidence = normalizeContactEvidence(contactEvidence);
   const targetEpStr = targetEpoch != null ? String(BigInt(targetEpoch)) : String(BigInt(epoch));
@@ -382,11 +424,6 @@ export async function sealAbuseReport({
     targetId: cleanTargetId,
     targetEpoch: targetEpStr,
     targetAuthorPkHex: cleanAuthorPk,
-    targetAuthorClaimSeq: cleanAuthorSeq,
-    targetAuthorHandle: typeof targetAuthorHandle === 'string' && targetAuthorHandle.trim()
-      ? targetAuthorHandle.trim().slice(0, 64)
-      : null,
-    targetSnippet: cleanSnippet,
     reason,
     note: cleanNote,
     contactEvidence: cleanEvidence,
@@ -416,13 +453,14 @@ export async function sealAbuseReport({
     payload.reporterSig = bytesToHex(ed25519.sign(sigPreimage, reporterSeed));
   }
 
-  return sealMultiRecipientPayload({ recipients, deploymentId, epoch, objectId, payload });
+  return sealMultiRecipientPayload({ boardKey, recipients, deploymentId, epoch, objectId, payload });
 }
 
 /**
  * Encrypts a steward-signed `ResolveReport` operation so all Admins and Moderators see a report cleared.
  */
 export async function sealReportResolution({
+  boardKey,
   recipients,
   deploymentId,
   epoch,
@@ -467,7 +505,7 @@ export async function sealReportResolution({
     resolverPkHex,
     resolverSig: bytesToHex(ed25519.sign(sigPreimage, resolverSeed)),
   };
-  return sealMultiRecipientPayload({ recipients, deploymentId, epoch, objectId, payload });
+  return sealMultiRecipientPayload({ boardKey, recipients, deploymentId, epoch, objectId, payload });
 }
 
 function findHandleForPk(resolvedHandles, pkHex) {
@@ -482,16 +520,257 @@ function findHandleForPk(resolvedHandles, pkHex) {
 }
 
 /**
+ * Resolves `personaPkHex` strictly against on-log Primary claims in `protocolState.claims`.
+ * Never trusts reporter-supplied claim sequences or handles.
+ */
+export function resolveOnLogPrimaryClaim({
+  protocolState,
+  personaPkHex,
+  requiredEpoch = null,
+  preferredEpoch = null,
+}) {
+  if (!(protocolState?.claims instanceof Map) || typeof personaPkHex !== 'string') {
+    return null;
+  }
+  const target = personaPkHex.toLowerCase();
+  if (!HEX_32B_RE.test(target)) return null;
+  const reqEp = requiredEpoch != null ? BigInt(requiredEpoch) : null;
+  const prefEp = preferredEpoch != null ? BigInt(preferredEpoch) : null;
+  let bestPreferred = null;
+  let bestAny = null;
+  for (const [seq, claim] of protocolState.claims.entries()) {
+    if (!claim || Number(claim.slot) !== PersonaSlot.Primary || typeof claim.pk !== 'string') {
+      continue;
+    }
+    if (claim.pk.toLowerCase() !== target) continue;
+    const claimEp = BigInt(claim.epoch);
+    if (reqEp !== null && claimEp !== reqEp) continue;
+    const seqBig = BigInt(seq);
+    const entry = { seq: String(seqBig), seqBig, claim };
+    if (prefEp !== null && claimEp === prefEp) {
+      if (!bestPreferred || seqBig > bestPreferred.seqBig) bestPreferred = entry;
+    }
+    if (!bestAny || seqBig > bestAny.seqBig) bestAny = entry;
+  }
+  const chosen = bestPreferred ?? bestAny;
+  return chosen ? { claimSeq: chosen.seq, claim: chosen.claim } : null;
+}
+
+function truncateExcerpt(text) {
+  const cleaned = typeof text === 'string' ? text.replace(/\s+/gu, ' ').trim() : '';
+  return cleaned.length > MAX_REPORT_SNIPPET_LEN ? `${cleaned.slice(0, MAX_REPORT_SNIPPET_LEN - 1)}…` : cleaned;
+}
+
+/**
+ * Builds a locally verified lookup index from steward-decrypted board posts, comments,
+ * polls, and role listings so abuse reports resolve targets strictly from verified content.
+ */
+export function buildVerifiedTargetsIndex({
+  posts = [],
+  comments = [],
+  polls = [],
+  listings = [],
+} = {}) {
+  const index = {
+    posts: new Map(),
+    comments: new Map(),
+    polls: new Map(),
+    listings: new Map(),
+  };
+  for (const post of posts) {
+    if (!post?.objectId) continue;
+    const id = String(post.objectId).toLowerCase();
+    index.posts.set(id, {
+      epoch: post.epoch != null ? String(post.epoch) : null,
+      authorPkHex: post.authorPkHex ? String(post.authorPkHex).toLowerCase() : null,
+      authorClaimSeq: post.authorClaimSeq != null ? String(post.authorClaimSeq) : null,
+      authorHandle: post.authorHandle ?? null,
+      snippet: truncateExcerpt(post.subject ? `${post.subject} — ${post.body ?? ''}` : (post.body ?? '')),
+    });
+  }
+  for (const comment of comments) {
+    if (!comment?.objectId) continue;
+    const id = String(comment.objectId).toLowerCase();
+    index.comments.set(id, {
+      epoch: comment.epoch != null ? String(comment.epoch) : null,
+      authorPkHex: comment.authorPkHex ? String(comment.authorPkHex).toLowerCase() : null,
+      authorClaimSeq: comment.authorClaimSeq != null ? String(comment.authorClaimSeq) : null,
+      authorHandle: comment.authorHandle ?? null,
+      snippet: truncateExcerpt(comment.body ?? ''),
+    });
+  }
+  for (const poll of polls) {
+    const id = String(poll?.pollId ?? poll?.objectId ?? '').toLowerCase();
+    if (!id) continue;
+    index.polls.set(id, {
+      epoch: poll.epoch != null ? String(poll.epoch) : null,
+      authorPkHex: poll.authorPkHex ? String(poll.authorPkHex).toLowerCase() : null,
+      authorClaimSeq: poll.authorClaimSeq != null ? String(poll.authorClaimSeq) : null,
+      authorHandle: poll.authorHandle ?? null,
+      snippet: truncateExcerpt(poll.question ?? ''),
+    });
+  }
+  for (const listing of listings) {
+    if (!listing?.objectId) continue;
+    const id = String(listing.objectId).toLowerCase();
+    index.listings.set(id, {
+      epoch: listing.epoch != null ? String(listing.epoch) : null,
+      authorPkHex: listing.authorPkHex ? String(listing.authorPkHex).toLowerCase() : null,
+      authorClaimSeq: listing.authorClaimSeq != null ? String(listing.authorClaimSeq) : null,
+      authorHandle: listing.authorHandle ?? null,
+      snippet: truncateExcerpt(listing.title ? `${listing.title} — ${listing.body ?? ''}` : (listing.body ?? '')),
+    });
+  }
+  return index;
+}
+
+/**
+ * Resolves an opened abuse report's target strictly against locally verified projections
+ * (`verifiedTargets`) and on-log claims (`protocolState.claims`). Never trusts reporter-asserted
+ * target handles, claim sequences, or content excerpts.
+ */
+export function resolveVerifiedReportTarget({
+  report,
+  verifiedTargets = null,
+  protocolState,
+  resolvedHandles = null,
+}) {
+  const targetIdLower = typeof report?.targetId === 'string' ? report.targetId.toLowerCase() : '';
+  const resolveClaimMeta = (pkHex, { requiredEpoch = null, preferredEpoch = null } = {}) => {
+    const found = pkHex
+      ? resolveOnLogPrimaryClaim({ protocolState, personaPkHex: pkHex, requiredEpoch, preferredEpoch })
+      : null;
+    if (!found) {
+      return { authorPkHex: null, authorClaimSeq: null, authorHandle: null };
+    }
+    const cleanPk = found.claim.pk.toLowerCase();
+    return {
+      authorPkHex: cleanPk,
+      authorClaimSeq: found.claimSeq,
+      authorHandle: findHandleForPk(resolvedHandles, cleanPk),
+    };
+  };
+
+  if (
+    report.targetKind === ReportTargetKind.Post
+    || report.targetKind === ReportTargetKind.Comment
+    || report.targetKind === ReportTargetKind.Poll
+    || report.targetKind === ReportTargetKind.Listing
+  ) {
+    const mapKey = report.targetKind === ReportTargetKind.Post
+      ? 'posts'
+      : (report.targetKind === ReportTargetKind.Comment
+        ? 'comments'
+        : (report.targetKind === ReportTargetKind.Poll ? 'polls' : 'listings'));
+    const lookupMap = verifiedTargets?.[mapKey];
+    const verifiedObj = lookupMap instanceof Map ? lookupMap.get(targetIdLower) ?? null : null;
+    if (!verifiedObj) {
+      return {
+        targetVerification: TargetVerification.Unverified,
+        targetEpoch: report.targetEpoch,
+        targetAuthorPkHex: null,
+        targetAuthorClaimSeq: null,
+        targetAuthorHandle: null,
+        verifiedSnippet: '',
+      };
+    }
+    const authorMeta = verifiedObj.authorPkHex
+      ? resolveClaimMeta(verifiedObj.authorPkHex, { preferredEpoch: verifiedObj.epoch ?? report.targetEpoch })
+      : { authorPkHex: null, authorClaimSeq: null, authorHandle: null };
+    return {
+      targetVerification: TargetVerification.VerifiedObject,
+      targetEpoch: verifiedObj.epoch ?? report.targetEpoch,
+      targetAuthorPkHex: authorMeta.authorPkHex,
+      targetAuthorClaimSeq: authorMeta.authorClaimSeq,
+      targetAuthorHandle: authorMeta.authorHandle,
+      verifiedSnippet: verifiedObj.snippet ?? '',
+    };
+  }
+
+  if (report.targetKind === ReportTargetKind.ContactReveal) {
+    if (report.evidenceStatus !== EvidenceVerification.VerifiedSignedContact || !report.contactEvidence) {
+      return {
+        targetVerification: TargetVerification.Unverified,
+        targetEpoch: report.targetEpoch,
+        targetAuthorPkHex: null,
+        targetAuthorClaimSeq: null,
+        targetAuthorHandle: null,
+        verifiedSnippet: '',
+      };
+    }
+    const ev = report.contactEvidence;
+    const authorMeta = resolveClaimMeta(ev.senderPkHex, { requiredEpoch: BigInt(ev.epoch) });
+    if (!authorMeta.authorPkHex) {
+      return {
+        targetVerification: TargetVerification.Unverified,
+        targetEpoch: ev.epoch,
+        targetAuthorPkHex: null,
+        targetAuthorClaimSeq: null,
+        targetAuthorHandle: null,
+        verifiedSnippet: '',
+      };
+    }
+    return {
+      targetVerification: TargetVerification.VerifiedContactEvidence,
+      targetEpoch: ev.epoch,
+      targetAuthorPkHex: authorMeta.authorPkHex,
+      targetAuthorClaimSeq: authorMeta.authorClaimSeq,
+      targetAuthorHandle: authorMeta.authorHandle,
+      verifiedSnippet: '',
+    };
+  }
+
+  if (report.targetKind === ReportTargetKind.Member) {
+    const candidatePk = HEX_32B_RE.test(targetIdLower)
+      ? targetIdLower
+      : (typeof report.claimedTargetAuthorPkHex === 'string' && HEX_32B_RE.test(report.claimedTargetAuthorPkHex)
+        ? report.claimedTargetAuthorPkHex
+        : null);
+    const authorMeta = resolveClaimMeta(candidatePk, { preferredEpoch: report.targetEpoch });
+    if (!authorMeta.authorPkHex) {
+      return {
+        targetVerification: TargetVerification.Unverified,
+        targetEpoch: report.targetEpoch,
+        targetAuthorPkHex: null,
+        targetAuthorClaimSeq: null,
+        targetAuthorHandle: null,
+        verifiedSnippet: '',
+      };
+    }
+    return {
+      targetVerification: TargetVerification.VerifiedMember,
+      targetEpoch: report.targetEpoch,
+      targetAuthorPkHex: authorMeta.authorPkHex,
+      targetAuthorClaimSeq: authorMeta.authorClaimSeq,
+      targetAuthorHandle: authorMeta.authorHandle,
+      verifiedSnippet: '',
+    };
+  }
+
+  return {
+    targetVerification: TargetVerification.Unverified,
+    targetEpoch: report.targetEpoch,
+    targetAuthorPkHex: null,
+    targetAuthorClaimSeq: null,
+    targetAuthorHandle: null,
+    verifiedSnippet: '',
+  };
+}
+
+/**
  * Decrypts and strictly verifies an Abuse Report or Resolution item from `content/responses`.
- * `stewardKeys` is an array of `{ id: 'admin:0' | 'mod:<pkHex>', secretKey: Uint8Array }`.
+ * Requires both the epoch `boardKey` (outer AEAD layer preventing operator forgery) and at least
+ * one matching steward X-Wing secret key (`stewardKeys`).
  */
 export async function openAndVerifyReportItem({
   rawItem,
+  boardKey,
   stewardKeys = [],
   deploymentId,
   epoch,
   protocolState,
   resolvedHandles = null,
+  verifiedTargets = null,
 }) {
   const objectId = typeof rawItem?.object_id === 'string' ? rawItem.object_id.toLowerCase() : '';
   const targetHash = typeof rawItem?.target_hash === 'string' ? rawItem.target_hash.toLowerCase() : '';
@@ -499,14 +778,32 @@ export async function openAndVerifyReportItem({
   if (!HEX_32B_RE.test(objectId) || targetHash !== expectedTarget) {
     return { ok: false, reason: ReportRejectReason.WrongTargetHash };
   }
-  if (typeof rawItem?.ciphertext !== 'string' || !rawItem.ciphertext) {
+  if (
+    !(boardKey instanceof Uint8Array)
+    || boardKey.length !== 32
+    || typeof rawItem?.ciphertext !== 'string'
+    || !rawItem.ciphertext
+    || rawItem.ciphertext.length % 2 !== 0
+  ) {
     return { ok: false, reason: ReportRejectReason.DecryptFailed };
   }
 
   let env;
   try {
     const rawBytes = hexToBytes(rawItem.ciphertext.toLowerCase());
-    env = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes));
+    if (rawBytes.length < GCM_IV_LEN + 16) {
+      return { ok: false, reason: ReportRejectReason.DecryptFailed };
+    }
+    const outerIv = rawBytes.slice(0, GCM_IV_LEN);
+    const outerCt = rawBytes.slice(GCM_IV_LEN);
+    const reportBoardKey = deriveReportBoardKey(boardKey, deploymentId, epoch);
+    const outerKey = await globalThis.crypto.subtle.importKey('raw', reportBoardKey, 'AES-GCM', false, ['decrypt']);
+    const innerBytes = new Uint8Array(await globalThis.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: outerIv, additionalData: reportOuterAad({ deploymentId, epoch, objectId }) },
+      outerKey,
+      outerCt,
+    ));
+    env = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(innerBytes));
   } catch {
     return { ok: false, reason: ReportRejectReason.DecryptFailed };
   }
@@ -573,7 +870,7 @@ export async function openAndVerifyReportItem({
     ) {
       return { ok: false, reason: ReportRejectReason.BadPayload };
     }
-    const targetAuthorPkHex = typeof parsed.targetAuthorPkHex === 'string' && HEX_32B_RE.test(parsed.targetAuthorPkHex.toLowerCase())
+    const claimedTargetAuthorPkHex = typeof parsed.targetAuthorPkHex === 'string' && HEX_32B_RE.test(parsed.targetAuthorPkHex.toLowerCase())
       ? parsed.targetAuthorPkHex.toLowerCase()
       : null;
 
@@ -596,7 +893,17 @@ export async function openAndVerifyReportItem({
         note: cleanEvidence.note,
         senderSig: cleanEvidence.senderSig,
       });
-      const authorMatches = Boolean(targetAuthorPkHex && cleanEvidence.senderPkHex === targetAuthorPkHex);
+      // Accused contact signer MUST be a verified on-log Primary claim in the evidence epoch.
+      const onLogEvidenceClaim = resolveOnLogPrimaryClaim({
+        protocolState,
+        personaPkHex: cleanEvidence.senderPkHex,
+        requiredEpoch: BigInt(cleanEvidence.epoch),
+      });
+      const authorMatches = Boolean(
+        onLogEvidenceClaim
+        && claimedTargetAuthorPkHex
+        && cleanEvidence.senderPkHex === claimedTargetAuthorPkHex,
+      );
       evidenceStatus = (sigMatches && authorMatches)
         ? EvidenceVerification.VerifiedSignedContact
         : EvidenceVerification.InvalidSignedContact;
@@ -621,6 +928,9 @@ export async function openAndVerifyReportItem({
         return { ok: false, reason: ReportRejectReason.UnknownClaim };
       }
       reporterPkHex = claim.pk.toLowerCase();
+      if (isModeratedAuthor({ protocolState, personaPkHex: reporterPkHex })) {
+        return { ok: false, reason: ReportRejectReason.AuthorModerated };
+      }
       reporterClaimSeq = parsed.reporterClaimSeq;
       const sigPreimage = submitReportSigPreimage({
         deploymentId,
@@ -629,7 +939,7 @@ export async function openAndVerifyReportItem({
         targetKind: parsed.targetKind,
         targetId: parsed.targetId,
         targetEpoch: parsed.targetEpoch,
-        targetAuthorPkHex,
+        targetAuthorPkHex: claimedTargetAuthorPkHex,
         reason: parsed.reason,
         note: typeof parsed.note === 'string' ? parsed.note : '',
         contactEvidence: cleanEvidence,
@@ -646,33 +956,37 @@ export async function openAndVerifyReportItem({
       reporterHandle = findHandleForPk(resolvedHandles, reporterPkHex);
     }
 
-    const resolvedTargetHandle = findHandleForPk(resolvedHandles, targetAuthorPkHex)
-      ?? (typeof parsed.targetAuthorHandle === 'string' ? parsed.targetAuthorHandle : null);
+    const baseItem = {
+      op: ReportOp.SubmitReport,
+      objectId,
+      epoch: String(ep),
+      createdAt,
+      targetKind: parsed.targetKind,
+      targetId: parsed.targetId,
+      targetEpoch: String(parsed.targetEpoch ?? ep),
+      claimedTargetAuthorPkHex,
+      reason: parsed.reason,
+      note: typeof parsed.note === 'string' ? parsed.note : '',
+      contactEvidence: cleanEvidence,
+      evidenceStatus,
+      reporterAttribution: parsed.reporterAttribution,
+      reporterClaimSeq,
+      reporterPkHex,
+      reporterHandle,
+    };
+
+    const resolvedTarget = resolveVerifiedReportTarget({
+      report: baseItem,
+      verifiedTargets,
+      protocolState,
+      resolvedHandles,
+    });
 
     return {
       ok: true,
       item: {
-        op: ReportOp.SubmitReport,
-        objectId,
-        epoch: String(ep),
-        createdAt,
-        targetKind: parsed.targetKind,
-        targetId: parsed.targetId,
-        targetEpoch: String(parsed.targetEpoch ?? ep),
-        targetAuthorPkHex,
-        targetAuthorClaimSeq: typeof parsed.targetAuthorClaimSeq === 'string' && DECIMAL_RE.test(parsed.targetAuthorClaimSeq)
-          ? parsed.targetAuthorClaimSeq
-          : null,
-        targetAuthorHandle: resolvedTargetHandle,
-        targetSnippet: typeof parsed.targetSnippet === 'string' ? parsed.targetSnippet : '',
-        reason: parsed.reason,
-        note: typeof parsed.note === 'string' ? parsed.note : '',
-        contactEvidence: cleanEvidence,
-        evidenceStatus,
-        reporterAttribution: parsed.reporterAttribution,
-        reporterClaimSeq,
-        reporterPkHex,
-        reporterHandle,
+        ...baseItem,
+        ...resolvedTarget,
       },
     };
   }

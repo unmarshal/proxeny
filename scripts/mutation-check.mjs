@@ -2138,6 +2138,22 @@ const MUTANTS = [
     replacement: '  if (false) {}',
     description: 'bootstrap-v2 init silently overwrites existing genesis.json without --force',
   },
+  {
+    id: 'GU06',
+    file: 'pwa/v2/unread.mjs',
+    suite: 'tests/v2/guide_and_unread.mjs',
+    target: 'export function shouldAllowTabSession({ hasSavedPasskey = false, hasSavedPassphrase = false } = {}) {\n  return !hasSavedPasskey && !hasSavedPassphrase;\n}',
+    replacement: 'export function shouldAllowTabSession() {\n  return true;\n}',
+    description: 'shouldAllowTabSession permits sessionStorage bypass even when passkey or passphrase is configured',
+  },
+  {
+    id: 'GU07',
+    file: 'pwa/v2/board.mjs',
+    suite: 'tests/v2/settings_and_jobs.mjs',
+    target: '  const authorPkHex = claim.pk.toLowerCase();\n  if (isModeratedAuthor({ protocolState, personaPkHex: authorPkHex })) {\n    return { ok: false, reason: BoardRejectReason.AuthorModerated };\n  }',
+    replacement: '  const authorPkHex = claim.pk.toLowerCase();',
+    description: 'openAndVerifyBoardItem fails to drop content signed by a server-muted or ban-suspended inner author',
+  },
 
   // --- pwa/v2/community_settings.mjs & pwa/v2/jobs.mjs ---
   {
@@ -2284,8 +2300,8 @@ const MUTANTS = [
     id: 'RP03',
     file: 'pwa/v2/reports.mjs',
     suite: 'tests/v2/reports.mjs',
-    target: '      const authorMatches = Boolean(targetAuthorPkHex && cleanEvidence.senderPkHex === targetAuthorPkHex);',
-    replacement: '      const authorMatches = true;',
+    target: '      const authorMatches = Boolean(\n        onLogEvidenceClaim\n        && claimedTargetAuthorPkHex\n        && cleanEvidence.senderPkHex === claimedTargetAuthorPkHex,\n      );',
+    replacement: '      const authorMatches = Boolean(onLogEvidenceClaim);',
     description: 'openAndVerifyReportItem accepts contact evidence signed by someone other than the reported member',
   },
   {
@@ -2303,6 +2319,30 @@ const MUTANTS = [
     target: '      if (!sigOk) {\n        return { ok: false, reason: ReportRejectReason.InvalidReporterSig };\n      }',
     replacement: '      if (false) {}',
     description: 'openAndVerifyReportItem accepts forged reporter Ed25519 signature on named abuse report',
+  },
+  {
+    id: 'RP06',
+    file: 'pwa/v2/reports.mjs',
+    suite: 'tests/v2/reports.mjs',
+    target: '      const authorMatches = Boolean(\n        onLogEvidenceClaim\n        && claimedTargetAuthorPkHex\n        && cleanEvidence.senderPkHex === claimedTargetAuthorPkHex,\n      );',
+    replacement: '      const authorMatches = Boolean(claimedTargetAuthorPkHex && cleanEvidence.senderPkHex === claimedTargetAuthorPkHex);',
+    description: 'openAndVerifyReportItem marks throwaway off-log key contact evidence as VerifiedSignedContact',
+  },
+  {
+    id: 'RP07',
+    file: 'pwa/v2/reports.mjs',
+    suite: 'tests/v2/reports.mjs',
+    target: '    if (!verifiedObj) {\n      return {\n        targetVerification: TargetVerification.Unverified,\n        targetEpoch: report.targetEpoch,\n        targetAuthorPkHex: null,\n        targetAuthorClaimSeq: null,\n        targetAuthorHandle: null,\n        verifiedSnippet: \'\',\n      };\n    }',
+    replacement: '    if (!verifiedObj) {\n      return {\n        targetVerification: TargetVerification.VerifiedObject,\n        targetEpoch: report.targetEpoch,\n        targetAuthorPkHex: report.claimedTargetAuthorPkHex ?? null,\n        targetAuthorClaimSeq: null,\n        targetAuthorHandle: null,\n        verifiedSnippet: \'\',\n      };\n    }',
+    description: 'resolveVerifiedReportTarget treats non-existent reported object as verified instead of Unverified',
+  },
+  {
+    id: 'RP08',
+    file: 'pwa/v2/reports.mjs',
+    suite: 'tests/v2/reports.mjs',
+    target: '      if (isModeratedAuthor({ protocolState, personaPkHex: reporterPkHex })) {\n        return { ok: false, reason: ReportRejectReason.AuthorModerated };\n      }',
+    replacement: '      if (false) {}',
+    description: 'openAndVerifyReportItem accepts named abuse report from a server-muted or suspended reporter',
   },
 
   // --- scripts/mutation-check.mjs ---

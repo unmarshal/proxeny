@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ed25519 } from '@noble/curves/ed25519.js';
-import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import { deriveAdminKemKeypair, deriveEpochKemKeypair, digest } from '../../sdk/v2/crypto.mjs';
 import { encodeBase64 } from '../../sdk/v2/tlog.mjs';
-import { PersonaSlot } from '../../sdk/v2/types.mjs';
+import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
 import { deriveAdminSigningKeypairs, deriveModeratorSigningKeypairs } from '../../pwa/v2/admin.mjs';
 import {
   deriveIntroHid,
@@ -14,6 +15,7 @@ import {
   sealIntroContact,
 } from '../../pwa/v2/intro.mjs';
 import {
+  buildVerifiedTargetsIndex,
   collectStewardRecipients,
   deriveReportsTargetHash,
   EvidenceVerification,
@@ -26,9 +28,12 @@ import {
   ReportTargetKind,
   sealAbuseReport,
   sealReportResolution,
+  TargetVerification,
 } from '../../pwa/v2/reports.mjs';
 
 const DEPLOYMENT = 'abuse-reports-test-v2';
+const BOARD_KEY = new Uint8Array(32).fill(0x5c);
+const WRONG_BOARD_KEY = new Uint8Array(32).fill(0x9f);
 
 function makeActor(seedByte, claimSeq, handle) {
   const entropy = new Uint8Array(16).fill(seedByte);
@@ -117,6 +122,7 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   const reportId = 'aa'.repeat(32);
   const targetHash = deriveReportsTargetHash(DEPLOYMENT, 1n);
   const reportCt = await sealAbuseReport({
+    boardKey: BOARD_KEY,
     recipients,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -125,9 +131,6 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
     targetId: hid,
     targetEpoch: 1n,
     targetAuthorPkHex: offender.pkHex,
-    targetAuthorClaimSeq: String(offender.claimSeq),
-    targetAuthorHandle: offender.handle,
-    targetSnippet: 'Fake Name — lol-gotcha@invalid',
     reason: ReportReason.FakeContact,
     note: 'Deposited bogus contact info during mutual reveal.',
     contactEvidence: {
@@ -158,6 +161,7 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
 
   const asAdmin = await openAndVerifyReportItem({
     rawItem: rawReport,
+    boardKey: BOARD_KEY,
     stewardKeys: adminKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -166,12 +170,15 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   });
   assert.equal(asAdmin.ok, true);
   assert.equal(asAdmin.item.evidenceStatus, EvidenceVerification.VerifiedSignedContact);
+  assert.equal(asAdmin.item.targetVerification, TargetVerification.VerifiedContactEvidence);
   assert.equal(asAdmin.item.reporterHandle, 'rachel-rep');
   assert.equal(asAdmin.item.targetAuthorHandle, 'oscar-bad');
+  assert.equal(asAdmin.item.targetAuthorClaimSeq, String(offender.claimSeq));
   assert.equal(asAdmin.item.contactEvidence.contact, 'lol-gotcha@invalid');
 
   const asMod = await openAndVerifyReportItem({
     rawItem: rawReport,
+    boardKey: BOARD_KEY,
     stewardKeys: modKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -180,10 +187,12 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   });
   assert.equal(asMod.ok, true);
   assert.equal(asMod.item.evidenceStatus, EvidenceVerification.VerifiedSignedContact);
+  assert.equal(asMod.item.targetVerification, TargetVerification.VerifiedContactEvidence);
 
   // Guard 1: Non-steward cannot decrypt
   const asBystander = await openAndVerifyReportItem({
     rawItem: rawReport,
+    boardKey: BOARD_KEY,
     stewardKeys: bystanderKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -193,9 +202,34 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   assert.equal(asBystander.ok, false);
   assert.equal(asBystander.reason, ReportRejectReason.DecryptFailed);
 
+  // Guard 1b: Missing or wrong boardKey fails closed (prevents Coordinator from forging reports!)
+  const wrongBoardKey = await openAndVerifyReportItem({
+    rawItem: rawReport,
+    boardKey: WRONG_BOARD_KEY,
+    stewardKeys: adminKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(wrongBoardKey.ok, false);
+  assert.equal(wrongBoardKey.reason, ReportRejectReason.DecryptFailed);
+
+  const missingBoardKey = await openAndVerifyReportItem({
+    rawItem: rawReport,
+    stewardKeys: adminKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(missingBoardKey.ok, false);
+  assert.equal(missingBoardKey.reason, ReportRejectReason.DecryptFailed);
+
   // Guard 2: Wrong target_hash fails closed
   const wrongTarget = await openAndVerifyReportItem({
     rawItem: { ...rawReport, target_hash: 'ff'.repeat(32) },
+    boardKey: BOARD_KEY,
     stewardKeys: adminKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -208,6 +242,7 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   // Guard 3: Cross-objectId AAD transplant fails closed
   const transplanted = await openAndVerifyReportItem({
     rawItem: { ...rawReport, object_id: 'bb'.repeat(32) },
+    boardKey: BOARD_KEY,
     stewardKeys: adminKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -217,9 +252,10 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   assert.equal(transplanted.ok, false);
   assert.equal(transplanted.reason, ReportRejectReason.DecryptFailed);
 
-  // Guard 4: Tampered contact evidence (framing attempt) -> InvalidSignedContact!
+  // Guard 4: Tampered contact evidence (framing attempt) -> InvalidSignedContact + Unverified!
   const tamperedId = 'cc'.repeat(32);
   const tamperedCt = await sealAbuseReport({
+    boardKey: BOARD_KEY,
     recipients,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -245,6 +281,7 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   });
   const openedTampered = await openAndVerifyReportItem({
     rawItem: { object_id: tamperedId, target_hash: targetHash, created_at: 120, ciphertext: bytesToHex(tamperedCt) },
+    boardKey: BOARD_KEY,
     stewardKeys: adminKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -253,10 +290,13 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   });
   assert.equal(openedTampered.ok, true);
   assert.equal(openedTampered.item.evidenceStatus, EvidenceVerification.InvalidSignedContact);
+  assert.equal(openedTampered.item.targetVerification, TargetVerification.Unverified);
+  assert.equal(openedTampered.item.targetAuthorPkHex, null);
 
-  // Guard 5: Attaching offender's valid signature while accusing bystander -> InvalidSignedContact!
+  // Guard 5: Attaching offender's valid signature while accusing bystander -> InvalidSignedContact + Unverified!
   const framedBystanderId = 'cd'.repeat(32);
   const framedBystanderCt = await sealAbuseReport({
+    boardKey: BOARD_KEY,
     recipients,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -282,6 +322,7 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   });
   const openedFramed = await openAndVerifyReportItem({
     rawItem: { object_id: framedBystanderId, target_hash: targetHash, created_at: 120, ciphertext: bytesToHex(framedBystanderCt) },
+    boardKey: BOARD_KEY,
     stewardKeys: adminKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -290,10 +331,205 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   });
   assert.equal(openedFramed.ok, true);
   assert.equal(openedFramed.item.evidenceStatus, EvidenceVerification.InvalidSignedContact);
+  assert.equal(openedFramed.item.targetVerification, TargetVerification.Unverified);
+
+  // Guard 5b (Finding 3 PoC): Throwaway key NOT in protocolState.claims CANNOT forge VerifiedSignedContact
+  // or attach a reporter-supplied handle like @victim!
+  const throwaway = makeActor(0x99, 999, 'throwaway');
+  const throwawayRole = resolveIntroRoleAndKeys({ viewerPkHex: reporter.pkHex, peerPkHex: throwaway.pkHex });
+  const throwawayHid = deriveIntroHid({
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    reqPkHex: throwawayRole.reqPkHex,
+    respPkHex: throwawayRole.respPkHex,
+  });
+  const throwawaySealed = await sealIntroContact({
+    recipientKemPub: reporter.epochKem.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: throwawayHid,
+    role: throwawayRole.peerRole,
+    contact: { name: 'Fabricated Victim', contact: 'framed@example.com', note: 'fake threat' },
+    personaSeed: throwaway.personaSeed,
+  });
+  const throwawayOpened = await openAndVerifyIntroContact({
+    ciphertextHex: bytesToHex(throwawaySealed.ciphertext),
+    expectedPackageHash: throwawaySealed.packageHash,
+    recipientSecretKey: reporter.epochKem.secretKey,
+    senderPkHex: throwaway.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: throwawayHid,
+    senderRole: throwawayRole.peerRole,
+  });
+  assert.equal(throwawayOpened.ok, true);
+  const forgedThrowawayId = 'cf'.repeat(32);
+  // Hand-craft raw payload including legacy untrusted targetAuthorHandle/targetAuthorClaimSeq/targetSnippet fields!
+  const craftedPayload = {
+    op: 'submit_report',
+    targetKind: ReportTargetKind.ContactReveal,
+    targetId: throwawayHid,
+    targetEpoch: '1',
+    targetAuthorPkHex: throwaway.pkHex,
+    targetAuthorHandle: 'carol-other',
+    targetAuthorClaimSeq: String(bystander.claimSeq),
+    targetSnippet: 'FABRICATED QUOTE',
+    reason: ReportReason.FakeContact,
+    note: 'Trying to frame @carol-other',
+    contactEvidence: {
+      hid: throwawayHid,
+      epoch: '1',
+      senderRole: throwawayOpened.contact.senderRole,
+      senderPkHex: throwaway.pkHex,
+      name: throwawayOpened.contact.name,
+      contact: throwawayOpened.contact.contact,
+      note: throwawayOpened.contact.note,
+      senderSig: throwawayOpened.contact.senderSig,
+    },
+    reporterAttribution: ReportAttribution.Anonymous,
+  };
+  // Encrypt craftedPayload using real boardKey + steward KEM to simulate a malicious member.
+  const dek = new Uint8Array(32).fill(7);
+  const innerIv = new Uint8Array(12).fill(8);
+  const innerAad = canonical(['proxeny-report-aead-v2', DEPLOYMENT, '1', forgedThrowawayId]);
+  const innerKey = await globalThis.crypto.subtle.importKey('raw', dek, 'AES-GCM', false, ['encrypt']);
+  const innerCt = new Uint8Array(await globalThis.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: innerIv, additionalData: innerAad },
+    innerKey,
+    utf8ToBytes(JSON.stringify(craftedPayload)),
+  ));
+  const encap = xwing.encapsulate(adminKem.publicKey);
+  const wAad = canonical(['proxeny-report-wrap-v2', DEPLOYMENT, '1', forgedThrowawayId, 'admin:0']);
+  const wCombined = new Uint8Array(encap.sharedSecret.length + wAad.length);
+  wCombined.set(encap.sharedSecret, 0);
+  wCombined.set(wAad, encap.sharedSecret.length);
+  const wKey = await globalThis.crypto.subtle.importKey('raw', sha256(wCombined), 'AES-GCM', false, ['encrypt']);
+  const wIv = new Uint8Array(12).fill(9);
+  const wCt = new Uint8Array(await globalThis.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: wIv, additionalData: wAad },
+    wKey,
+    dek,
+  ));
+  const innerJson = utf8ToBytes(JSON.stringify({
+    v: 2,
+    iv: encodeBase64(innerIv),
+    ct: encodeBase64(innerCt),
+    wraps: [{ id: 'admin:0', kemCt: encodeBase64(encap.cipherText), iv: encodeBase64(wIv), ct: encodeBase64(wCt) }],
+  }));
+  const outerDomain = canonical(['proxeny-report-board-key-v2', DEPLOYMENT, '1']);
+  const outerComb = new Uint8Array(BOARD_KEY.length + outerDomain.length);
+  outerComb.set(BOARD_KEY, 0);
+  outerComb.set(outerDomain, BOARD_KEY.length);
+  const outerKey = await globalThis.crypto.subtle.importKey('raw', sha256(outerComb), 'AES-GCM', false, ['encrypt']);
+  const outerIv = new Uint8Array(12).fill(10);
+  const outerAad = canonical(['proxeny-report-outer-v2', DEPLOYMENT, '1', forgedThrowawayId]);
+  const outerCt = new Uint8Array(await globalThis.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: outerIv, additionalData: outerAad },
+    outerKey,
+    innerJson,
+  ));
+  const openedThrowaway = await openAndVerifyReportItem({
+    rawItem: {
+      object_id: forgedThrowawayId,
+      target_hash: targetHash,
+      created_at: 125,
+      ciphertext: bytesToHex(concatBytes(outerIv, outerCt)),
+    },
+    boardKey: BOARD_KEY,
+    stewardKeys: adminKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(openedThrowaway.ok, true);
+  assert.equal(openedThrowaway.item.evidenceStatus, EvidenceVerification.InvalidSignedContact);
+  assert.equal(openedThrowaway.item.targetVerification, TargetVerification.Unverified);
+  assert.equal(openedThrowaway.item.targetAuthorHandle, null);
+  assert.equal(openedThrowaway.item.targetAuthorPkHex, null);
+  assert.equal(openedThrowaway.item.targetAuthorClaimSeq, null);
+  assert.equal(openedThrowaway.item.verifiedSnippet, '');
+
+  // Guard 5c (Finding 4 PoC): Content reports MUST resolve strictly against locally verified projections!
+  const realPostId = '22'.repeat(32);
+  const fakePostId = '99'.repeat(32);
+  const verifiedTargets = buildVerifiedTargetsIndex({
+    posts: [{
+      objectId: realPostId,
+      epoch: '1',
+      authorPkHex: offender.pkHex,
+      authorClaimSeq: String(offender.claimSeq),
+      authorHandle: offender.handle,
+      subject: 'Actual subject',
+      body: 'Actual verified post body',
+    }],
+  });
+  // Case A: Non-existent targetId -> Unverified, zero snippet, zero author!
+  const fakeTargetId = 'c1'.repeat(32);
+  const fakeTargetCt = await sealAbuseReport({
+    boardKey: BOARD_KEY,
+    recipients,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: fakeTargetId,
+    targetKind: ReportTargetKind.Post,
+    targetId: fakePostId,
+    targetAuthorPkHex: bystander.pkHex,
+    reason: ReportReason.Harassment,
+    note: 'Fabricated post report',
+    reporterAttribution: ReportAttribution.Anonymous,
+  });
+  const openedFakeTarget = await openAndVerifyReportItem({
+    rawItem: { object_id: fakeTargetId, target_hash: targetHash, created_at: 130, ciphertext: bytesToHex(fakeTargetCt) },
+    boardKey: BOARD_KEY,
+    stewardKeys: adminKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    verifiedTargets,
+  });
+  assert.equal(openedFakeTarget.ok, true);
+  assert.equal(openedFakeTarget.item.targetVerification, TargetVerification.Unverified);
+  assert.equal(openedFakeTarget.item.targetAuthorPkHex, null);
+  assert.equal(openedFakeTarget.item.targetAuthorHandle, null);
+  assert.equal(openedFakeTarget.item.verifiedSnippet, '');
+
+  // Case B: Real post targetId where reporter accuses bystander -> resolves to REAL post author (offender) & real excerpt!
+  const spoofedAuthorId = 'c2'.repeat(32);
+  const spoofedAuthorCt = await sealAbuseReport({
+    boardKey: BOARD_KEY,
+    recipients,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: spoofedAuthorId,
+    targetKind: ReportTargetKind.Post,
+    targetId: realPostId,
+    targetAuthorPkHex: bystander.pkHex,
+    reason: ReportReason.Harassment,
+    note: 'Accusing wrong person',
+    reporterAttribution: ReportAttribution.Anonymous,
+  });
+  const openedSpoofedAuthor = await openAndVerifyReportItem({
+    rawItem: { object_id: spoofedAuthorId, target_hash: targetHash, created_at: 131, ciphertext: bytesToHex(spoofedAuthorCt) },
+    boardKey: BOARD_KEY,
+    stewardKeys: adminKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    verifiedTargets,
+  });
+  assert.equal(openedSpoofedAuthor.ok, true);
+  assert.equal(openedSpoofedAuthor.item.targetVerification, TargetVerification.VerifiedObject);
+  assert.equal(openedSpoofedAuthor.item.targetAuthorPkHex, offender.pkHex);
+  assert.equal(openedSpoofedAuthor.item.targetAuthorHandle, 'oscar-bad');
+  assert.equal(openedSpoofedAuthor.item.verifiedSnippet, 'Actual subject — Actual verified post body');
 
   // Guard 6: Forged reporter signature (wrong seed for claimSeq) -> InvalidReporterSig!
   const forgedRepId = 'ce'.repeat(32);
   const forgedRepCt = await sealAbuseReport({
+    boardKey: BOARD_KEY,
     recipients,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -308,6 +544,7 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   });
   const openedForgedRep = await openAndVerifyReportItem({
     rawItem: { object_id: forgedRepId, target_hash: targetHash, created_at: 120, ciphertext: bytesToHex(forgedRepCt) },
+    boardKey: BOARD_KEY,
     stewardKeys: adminKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -317,15 +554,35 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   assert.equal(openedForgedRep.ok, false);
   assert.equal(openedForgedRep.reason, ReportRejectReason.InvalidReporterSig);
 
-  // 4. Anonymous board report hides reporter identity completely
+  // Guard 6b: Named report from a server-muted reporter -> AuthorModerated!
+  const mutedState = {
+    ...protocolState,
+    moderationLog: new Map([
+      [1n, { kind: 'MutePersona', epoch: '1', target_persona_pk: reporter.pkHex }],
+    ]),
+  };
+  const openedFromMuted = await openAndVerifyReportItem({
+    rawItem: rawReport,
+    boardKey: BOARD_KEY,
+    stewardKeys: adminKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: mutedState,
+    resolvedHandles,
+  });
+  assert.equal(openedFromMuted.ok, false);
+  assert.equal(openedFromMuted.reason, ReportRejectReason.AuthorModerated);
+
+  // 4. Anonymous board report hides reporter identity completely and resolves verified post
   const anonId = 'dd'.repeat(32);
   const anonCt = await sealAbuseReport({
+    boardKey: BOARD_KEY,
     recipients,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
     objectId: anonId,
     targetKind: ReportTargetKind.Post,
-    targetId: '22'.repeat(32),
+    targetId: realPostId,
     targetAuthorPkHex: offender.pkHex,
     reason: ReportReason.Harassment,
     note: 'Please review',
@@ -333,20 +590,24 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   });
   const openedAnon = await openAndVerifyReportItem({
     rawItem: { object_id: anonId, target_hash: targetHash, created_at: 180, ciphertext: bytesToHex(anonCt) },
+    boardKey: BOARD_KEY,
     stewardKeys: modKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
     protocolState,
     resolvedHandles,
+    verifiedTargets,
   });
   assert.equal(openedAnon.ok, true);
   assert.equal(openedAnon.item.reporterAttribution, ReportAttribution.Anonymous);
   assert.equal(openedAnon.item.reporterPkHex, null);
   assert.equal(openedAnon.item.reporterHandle, null);
+  assert.equal(openedAnon.item.targetVerification, TargetVerification.VerifiedObject);
 
   // 5. Steward-signed ResolveReport works for Admin & Mod, and rejects unauthorized members!
   const unauthResId = 'ee'.repeat(32);
   const unauthResCt = await sealReportResolution({
+    boardKey: BOARD_KEY,
     recipients,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -358,6 +619,7 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   });
   const openedUnauthRes = await openAndVerifyReportItem({
     rawItem: { object_id: unauthResId, target_hash: targetHash, created_at: 120, ciphertext: bytesToHex(unauthResCt) },
+    boardKey: BOARD_KEY,
     stewardKeys: adminKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -369,6 +631,7 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
 
   const modResId = 'ef'.repeat(32);
   const modResCt = await sealReportResolution({
+    boardKey: BOARD_KEY,
     recipients,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -381,6 +644,7 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   });
   const openedModRes = await openAndVerifyReportItem({
     rawItem: { object_id: modResId, target_hash: targetHash, created_at: 120, ciphertext: bytesToHex(modResCt) },
+    boardKey: BOARD_KEY,
     stewardKeys: adminKeys,
     deploymentId: DEPLOYMENT,
     epoch: 1n,

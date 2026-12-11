@@ -6,6 +6,7 @@ import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
 import { BoardRejectReason, XWING_CIPHERTEXT_BYTES, XWING_PUBKEY_BYTES } from './board.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
+import { isModeratedAuthor } from './unread.mjs';
 
 const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const HEX_64B_RE = /^[0-9a-f]{128}$/u;
@@ -363,6 +364,9 @@ export async function openAndVerifyDirectMessage({
   }
 
   const senderPkHex = senderClaim.pk.toLowerCase();
+  if (isModeratedAuthor({ protocolState, personaPkHex: senderPkHex })) {
+    return { ok: false, reason: BoardRejectReason.AuthorModerated };
+  }
   const recipientPkHex = recipientClaim.pk.toLowerCase();
 
   // Bind verified threadHash to the exact authenticated (sender, recipient) pair.

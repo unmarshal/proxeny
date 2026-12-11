@@ -6,6 +6,7 @@ import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
 import { BoardRejectReason, deriveBoardContentKey } from './board.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
+import { isModeratedAuthor } from './unread.mjs';
 
 const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const HEX_64B_RE = /^[0-9a-f]{128}$/u;
@@ -219,6 +220,9 @@ export async function openAndVerifyPollItem({
   }
 
   const authorPkHex = claim.pk.toLowerCase();
+  if (isModeratedAuthor({ protocolState, personaPkHex: authorPkHex })) {
+    return { ok: false, reason: BoardRejectReason.AuthorModerated };
+  }
   const sigPreimage = pollAuthorSigPreimage({
     deploymentId,
     epoch: ep,

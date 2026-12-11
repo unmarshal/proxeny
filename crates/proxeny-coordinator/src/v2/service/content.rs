@@ -11,7 +11,7 @@ use proxeny_core::{
         },
         pow::{CallerCredential, PowScope, RouteBodyClass},
         state::poll_vote_statement,
-        types::Bn254Scalar,
+        types::{Bn254Scalar, PersonaSlot},
     },
 };
 use serde_json::json;

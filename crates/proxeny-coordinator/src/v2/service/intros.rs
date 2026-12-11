@@ -17,7 +17,10 @@ use proxeny_core::{
         payloads::{canonical_json_bytes, quantize_timestamp_60s},
         pow::{CallerCredential, PowScope, RouteBodyClass},
         state::verify_semaphore_proof,
-        types::{Bn254Scalar, Ed25519PubKeyBytes, Ed25519SigBytes, Epoch, LogSeq, Sha256Digest},
+        types::{
+            Bn254Scalar, Ed25519PubKeyBytes, Ed25519SigBytes, Epoch, LogSeq, PersonaSlot,
+            Sha256Digest,
+        },
     },
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -134,6 +137,9 @@ fn verify_intro_deposit(
     let claim = state
         .claim_at(s.claim_seq)
         .ok_or_else(|| invalid("Unknown author claim"))?;
+    if claim.slot != PersonaSlot::Primary {
+        return Err(invalid("Introduction requires primary persona claim"));
+    }
     if claim.epoch != s.epoch || state.is_suspended_persona(&claim.persona_pk) {
         return Err(invalid("Inactive author claim"));
     }

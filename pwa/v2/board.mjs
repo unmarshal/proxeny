@@ -6,6 +6,7 @@ import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { decodeBase64, encodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
+import { isModeratedAuthor } from './unread.mjs';
 
 const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const HEX_64B_RE = /^[0-9a-f]{128}$/u;
@@ -64,6 +65,7 @@ export const BoardRejectReason = Object.freeze({
   DecryptFailed: 'decrypt_failed',
   InvalidPayload: 'invalid_payload',
   UnknownAuthorClaim: 'unknown_author_claim',
+  AuthorModerated: 'author_moderated',
   InvalidAuthorSig: 'invalid_author_sig',
 });
 
@@ -529,6 +531,9 @@ export async function openAndVerifyBoardItem({
   }
 
   const authorPkHex = claim.pk.toLowerCase();
+  if (isModeratedAuthor({ protocolState, personaPkHex: authorPkHex })) {
+    return { ok: false, reason: BoardRejectReason.AuthorModerated };
+  }
   const sigPreimage = boardAuthorSigPreimage({
     deploymentId,
     epoch: ep,
@@ -1051,6 +1056,9 @@ export async function openAndVerifyPrivateReply({
     : null;
   if (!claim || BigInt(claim.epoch) !== ep || Number(claim.slot) !== PersonaSlot.Primary || typeof claim.pk !== 'string') {
     return { ok: false, reason: BoardRejectReason.UnknownAuthorClaim };
+  }
+  if (isModeratedAuthor({ protocolState, personaPkHex: claim.pk.toLowerCase() })) {
+    return { ok: false, reason: BoardRejectReason.AuthorModerated };
   }
 
   const senderPkHex = claim.pk.toLowerCase();

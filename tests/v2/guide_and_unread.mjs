@@ -20,11 +20,14 @@ import {
   buildServerMuteAction,
   countUnreadDirectMessages,
   countUnreadPrivateReplies,
+  isModeratedAuthor,
   isServerMutedPersona,
+  isSuspendedPersona,
   mergeSeenObjectIds,
   parseTabSession,
   serializeTabSession,
   ServerMuteOp,
+  shouldAllowTabSession,
 } from '../../pwa/v2/unread.mjs';
 import { runInit } from '../../scripts/bootstrap-v2.mjs';
 import { d, fill } from './fixtures.mjs';
@@ -111,16 +114,35 @@ test('unread watermarks, genesis-bound tab session, and server person-moderation
   // mergeSeenObjectIds deduplicates, filters malformed IDs, and caps length.
   assert.deepEqual(mergeSeenObjectIds([id1], ['not-hex', id1, id2, id3], 2), [id2, id3]);
 
-  // Tab session codec binds strictly to expectedGenesisHash.
+  // Tab session codec binds strictly to expectedGenesisHash and strips any legacy vault snapshots.
   const entropyHex = 'ab'.repeat(16);
   const genesisHash = 'cd'.repeat(32);
-  const encoded = serializeTabSession({ entropyHex, genesisHash });
+  const encoded = serializeTabSession({
+    entropyHex,
+    genesisHash,
+    snapshot: { boardKeys: { 1: '11'.repeat(32) }, revealedContacts: { ['22'.repeat(32)]: { name: 'Leak' } } },
+  });
+  assert.equal(encoded.includes('boardKeys'), false);
+  assert.equal(encoded.includes('revealedContacts'), false);
   assert.deepEqual(parseTabSession(encoded, genesisHash), { entropyHex, genesisHash });
+  const legacyRaw = JSON.stringify({
+    v: 2,
+    entropyHex,
+    genesisHash,
+    snapshot: { boardKeys: { 1: '11'.repeat(32) } },
+  });
+  assert.deepEqual(parseTabSession(legacyRaw, genesisHash), { entropyHex, genesisHash });
   assert.equal(parseTabSession(encoded, 'ef'.repeat(32)), null);
   assert.equal(parseTabSession('not-json', genesisHash), null);
   assert.throws(() => serializeTabSession({ entropyHex: 'short', genesisHash }), /Invalid entropyHex/);
 
-  // Server mute state replay & action builder.
+  // Passkey/passphrase-protected vaults MUST NEVER use sessionStorage tab sessions.
+  assert.equal(shouldAllowTabSession({ hasSavedPasskey: false, hasSavedPassphrase: false }), true);
+  assert.equal(shouldAllowTabSession({ hasSavedPasskey: true, hasSavedPassphrase: false }), false);
+  assert.equal(shouldAllowTabSession({ hasSavedPasskey: false, hasSavedPassphrase: true }), false);
+  assert.equal(shouldAllowTabSession({ hasSavedPasskey: true, hasSavedPassphrase: true }), false);
+
+  // Server mute + ban suspension state replay & action builder.
   const targetSeed = fill(32, 31);
   const targetPkHex = bytesToHex(ed25519.getPublicKey(targetSeed)).toLowerCase();
   const stateMuted = {
@@ -128,6 +150,16 @@ test('unread watermarks, genesis-bound tab session, and server person-moderation
       [5n, { kind: 'MutePersona', target_persona_pk: targetPkHex }],
     ]),
   };
+  const stateSuspended = {
+    globalBans: [[77n, 888n]],
+    claims: new Map([
+      [9n, { epoch: 1n, slot: 0, pk: targetPkHex, tagNonce: 77n, tag: 888n }],
+    ]),
+  };
+  assert.equal(isSuspendedPersona({ protocolState: stateSuspended, personaPkHex: targetPkHex }), true);
+  assert.equal(isModeratedAuthor({ protocolState: stateSuspended, personaPkHex: targetPkHex }), true);
+  assert.equal(isModeratedAuthor({ protocolState: stateMuted, personaPkHex: targetPkHex }), true);
+  assert.equal(isSuspendedPersona({ protocolState: stateMuted, personaPkHex: targetPkHex }), false);
   assert.equal(isServerMutedPersona({ protocolState: stateMuted, personaPkHex: targetPkHex }), true);
   const stateUnmuted = {
     moderationLog: new Map([

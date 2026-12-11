@@ -1545,31 +1545,175 @@ test('walkthrough regressions: 60s-quantized same-minute edits/deletes, renderGu
   assert.equal(alarmWithUnwitnessed.isError, true);
   assert.equal(alarmWithUnwitnessed.bannerText, 'Fork detected');
 
-  // 13. Tab session snapshot round-trip preserves unlocked state across same-tab refresh
-  const { parseTabSession, serializeTabSession } = await import('../../pwa/v2/unread.mjs');
+  // 13. Tab session never persists vault snapshots and refuses passkey/passphrase bypass
+  const {
+    parseTabSession,
+    serializeTabSession,
+    shouldAllowTabSession,
+  } = await import('../../pwa/v2/unread.mjs');
   const genHash = 'de'.repeat(32);
   const entHex = '12'.repeat(16);
   const bkHex = 'ab'.repeat(32);
-  const pollIdHex = 'cd'.repeat(32);
   const encodedSnap = serializeTabSession({
     entropyHex: entHex,
     genesisHash: genHash,
-    snapshot: {
-      boardKeys: { 1: bkHex, bad: 'nope' },
-      handle: 'alice-v2',
-      handleClaimSeq: '42',
-      mutedPks: [bkHex, 'invalid'],
-      votedPolls: { [pollIdHex]: 1 },
-      seenReplyIds: [pollIdHex],
-    },
+    snapshot: { boardKeys: { 1: bkHex }, handle: 'alice-v2' },
   });
+  assert.equal(encodedSnap.includes(bkHex), false, 'Tab session must never serialize boardKeys into sessionStorage');
   const parsedSnap = parseTabSession(encodedSnap, genHash);
-  assert.equal(parsedSnap?.entropyHex, entHex);
-  assert.equal(parsedSnap?.snapshot?.handle, 'alice-v2');
-  assert.deepEqual(parsedSnap?.snapshot?.boardKeys, { 1: bkHex });
-  assert.deepEqual(parsedSnap?.snapshot?.mutedPks, [bkHex]);
-  assert.deepEqual(parsedSnap?.snapshot?.votedPolls, { [pollIdHex]: 1 });
+  assert.deepEqual(parsedSnap, { entropyHex: entHex, genesisHash: genHash });
   assert.equal(parseTabSession(encodedSnap, 'ff'.repeat(32)), null, 'Mismatched genesisHash must reject tab session');
+  assert.equal(shouldAllowTabSession({ hasSavedPasskey: true, hasSavedPassphrase: false }), false);
+  assert.equal(shouldAllowTabSession({ hasSavedPasskey: false, hasSavedPassphrase: true }), false);
+  assert.equal(shouldAllowTabSession({ hasSavedPasskey: false, hasSavedPassphrase: false }), true);
+
+  // 13b. Defense-in-depth reader check drops content from server-muted or ban-suspended inner authors
+  const mutedAuthor = makePersonaSetup(0x61, 51, 1n, 'muted-user');
+  const recipientPeer = makePersonaSetup(0x62, 52, 1n, 'clean-peer');
+  const baseClaims = new Map([
+    [51n, { epoch: 1n, slot: PersonaSlot.Primary, pk: mutedAuthor.pkHex, tagNonce: 9n, tag: 999n }],
+    [52n, { epoch: 1n, slot: PersonaSlot.Primary, pk: recipientPeer.pkHex, tagNonce: 10n, tag: 1000n }],
+  ]);
+  const stateWithMute = {
+    claims: baseClaims,
+    moderationLog: new Map([
+      [1n, { kind: 'MutePersona', epoch: '1', target_persona_pk: mutedAuthor.pkHex }],
+    ]),
+  };
+  const stateWithBan = {
+    claims: baseClaims,
+    globalBans: [[9n, 999n]],
+  };
+  const stateUnmuted = {
+    claims: baseClaims,
+    moderationLog: new Map([
+      [1n, { kind: 'MutePersona', epoch: '1', target_persona_pk: mutedAuthor.pkHex }],
+      [2n, { kind: 'UnmutePersona', epoch: '1', target_persona_pk: mutedAuthor.pkHex }],
+    ]),
+  };
+  const postObjId = 'a1'.repeat(32);
+  const postCt = await sealBoardPayload({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    kind: BoardContentKind.Board,
+    objectId: postObjId,
+    op: BoardOp.CreatePost,
+    fields: { subject: 'Sneaky post', body: 'Bypass attempt', category: 'General', attribution: AttributionMode.Handle },
+    authorClaimSeq: 51n,
+    personaSeed: mutedAuthor.seed,
+  });
+  const rawPost = { object_id: postObjId, target_hash: null, created_at: 120, ciphertext: bytesToHex(postCt) };
+  const openedMutedPost = await openAndVerifyBoardItem({
+    rawItem: rawPost,
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: stateWithMute,
+  });
+  assert.equal(openedMutedPost.ok, false);
+  assert.equal(openedMutedPost.reason, BoardRejectReason.AuthorModerated);
+  const openedBannedPost = await openAndVerifyBoardItem({
+    rawItem: rawPost,
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: stateWithBan,
+  });
+  assert.equal(openedBannedPost.ok, false);
+  assert.equal(openedBannedPost.reason, BoardRejectReason.AuthorModerated);
+  const openedUnmutedPost = await openAndVerifyBoardItem({
+    rawItem: rawPost,
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: stateUnmuted,
+  });
+  assert.equal(openedUnmutedPost.ok, true);
+
+  const { openAndVerifyPollItem, sealPollPayload } = await import('../../pwa/v2/polls.mjs');
+  const pollObjId = 'a2'.repeat(32);
+  const pollCt = await sealPollPayload({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    pollId: pollObjId,
+    question: 'Bypass poll?',
+    options: ['Yes', 'No'],
+    authorClaimSeq: 51n,
+    personaSeed: mutedAuthor.seed,
+  });
+  const openedMutedPoll = await openAndVerifyPollItem({
+    rawItem: { object_id: pollObjId, created_at: 120, ciphertext: bytesToHex(pollCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: stateWithMute,
+  });
+  assert.equal(openedMutedPoll.ok, false);
+  assert.equal(openedMutedPoll.reason, BoardRejectReason.AuthorModerated);
+
+  const { deriveDmThreadHash, openAndVerifyDirectMessage, sealDirectMessage } = await import('../../pwa/v2/messages.mjs');
+  const dmObjId = 'a3'.repeat(32);
+  const threadHash = deriveDmThreadHash(DEPLOYMENT, 1n, mutedAuthor.pkHex, recipientPeer.pkHex);
+  const dmCt = await sealDirectMessage({
+    recipientKemPub: recipientPeer.kem.publicKey,
+    senderKemPub: mutedAuthor.kem.publicKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: dmObjId,
+    threadHash,
+    senderClaimSeq: 51n,
+    recipientClaimSeq: 52n,
+    personaSeed: mutedAuthor.seed,
+    body: 'Sneaky DM',
+  });
+  const openedBannedDm = await openAndVerifyDirectMessage({
+    rawItem: { object_id: dmObjId, target_hash: threadHash, created_at: 120, ciphertext: bytesToHex(dmCt) },
+    viewerKemSecretKey: recipientPeer.kem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: stateWithBan,
+  });
+  assert.equal(openedBannedDm.ok, false);
+  assert.equal(openedBannedDm.reason, BoardRejectReason.AuthorModerated);
+
+  const jobObjId = 'a4'.repeat(32);
+  const jobCt = await sealJobListing({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: jobObjId,
+    op: JobsOp.CreateListing,
+    fields: {
+      title: 'Muted role',
+      body: 'Should be dropped',
+      attribution: 'handle',
+      job: {
+        kind: JobCardKind.Role,
+        status: JobStatus.Open,
+        track: 'Operations',
+        experience: ExperienceBand.Mid,
+        work_type: WorkType.FullTime,
+        location: 'US',
+        skills: ['ops'],
+      },
+    },
+    authorClaimSeq: 51n,
+    personaSeed: mutedAuthor.seed,
+  });
+  const openedMutedJob = await openAndVerifyJobListing({
+    rawItem: { object_id: jobObjId, created_at: 120, ciphertext: bytesToHex(jobCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: stateWithMute,
+  });
+  assert.equal(openedMutedJob.ok, false);
+  assert.equal(openedMutedJob.reason, JobsRejectReason.AuthorModerated);
 
   // 14. Roles Hide/Unhide parity: projectJobListings retains modHidden for placeholder/Unhide,
   // while filterJobCards refuses to leak hidden metadata via search/filter queries.

@@ -228,7 +228,7 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   assert.match(sig, /^[0-9a-f]{128}$/u);
 });
 
-test('intro: deriveIntroView projects all 6 phases and vault/tab-session persist revealedContacts', async () => {
+test('intro: deriveIntroView projects all 6 phases, vault persists revealedContacts, and tab-session excludes them', async () => {
   const hid = 'ab'.repeat(32);
   const peerPkHex = 'cd'.repeat(32);
   const reqHash = '11'.repeat(32);
@@ -321,7 +321,7 @@ test('intro: deriveIntroView projects all 6 phases and vault/tab-session persist
     /Invalid vault revealedContacts entry/u,
   );
 
-  // Tab session preserves revealedContacts across same-tab refresh
+  // Tab session MUST NEVER serialize or restore revealedContacts or boardKeys into sessionStorage.
   const genHash = 'de'.repeat(32);
   const encoded = serializeTabSession({
     entropyHex: '12'.repeat(16),
@@ -333,6 +333,8 @@ test('intro: deriveIntroView projects all 6 phases and vault/tab-session persist
       },
     },
   });
+  assert.equal(encoded.includes('bob@example.org'), false);
+  assert.equal(encoded.includes('boardKeys'), false);
   const parsed = parseTabSession(encoded, genHash);
-  assert.equal(parsed?.snapshot?.revealedContacts?.[hid]?.name, 'Bob');
+  assert.deepEqual(parsed, { entropyHex: '12'.repeat(16), genesisHash: genHash });
 });

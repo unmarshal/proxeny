@@ -11,6 +11,7 @@ import { decodeBase64, encodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
 import { deriveBoardContentKey, XWING_CIPHERTEXT_BYTES, XWING_PUBKEY_BYTES } from './board.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
+import { isModeratedAuthor } from './unread.mjs';
 
 const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const HEX_64B_RE = /^[0-9a-f]{128}$/u;
@@ -69,6 +70,7 @@ export const JobsRejectReason = Object.freeze({
   DecryptFailed: 'decrypt_failed',
   InvalidPayload: 'invalid_payload',
   UnknownAuthorClaim: 'unknown_author_claim',
+  AuthorModerated: 'author_moderated',
   InvalidAuthorSig: 'invalid_author_sig',
 });
 
@@ -622,6 +624,9 @@ export async function openAndVerifyJobListing({
   }
 
   const authorPkHex = claim.pk.toLowerCase();
+  if (isModeratedAuthor({ protocolState, personaPkHex: authorPkHex })) {
+    return { ok: false, reason: JobsRejectReason.AuthorModerated };
+  }
   const sigPreimage = jobAuthorSigPreimage({
     deploymentId,
     epoch: ep,
@@ -1039,6 +1044,9 @@ export async function openAndVerifyJobReply({
   }
 
   const senderPkHex = claim.pk.toLowerCase();
+  if (isModeratedAuthor({ protocolState, personaPkHex: senderPkHex })) {
+    return { ok: false, reason: JobsRejectReason.AuthorModerated };
+  }
   const sigPreimage = jobReplySigPreimage({
     deploymentId,
     epoch: ep,

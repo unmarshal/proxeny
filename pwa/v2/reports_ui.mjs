@@ -4,8 +4,16 @@ import {
   deriveEpochKemKeypair,
   deriveReadToken,
 } from '../../sdk/v2/crypto.mjs';
-import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import {
+  BoardContentKind,
+  openAndVerifyBoardItem,
+  projectBoardThreads,
+} from './board.mjs';
+import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
+import { openAndVerifyJobListing, projectJobListings } from './jobs.mjs';
+import { openAndVerifyPollItem } from './polls.mjs';
+import {
+  buildVerifiedTargetsIndex,
   collectStewardRecipients,
   deriveReportsTargetHash,
   EvidenceVerification,
@@ -13,13 +21,17 @@ import {
   openAndVerifyReportItem,
   projectAbuseReports,
   ReportAttribution,
+  ReportOp,
   ReportReason,
   reportReasonLabel,
   ReportResolution,
   ReportTargetKind,
   reportTargetKindLabel,
+  resolveOnLogPrimaryClaim,
+  resolveVerifiedReportTarget,
   sealAbuseReport,
   sealReportResolution,
+  TargetVerification,
 } from './reports.mjs';
 import {
   buildBanHandleTagAction,
@@ -92,7 +104,7 @@ export async function submitAbuseReport({
   contactEvidence = null,
   anonymous = false,
 }) {
-  if (!ctx?.session || !ctx?.config || !ctx?.identity || !ctx?.standing?.confirmedClaimSeq || !ctx?.vaultRecord) {
+  if (!ctx?.session || !ctx?.config || !ctx?.identity || !ctx?.standing?.confirmedClaimSeq || !ctx?.vaultRecord || !ctx?.boardKeyHex) {
     throw new Error('Membership session is not ready to submit a report.');
   }
   const ep = BigInt(ctx.targetEpoch);
@@ -106,6 +118,7 @@ export async function submitAbuseReport({
   const objectId = randomHex32();
   const targetHash = deriveReportsTargetHash(ctx.config.deploymentId, ep);
   const ciphertext = await sealAbuseReport({
+    boardKey: hexToBytes(ctx.boardKeyHex),
     recipients,
     deploymentId: ctx.config.deploymentId,
     epoch: ep,
@@ -114,9 +127,6 @@ export async function submitAbuseReport({
     targetId,
     targetEpoch: targetEpoch ?? ep,
     targetAuthorPkHex,
-    targetAuthorClaimSeq,
-    targetAuthorHandle,
-    targetSnippet,
     reason,
     note,
     contactEvidence,
@@ -245,22 +255,13 @@ function resolveStewardAuth(ctx) {
 }
 
 function resolveTargetClaim(protocolState, report) {
-  if (!(protocolState?.claims instanceof Map)) return null;
-  if (report.targetAuthorClaimSeq != null) {
-    const direct = protocolState.claims.get(BigInt(report.targetAuthorClaimSeq));
-    if (direct) return { seq: String(report.targetAuthorClaimSeq), claim: direct };
-  }
-  if (!report.targetAuthorPkHex) return null;
-  const targetPk = report.targetAuthorPkHex.toLowerCase();
-  let best = null;
-  for (const [seq, claim] of protocolState.claims.entries()) {
-    if (typeof claim?.pk === 'string' && claim.pk.toLowerCase() === targetPk) {
-      if (!best || BigInt(seq) > BigInt(best.seq)) {
-        best = { seq: String(seq), claim };
-      }
-    }
-  }
-  return best;
+  if (!report?.targetAuthorPkHex) return null;
+  const found = resolveOnLogPrimaryClaim({
+    protocolState,
+    personaPkHex: report.targetAuthorPkHex,
+    preferredEpoch: report.targetEpoch ?? null,
+  });
+  return found ? { seq: found.claimSeq, claim: found.claim } : null;
 }
 
 function mapReportTargetToHideKind(targetKind) {
@@ -320,6 +321,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
     onChange();
     try {
       const liveEp = BigInt(ctx.targetEpoch);
+      const liveBoardKey = hexToBytes(ctx.boardKeyHex);
       const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
       const credential = makeReadToken(ctx);
       const adminKem = ctx.admin?.isAdmin ? deriveAdminKemKeypair(entropy, ctx.config.deploymentId) : null;
@@ -332,18 +334,140 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
         const epochKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, liveEp);
         stewardKeys.push({ id: `mod:${ctx.identity.personaPk0Hex.toLowerCase()}`, secretKey: epochKem.secretKey });
       }
-      const openedList = [];
+      const initialItems = [];
+      const contentEpochs = new Set();
       for (const rawItem of rawItems) {
         const opened = await openAndVerifyReportItem({
           rawItem,
+          boardKey: liveBoardKey,
           stewardKeys,
           deploymentId: ctx.config.deploymentId,
           epoch: liveEp,
           protocolState: ctx.protocolState,
           resolvedHandles: ctx.resolvedHandles,
         });
-        if (opened.ok) openedList.push(opened.item);
+        if (opened.ok) {
+          initialItems.push(opened.item);
+          if (
+            opened.item.op === ReportOp.SubmitReport
+            && (
+              opened.item.targetKind === ReportTargetKind.Post
+              || opened.item.targetKind === ReportTargetKind.Comment
+              || opened.item.targetKind === ReportTargetKind.Poll
+              || opened.item.targetKind === ReportTargetKind.Listing
+            )
+          ) {
+            contentEpochs.add(String(opened.item.targetEpoch || liveEp));
+          }
+        }
       }
+
+      // Locally decrypt & verify reported content objects so triage never trusts reporter-asserted fields.
+      const verifiedPosts = [];
+      const verifiedComments = [];
+      const verifiedPolls = [];
+      const verifiedListings = [];
+      const boardKeysMap = ctx.vaultRecord?.boardKeys ?? {};
+      for (const epStr of contentEpochs) {
+        const keyHex = epStr === String(liveEp) ? ctx.boardKeyHex : boardKeysMap[epStr];
+        if (!keyHex) continue;
+        const targetEp = BigInt(epStr);
+        const targetBoardKey = hexToBytes(keyHex);
+        const epCred = {
+          kind: 'read-token',
+          token: deriveReadToken(targetBoardKey, ctx.config.deploymentId, targetEp),
+        };
+        const [rawBoard, rawComments, rawPolls] = await Promise.all([
+          ctx.session.readAllContent({ epoch: targetEp, kind: 'board', credential: epCred }).catch(() => []),
+          ctx.session.readAllContent({ epoch: targetEp, kind: 'comments', credential: epCred }).catch(() => []),
+          ctx.session.readAllContent({ epoch: targetEp, kind: 'polls', credential: epCred }).catch(() => []),
+        ]);
+        const openedBoard = [];
+        const openedJobs = [];
+        for (const item of rawBoard) {
+          const b = await openAndVerifyBoardItem({
+            rawItem: item,
+            kind: BoardContentKind.Board,
+            boardKey: targetBoardKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: targetEp,
+            protocolState: ctx.protocolState,
+            resolvedHandles: ctx.resolvedHandles,
+          });
+          if (b.ok) {
+            openedBoard.push(b.item);
+            continue;
+          }
+          const j = await openAndVerifyJobListing({
+            rawItem: item,
+            boardKey: targetBoardKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: targetEp,
+            protocolState: ctx.protocolState,
+            resolvedHandles: ctx.resolvedHandles,
+          });
+          if (j.ok) openedJobs.push(j.item);
+        }
+        const openedComments = [];
+        for (const item of rawComments) {
+          const c = await openAndVerifyBoardItem({
+            rawItem: item,
+            kind: BoardContentKind.Comments,
+            boardKey: targetBoardKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: targetEp,
+            protocolState: ctx.protocolState,
+            resolvedHandles: ctx.resolvedHandles,
+          });
+          if (c.ok) openedComments.push(c.item);
+        }
+        const threads = projectBoardThreads({
+          postItems: openedBoard,
+          commentItems: openedComments,
+          mutedPks: [],
+        });
+        for (const t of threads) {
+          verifiedPosts.push({ ...t, epoch: epStr });
+          for (const c of t.comments ?? []) {
+            verifiedComments.push({ ...c, epoch: epStr });
+          }
+        }
+        for (const item of rawPolls) {
+          const p = await openAndVerifyPollItem({
+            rawItem: item,
+            boardKey: targetBoardKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: targetEp,
+            protocolState: ctx.protocolState,
+            resolvedHandles: ctx.resolvedHandles,
+          });
+          if (p.ok) verifiedPolls.push({ ...p.poll, epoch: epStr });
+        }
+        const listings = projectJobListings({ items: openedJobs, mutedPks: [] });
+        for (const l of listings) {
+          verifiedListings.push({ ...l, epoch: epStr });
+        }
+      }
+
+      const verifiedTargets = buildVerifiedTargetsIndex({
+        posts: verifiedPosts,
+        comments: verifiedComments,
+        polls: verifiedPolls,
+        listings: verifiedListings,
+      });
+      const openedList = initialItems.map(item => (
+        item.op === ReportOp.SubmitReport
+          ? {
+            ...item,
+            ...resolveVerifiedReportTarget({
+              report: item,
+              verifiedTargets,
+              protocolState: ctx.protocolState,
+              resolvedHandles: ctx.resolvedHandles,
+            }),
+          }
+          : item
+      ));
       verifiedItems = openedList;
       loadedKey = cacheKey;
     } catch (err) {
@@ -364,6 +488,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
     const recipients = collectStewardRecipients({ protocolState: ctx.protocolState, targetEpoch: ep });
     const objectId = randomHex32();
     const ciphertext = await sealReportResolution({
+      boardKey: hexToBytes(ctx.boardKeyHex),
       recipients,
       deploymentId: ctx.config.deploymentId,
       epoch: ep,
@@ -389,16 +514,20 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
   }
 
   function buildReportCard({ report, ctx, steward, disabled }) {
-    const authorLabel = report.targetAuthorHandle
-      ? `@${report.targetAuthorHandle}`
-      : (report.targetAuthorPkHex ? `key:${report.targetAuthorPkHex.slice(0, 10)}…` : 'Anonymous author');
-    const reporterLabel = report.reporterAttribution === ReportAttribution.Anonymous
-      ? 'Anonymous member'
+    const isVerifiedTarget = report.targetVerification !== TargetVerification.Unverified;
+    const authorLabel = !isVerifiedTarget
+      ? 'Unverified target'
+      : (report.targetAuthorHandle
+        ? `@${report.targetAuthorHandle}`
+        : (report.targetAuthorPkHex ? `key:${report.targetAuthorPkHex.slice(0, 10)}…` : 'Anonymous author'));
+    const isAnonymousReport = report.reporterAttribution === ReportAttribution.Anonymous;
+    const reporterLabel = isAnonymousReport
+      ? 'Anonymous (unauthenticated member)'
       : (report.reporterHandle ? `@${report.reporterHandle}` : `claim #${report.reporterClaimSeq}`);
 
     const hideKind = mapReportTargetToHideKind(report.targetKind);
-    const targetClaim = resolveTargetClaim(ctx.protocolState, report);
-    const alreadyMuted = report.targetAuthorPkHex
+    const targetClaim = isVerifiedTarget ? resolveTargetClaim(ctx.protocolState, report) : null;
+    const alreadyMuted = isVerifiedTarget && report.targetAuthorPkHex
       ? isServerMutedPersona({ protocolState: ctx.protocolState, personaPkHex: report.targetAuthorPkHex })
       : false;
 
@@ -436,7 +565,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
 
     const actions = [];
     if (!report.resolved) {
-      if (hideKind && /^[0-9a-f]{64}$/u.test(report.targetId)) {
+      if (report.targetVerification === TargetVerification.VerifiedObject && hideKind && /^[0-9a-f]{64}$/u.test(report.targetId)) {
         actions.push(el('button', {
           type: 'button',
           className: 'secondary compact',
@@ -580,6 +709,12 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
         el('div', { className: 'actions' }, [
           el('span', { className: `badge ${report.resolved ? 'neutral' : 'danger'}`, textContent: reportReasonLabel(report.reason) }),
           el('span', { className: 'badge neutral', textContent: reportTargetKindLabel(report.targetKind) }),
+          isAnonymousReport
+            ? el('span', { className: 'badge neutral', textContent: 'Unauthenticated report' })
+            : null,
+          !isVerifiedTarget
+            ? el('span', { className: 'badge danger', textContent: 'Unverified target' })
+            : null,
         ]),
         el('span', { className: 'hint', textContent: formatTimestamp(report.createdAt) }),
       ]),
@@ -587,11 +722,17 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
         className: 'hint',
         textContent: `Target: ${authorLabel} · Reported by: ${reporterLabel}`,
       }),
-      report.targetSnippet
-        ? el('blockquote', { className: 'hint wrap', textContent: `“${report.targetSnippet}”` })
+      !isVerifiedTarget && report.evidenceStatus !== EvidenceVerification.InvalidSignedContact
+        ? el('p', {
+          className: 'notice error',
+          textContent: 'Unverified target: reported item or contact evidence could not be verified against community records. One-click moderation actions are disabled.',
+        })
+        : null,
+      report.targetVerification === TargetVerification.VerifiedObject && report.verifiedSnippet
+        ? el('blockquote', { className: 'hint wrap', textContent: `“${report.verifiedSnippet}”` })
         : null,
       report.note
-        ? el('p', { className: 'wrap', textContent: report.note })
+        ? el('p', { className: 'wrap', textContent: `Reporter note: ${report.note}` })
         : null,
       ...evidenceNodes,
       report.resolved

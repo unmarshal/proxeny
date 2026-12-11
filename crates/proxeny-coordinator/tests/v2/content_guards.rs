@@ -276,6 +276,53 @@ fn server_muted_persona_is_rejected_until_unmuted() {
     app.post("content/board", &post, &[TOKEN], StatusCode::OK.as_u16());
 }
 
+#[test]
+fn secondary_slot_claim_cannot_bypass_content_or_mute_gates() {
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    let _primary = enroll_primary(&app, &dir, &g, &TIME);
+    // Secondary (slot 1) claim uses a distinct fresh keypair (seed 13) not on the mute list.
+    let secondary = secondary_claim("entry");
+    let secondary_seq = claim_as(&app, &g.deployment_id, &secondary, 13);
+
+    let mut post = content::submission(
+        &g,
+        secondary_seq,
+        ContentKind::BoardPost,
+        "post",
+        root("commitmentRoot"),
+    );
+    // Re-sign the content submission with the secondary claim's keypair (seed 13).
+    let object_id = from_value(post["object_id"].clone()).unwrap();
+    let ciphertext = hex::decode(post["ciphertext"].as_str().unwrap()).unwrap();
+    let signing_val = ContentSubmission {
+        epoch: epoch(),
+        claim_seq: secondary_seq,
+        object_id,
+        target_hash: None,
+        ciphertext: &ciphertext,
+        persona_sig: Ed25519SigBytes::from_bytes([0; 64]),
+        merkle_root: root("commitmentRoot"),
+        nullifier: from_value(post["nullifier"].clone()).unwrap(),
+        proof: &from_value(post["proof"].clone()).unwrap(),
+    }
+    .signing_value(&g.deployment_id, ContentKind::BoardPost)
+    .unwrap();
+    post["persona_sig"] = json!(sig(13, &signing_val));
+
+    assert_eq!(
+        app.post(
+            "content/board",
+            &post,
+            &[TOKEN],
+            StatusCode::BAD_REQUEST.as_u16()
+        )["error"],
+        "Content requires primary persona claim"
+    );
+}
+
 fn ordered_intro_seeds() -> (u8, u8, [Ed25519PubKeyBytes; 2]) {
     if pk(0x33).as_bytes() < pk(0x44).as_bytes() {
         (0x33, 0x44, [pk(0x33), pk(0x44)])
