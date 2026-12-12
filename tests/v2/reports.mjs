@@ -838,6 +838,15 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   const outerText = new TextDecoder('utf-8', { fatal: false }).decode(outerPlain);
   assert.equal(outerText.includes('admin:0'), false, 'Outer board-key layer must never leak plaintext admin recipient IDs');
   assert.equal(outerText.includes(mod.pkHex), false, 'Outer board-key layer must never leak plaintext moderator pubkeys');
+  // Slot prefixes MUST be pure CSPRNG bytes (never computable via public SHA-256 of reportNonce + recipientId).
+  const extractedNonceHex = bytesToHex(outerPlain.slice(1, 17));
+  const publicAdminTagHex = bytesToHex(sha256(canonical([
+    'proxeny-report-wrap-tag-v3', DEPLOYMENT, '1', modAccusedId, extractedNonceHex, 'admin:0',
+  ])).slice(0, 16));
+  const slot0TagHex = bytesToHex(outerPlain.slice(18, 34));
+  const slot1TagHex = bytesToHex(outerPlain.slice(18 + 1196, 18 + 1196 + 16));
+  assert.notEqual(slot0TagHex, publicAdminTagHex, 'Wrap slot tags must not be publicly recomputable');
+  assert.notEqual(slot1TagHex, publicAdminTagHex, 'Wrap slot tags must not be publicly recomputable');
 
   // Binary v3 steward fan-out capacity: 9 stewards fit strictly under 32 KiB wire cap; 10 stewards fail cleanly!
   const nineRecipients = Array.from({ length: 9 }, (_, i) => ({

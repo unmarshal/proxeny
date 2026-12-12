@@ -23,7 +23,7 @@ use super::{
     },
     pow::{MAX_POW_BITS, MIN_POW_BITS, STANDARD_BODY_CAP_BYTES},
     state_log::StateLeaf,
-    tlog::{MAX_NOTE_SIGNATURES, decode_base64, encode_base64},
+    tlog::{MAX_WITNESSES, decode_base64, encode_base64},
     types::{
         AdmitKind, AuthSeq, AuthorityGovKind, BanEntry, Bn254Scalar, Ed25519PubKeyBytes,
         Ed25519SigBytes, Epoch, LogSeq, ModerationKind, NonZeroSha256, PersonaSlot, Sha256Digest,
@@ -836,7 +836,7 @@ impl WitnessSetPayload {
         Ok(set)
     }
     fn validate(&self) -> Result<(), Rejection> {
-        if self.witnesses.len() > MAX_NOTE_SIGNATURES {
+        if self.witnesses.len() > MAX_WITNESSES {
             return Err(Rejection::bad("Too many witnesses"));
         }
         if usize::from(self.threshold_k) > self.witnesses.len() {
@@ -4059,6 +4059,23 @@ mod tests {
         wire_error(config(vec![a, b], "1"), "Duplicate witness name");
         wire_error(config(vec![], "1"), "Unreachable witness threshold");
         assert!(config(vec![], "0").is_ok());
+        // WitnessSetPayload allows at most MAX_WITNESSES (64), leaving room for 1 Coordinator sig in MAX_NOTE_SIGNATURES (65).
+        let witnesses_64: Vec<WitnessEntry> = (0u8..64)
+            .map(|i| WitnessEntry {
+                name: format!("w{i}"),
+                pub_key: key(i.saturating_add(1)),
+            })
+            .collect();
+        assert!(WitnessSetPayload::new(witnesses_64.clone(), 64).is_ok());
+        let mut witnesses_65 = witnesses_64;
+        witnesses_65.push(WitnessEntry {
+            name: "w64".to_owned(),
+            pub_key: key(65),
+        });
+        reject(
+            WitnessSetPayload::new(witnesses_65, 64),
+            "Too many witnesses",
+        );
     }
 
     fn gov_leaf(record: &AuthorityGovRecord, seq: u64) -> StateLeaf {

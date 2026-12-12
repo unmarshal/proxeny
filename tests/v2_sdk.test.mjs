@@ -220,23 +220,25 @@ async function exercise(baseUrl, verifyingKeys) {
   const ciphertext = random(64);
   const { objectId } = await sdk.postContent('board', { transport: recipient.transport, state: member.state, epoch: 1, entropy, ...persona, ciphertext, credential: firstToken });
   const anonBoardCt = random(64);
-  const { objectId: anonBoardId } = await sdk.postAnonymousContent('board', {
+  const { objectId: anonBoardId, anonSlot: anonBoardSlot } = await sdk.postAnonymousContent('board', {
     transport: recipient.transport,
     state: member.state,
     epoch: 1,
     entropy,
     ciphertext: anonBoardCt,
+    anonSlot: 3,
     credential: firstToken,
   });
-  // Replaying the exact anonymous objectId MUST fail closed with 409 (duplicate nullifier).
+  assert.equal(anonBoardSlot, 3);
+  // Replaying the exact same anonymous slot (even with a brand-new objectId) MUST fail closed with 409!
   await assert.rejects(
     sdk.postAnonymousContent('board', {
       transport: recipient.transport,
       state: member.state,
       epoch: 1,
       entropy,
-      objectId: anonBoardId,
       ciphertext: anonBoardCt,
+      anonSlot: 3,
       credential: firstToken,
     }),
     e => e instanceof sdk.V2HttpError && e.status === 409,

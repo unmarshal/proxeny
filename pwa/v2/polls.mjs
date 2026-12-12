@@ -155,6 +155,7 @@ export async function openAndVerifyPollItem({
   deploymentId,
   epoch,
   protocolState,
+  hiddenObjects = null,
   resolvedHandles = null,
   authorModerationPolicy = AuthorModerationPolicy.DropModerated,
   subtle = globalThis.crypto?.subtle,
@@ -164,13 +165,6 @@ export async function openAndVerifyPollItem({
   }
   const pollId = typeof rawItem.object_id === 'string' ? rawItem.object_id.toLowerCase() : '';
   const createdAt = Number(rawItem.created_at ?? 0);
-  // Derive moderator visibility strictly from verified HideObject/UnhideObject leaves.
-  const modHidden = isObjectHiddenByModeration({
-    protocolState,
-    epoch,
-    objectKind: 'Poll',
-    objectId: pollId,
-  });
   if (!HEX_32B_RE.test(pollId)) {
     return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
   }
@@ -253,6 +247,13 @@ export async function openAndVerifyPollItem({
   }
 
   const owned = findOwnedHandle({ resolvedHandles, personaPkHex: authorPkHex });
+  const modHidden = isObjectHiddenByModeration({
+    protocolState,
+    hiddenObjects,
+    epoch,
+    objectKind: 'Poll',
+    objectId: pollId,
+  });
   return {
     ok: true,
     poll: {

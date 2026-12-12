@@ -576,6 +576,15 @@ export async function postContent(kind, options) {
   return { objectId };
 }
 
+export const MAX_ANON_CONTENT_SLOTS = 64;
+
+export function pickRandomAnonContentSlot(usedSlots = []) {
+  const used = new Set(Array.from(usedSlots, slot => Number(unsigned(slot, BigInt(MAX_ANON_CONTENT_SLOTS - 1)))));
+  const free = Array.from({ length: MAX_ANON_CONTENT_SLOTS }, (_, i) => i).filter(slot => !used.has(slot));
+  if (!free.length) throw new Error('Anonymous write limit reached for this term');
+  return free[randomIndex(free.length)];
+}
+
 export async function postAnonymousContent(kind, options) {
   if (kind !== 'board' && kind !== 'responses') {
     throw new Error('Anonymous content not supported for this kind');
@@ -591,6 +600,8 @@ export async function postAnonymousContent(kind, options) {
     ciphertext,
     objectId = bytesToHex(random(32)),
     targetHash = null,
+    usedSlots = [],
+    maxSlotRetries = 6,
   } = options;
   const normalizedObjectId = bytesToHex(wireHex(objectId, 32));
   const normalizedTargetHash = targetHash === null ? null : bytesToHex(wireHex(targetHash, 32));
@@ -602,41 +613,60 @@ export async function postAnonymousContent(kind, options) {
   }
   const tag = contentTags.get(kind);
   const d = state.deploymentId;
-  const scope = signal(['proxeny-anon-content-scope-v2', d, String(epoch), tag, normalizedObjectId]);
-  const scopeField = bytesToNumberBE(keccak_256(numberToBytesBE(BigInt(scope), 32))) >> 8n;
-  const scalar = c.deriveEpochSecretScalar(c.deploymentHash(d), c.deriveRootSecretS(entropy, d), epoch);
-  const nullifier = String(poseidon2([scopeField, scalar]));
   const root = state.epochRecord(epoch).sealRoots.at(-1);
   if (root === undefined) throw new Error('Missing enrollment seal');
-  const statement = [
-    'proxeny-anon-content-v2',
-    d,
-    String(epoch),
-    tag,
-    normalizedObjectId,
-    normalizedTargetHash,
-    c.digest(ciphertext),
-    String(root),
-    nullifier,
-  ];
-  const proof = await proveSemaphoreMember({ ...proofContext(options), message: signal(statement), scope });
-  if (proof.nullifier !== nullifier || proof.merkleTreeRoot !== String(root)) {
-    throw new Error('Unexpected content proof signals');
-  }
-  await transport.postAnonymousContent(
-    kind,
-    {
-      epoch: String(epoch),
-      object_id: normalizedObjectId,
-      target_hash: normalizedTargetHash,
-      ciphertext: bytesToHex(ciphertext),
-      merkle_root: String(root),
+  const scalar = c.deriveEpochSecretScalar(c.deploymentHash(d), c.deriveRootSecretS(entropy, d), epoch);
+  const fixedSlot = options.anonSlot !== undefined;
+  const tried = new Set(Array.from(usedSlots, slot => Number(unsigned(slot, BigInt(MAX_ANON_CONTENT_SLOTS - 1)))));
+  const attempts = fixedSlot ? 1 : Math.max(1, Number(maxSlotRetries));
+
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const slot = fixedSlot
+      ? Number(unsigned(options.anonSlot, BigInt(MAX_ANON_CONTENT_SLOTS - 1)))
+      : pickRandomAnonContentSlot(tried);
+    const slotStr = String(slot);
+    const scope = signal(['proxeny-anon-content-slot-v2', d, String(epoch), tag, slotStr]);
+    const scopeField = bytesToNumberBE(keccak_256(numberToBytesBE(BigInt(scope), 32))) >> 8n;
+    const nullifier = String(poseidon2([scopeField, scalar]));
+    const statement = [
+      'proxeny-anon-content-v2',
+      d,
+      String(epoch),
+      tag,
+      normalizedObjectId,
+      normalizedTargetHash,
+      c.digest(ciphertext),
+      slotStr,
+      String(root),
       nullifier,
-      proof: proof.proof,
-    },
-    await routeCredential(options, PowScope.BlobUpload),
-  );
-  return { objectId: normalizedObjectId };
+    ];
+    const proof = await proveSemaphoreMember({ ...proofContext(options), message: signal(statement), scope });
+    if (proof.nullifier !== nullifier || proof.merkleTreeRoot !== String(root)) {
+      throw new Error('Unexpected content proof signals');
+    }
+    try {
+      await transport.postAnonymousContent(
+        kind,
+        {
+          epoch: String(epoch),
+          object_id: normalizedObjectId,
+          target_hash: normalizedTargetHash,
+          ciphertext: bytesToHex(ciphertext),
+          anon_slot: slotStr,
+          merkle_root: String(root),
+          nullifier,
+          proof: proof.proof,
+        },
+        await routeCredential(options, PowScope.BlobUpload),
+      );
+      return { objectId: normalizedObjectId, anonSlot: slot };
+    } catch (err) {
+      const isConflict = err?.status === 409 && !fixedSlot && attempt + 1 < attempts;
+      if (!isConflict) throw err;
+      tried.add(slot);
+    }
+  }
+  throw new Error('Anonymous write limit reached for this term');
 }
 
 export async function votePoll(options) {

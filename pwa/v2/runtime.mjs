@@ -314,18 +314,24 @@ export async function inspectPersistedV2Origin(store, { storageTarget = null } =
     typeof store.listPinKeys === 'function' ? store.listPinKeys() : Promise.resolve([]),
   ]);
   let persistedAlarm = null;
+  let hasAnyStoredAlarm = false;
   if (rawAlarm != null) {
     const parsed = JSON.parse(rawAlarm);
     if (!parsed || typeof parsed !== 'object' || typeof parsed.kind !== 'string') {
       throw new Error('Corrupted persisted compromise alarm');
     }
-    persistedAlarm = parsed;
+    hasAnyStoredAlarm = true;
+    // Legacy builds persisted StaleOpenEpochDeadline; treat it as a recoverable liveness notice
+    // rather than permanently bricking upgraded browsers.
+    if (parsed.kind !== AuditAlarmKind.StaleOpenEpochDeadline) {
+      persistedAlarm = parsed;
+    }
   }
   const hasBinding = rawBinding != null;
   const hasAnyPin = Array.isArray(pinKeys) && pinKeys.length > 0;
   const hasTransportPolicy = rawTransport != null;
   return {
-    isV2Sticky: hasBinding || hasAnyPin || hasTransportPolicy || hasStickyMarker || persistedAlarm !== null,
+    isV2Sticky: hasBinding || hasAnyPin || hasTransportPolicy || hasStickyMarker || hasAnyStoredAlarm,
     hasBinding,
     hasAnyPin,
     hasTransportPolicy,
@@ -1129,7 +1135,7 @@ export async function bootV2BrowserRuntime({
         ownerEpoch,
         signal: tenureSignal,
         verifyingKeys,
-        proverArtifacts: effectiveProverArtifacts,
+        artifacts: effectiveProverArtifacts,
         blobCredential: effectiveBlobCredential,
         bootstrapSth,
         fetchBootstrap: timedFetchBootstrap,
@@ -1190,7 +1196,12 @@ export async function bootV2BrowserRuntime({
         const lateAlarmRaw = await activeStore.readAlarm(ORIGIN_ALARM_KEY);
         if (lateAlarmRaw != null) {
           const parsedLate = JSON.parse(lateAlarmRaw);
-          if (parsedLate && typeof parsedLate === 'object' && typeof parsedLate.kind === 'string') {
+          if (
+            parsedLate
+            && typeof parsedLate === 'object'
+            && typeof parsedLate.kind === 'string'
+            && parsedLate.kind !== AuditAlarmKind.StaleOpenEpochDeadline
+          ) {
             session.haltFromExternalAlarm(parsedLate);
           }
         }

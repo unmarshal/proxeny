@@ -191,15 +191,42 @@ export function isModeratedAuthor({ protocolState, personaPkHex }) {
 }
 
 /**
- * Replays verified `protocolState.moderationLog` in ascending `log_seq` order to determine
- * whether `(epoch, objectKind, objectId)` is currently hidden by `HideObject` / `UnhideObject`.
+ * Precomputes the set of currently moderator-hidden objects (`"${epoch}|${objectKind}|${objectId}"`)
+ * once per fetch by replaying `protocolState.moderationLog` in ascending `log_seq` order.
+ */
+export function buildHiddenObjectsSet(protocolState) {
+  const hidden = new Set();
+  const modLog = protocolState?.moderationLog;
+  if (!(modLog instanceof Map)) return hidden;
+  const entries = [...modLog.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+  for (const [, payload] of entries) {
+    if (!payload || typeof payload !== 'object') continue;
+    if (payload.kind !== 'HideObject' && payload.kind !== 'UnhideObject') continue;
+    const ep = payload.epoch != null ? String(payload.epoch) : '';
+    const kind = typeof payload.object_kind === 'string' ? payload.object_kind : '';
+    const id = typeof payload.object_id === 'string' ? payload.object_id.toLowerCase() : '';
+    if (!ep || !kind || !HEX_32B_RE.test(id)) continue;
+    const key = `${ep}|${kind}|${id}`;
+    if (payload.kind === 'HideObject') {
+      hidden.add(key);
+    } else {
+      hidden.delete(key);
+    }
+  }
+  return hidden;
+}
+
+/**
+ * Replays verified `protocolState.moderationLog` in ascending `log_seq` order (or queries
+ * a precomputed `hiddenObjects` Set in O(1)) to determine whether `(epoch, objectKind, objectId)`
+ * is currently hidden by `HideObject` / `UnhideObject`.
  * Clients derive moderator-hidden visibility strictly from the authenticated state log and
  * never trust the Coordinator's advisory `rawItem.visibility` field.
  */
-export function isObjectHiddenByModeration({ protocolState, epoch, objectKind, objectId }) {
+export function isObjectHiddenByModeration({ protocolState, hiddenObjects = null, epoch, objectKind, objectId }) {
   if (
-    !(protocolState?.moderationLog instanceof Map)
-    || epoch == null
+    epoch == null
     || typeof objectKind !== 'string'
     || typeof objectId !== 'string'
   ) {
@@ -208,7 +235,14 @@ export function isObjectHiddenByModeration({ protocolState, epoch, objectKind, o
   const targetId = objectId.toLowerCase();
   if (!HEX_32B_RE.test(targetId)) return false;
   const targetEpoch = String(BigInt(epoch));
-  const entries = [...protocolState.moderationLog.entries()]
+  if (hiddenObjects instanceof Set) {
+    return hiddenObjects.has(`${targetEpoch}|${objectKind}|${targetId}`);
+  }
+  const modLog = protocolState?.moderationLog;
+  if (!(modLog instanceof Map)) {
+    return false;
+  }
+  const entries = [...modLog.entries()]
     .sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
   let hidden = false;
   for (const [, payload] of entries) {

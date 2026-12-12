@@ -2514,10 +2514,13 @@ impl V2ProtocolState {
                 origin.clone_into(&mut self.origin);
                 Ok(())
             }
+            (P::OpenEpoch { .. }, GovAuthorization::OpenEpoch(cert, _)) => {
+                verify_admin_quorum_cert(cert, &self.admin_set, &value)
+            }
             (
                 P::SetPolicy { .. }
-                | P::OpenEpoch { .. }
                 | P::SetModeratorRoster { .. }
+                | P::RevokeBan { .. }
                 | P::RevokeMember { .. }
                 | P::UnrevokeMember { .. }
                 | P::SetTransport { .. }

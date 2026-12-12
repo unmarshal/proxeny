@@ -32,7 +32,7 @@ import {
 import { attachLinkGuard } from './link_guard.mjs';
 import { ReportReason, ReportTargetKind } from './reports.mjs';
 import { buildInlineReportForm, submitAbuseReport } from './reports_ui.mjs';
-import { countUnreadPrivateReplies, isServerMutedPersona } from './unread.mjs';
+import { buildHiddenObjectsSet, countUnreadPrivateReplies, isServerMutedPersona } from './unread.mjs';
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -202,7 +202,8 @@ export function mountJobsController({
         [ctx.identity?.personaPk0Hex, ctx.identity?.persistentPersonaPk0Hex].filter(Boolean),
       );
 
-      const effectivePostingPolicy = ctx.communitySettings?.postingPolicy ?? PostingPolicy.HandleRequired;
+      const effectivePostingPolicy = getCommunitySettings()?.postingPolicy ?? PostingPolicy.HandleRequired;
+      const hiddenObjects = buildHiddenObjectsSet(ctx.protocolState);
       for (const [ep, boardKey] of epochKeyPairs) {
         const [rawBoard, rawResponses] = await Promise.all([
           ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }).catch(() => []),
@@ -218,6 +219,7 @@ export function mountJobsController({
             deploymentId: ctx.config.deploymentId,
             epoch: ep,
             protocolState: ctx.protocolState,
+            hiddenObjects,
             resolvedHandles: ctx.resolvedHandles,
             postingPolicy: effectivePostingPolicy,
           });
@@ -260,11 +262,13 @@ export function mountJobsController({
             }
             const opened = await openAndVerifyJobReply({
               rawItem: rawResp,
+              boardKey,
               recipientSecretKey,
               deploymentId: ctx.config.deploymentId,
               epoch: ep,
               protocolState: ctx.protocolState,
               resolvedHandles: ctx.resolvedHandles,
+              postingPolicy: effectivePostingPolicy,
             });
             if (opened.ok) {
               allReplies.push(opened.reply);
@@ -387,6 +391,7 @@ export function mountJobsController({
       ? deriveAnonEditKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId })
       : null;
     const ciphertext = await sealJobReply({
+      boardKey: hexToBytes(ctx.boardKeyHex),
       recipientKemPub,
       deploymentId: ctx.config.deploymentId,
       epoch: ep,

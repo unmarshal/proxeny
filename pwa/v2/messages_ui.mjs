@@ -213,6 +213,41 @@ export function mountMessagesController({
     }
   }
 
+  async function sendIntroAck({ ctx, epoch, hid, roleInfo, reqPkgHash, respPkgHash }) {
+    const ep = BigInt(epoch);
+    const ackSig = signIntroAction({
+      deploymentId: ctx.config.deploymentId,
+      epoch: ep,
+      hid,
+      role: roleInfo.role,
+      action: IntroAction.Ack,
+      reqPkgHash,
+      respPkgHash,
+      personaSeed: ctx.identity.personaSeed0,
+    });
+    const epKeyHex = String(ep) === String(ctx.targetEpoch)
+      ? ctx.boardKeyHex
+      : ctx.vaultRecord?.boardKeys?.[String(ep)];
+    const ackCred = epKeyHex
+      ? { kind: 'read-token', token: deriveReadToken(hexToBytes(epKeyHex), ctx.config.deploymentId, ep) }
+      : makeReadToken(ctx);
+    const acked = await ctx.session.applyIntroAction(IntroAction.Ack, {
+      epoch: ep,
+      hid,
+      role: roleInfo.role,
+      signature: ackSig,
+      credential: ackCred,
+    });
+    if (onClearPendingIntro) {
+      await onClearPendingIntro(hid);
+    }
+    if (acked?.exists) {
+      introStatusByHid.set(hid, acked);
+    } else {
+      introStatusByHid.delete(hid);
+    }
+  }
+
   async function processIntroStatus({ ctx, epoch, peerPkHex, roleInfo, hid, status }) {
     const ep = BigInt(epoch);
     if (status?.exists) {
@@ -224,12 +259,26 @@ export function mountMessagesController({
     const savedContact = ctx.vaultRecord?.revealedContacts?.[hid] ?? null;
     const pendingIntro = ctx.vaultRecord?.pendingIntros?.[hid] ?? null;
     const view = deriveIntroView({ status, role: roleInfo.role, savedContact });
+    if (view.needsAckRetry) {
+      // Retry Ack after an earlier transient failure so server escrow ciphertext & local K are erased.
+      try {
+        await sendIntroAck({
+          ctx,
+          epoch: ep,
+          hid,
+          roleInfo,
+          reqPkgHash: view.reqPkgHash,
+          respPkgHash: view.respPkgHash,
+        });
+      } catch { /* Will retry on next refresh. */ }
+      return;
+    }
     if (view.needsDecrypt && view.peerCiphertextHex && view.peerKeyWrapHex) {
       // Pin expectedPackageHash strictly to the client-persisted hash signed at Accept
       // (never trust a server-supplied peerPkgHash at release time).
       const pinnedPeerHash = pendingIntro?.acceptedPeerPkgHash ?? null;
       if (!pinnedPeerHash) {
-        introDecryptErrorByHid.set(hid, { reason: IntroRejectReason.HashMismatch, peerPkHex, epoch: String(ep) });
+        introDecryptErrorByHid.set(hid, { reason: IntroRejectReason.MissingLocalPin, peerPkHex, epoch: String(ep) });
         introOpenHids.add(hid);
         return;
       }
@@ -261,39 +310,16 @@ export function mountMessagesController({
       }
       // Erase peer ciphertext & key wrap from Coordinator escrow immediately after saving locally.
       try {
-        const ackSig = signIntroAction({
-          deploymentId: ctx.config.deploymentId,
+        await sendIntroAck({
+          ctx,
           epoch: ep,
           hid,
-          role: roleInfo.role,
-          action: IntroAction.Ack,
+          roleInfo,
           reqPkgHash: view.reqPkgHash,
           respPkgHash: view.respPkgHash,
-          personaSeed: ctx.identity.personaSeed0,
         });
-        const epKeyHex = String(ep) === String(ctx.targetEpoch)
-          ? ctx.boardKeyHex
-          : ctx.vaultRecord?.boardKeys?.[String(ep)];
-        const ackCred = epKeyHex
-          ? { kind: 'read-token', token: deriveReadToken(hexToBytes(epKeyHex), ctx.config.deploymentId, ep) }
-          : makeReadToken(ctx);
-        const acked = await ctx.session.applyIntroAction(IntroAction.Ack, {
-          epoch: ep,
-          hid,
-          role: roleInfo.role,
-          signature: ackSig,
-          credential: ackCred,
-        });
-        if (onClearPendingIntro) {
-          await onClearPendingIntro(hid);
-        }
-        if (acked?.exists) {
-          introStatusByHid.set(hid, acked);
-        } else {
-          introStatusByHid.delete(hid);
-        }
       } catch {
-        // Local contact is already safely saved; Ack can be retried on next bulk refresh.
+        // Local contact is already safely saved; needsAckRetry will retry Ack on the next refresh.
       }
     }
   }
@@ -310,6 +336,7 @@ export function mountMessagesController({
     }
     const viewerPkHex = ctx.identity.personaPk0Hex.toLowerCase();
     const seenLiveHids = new Set();
+    const polledEpochs = new Set();
     for (const ep of epochsToCheck) {
       const keyBytes = ep === liveEp
         ? hexToBytes(ctx.boardKeyHex)
@@ -329,6 +356,7 @@ export function mountMessagesController({
       } catch {
         continue;
       }
+      polledEpochs.add(String(ep));
       const list = Array.isArray(resp?.intros) ? resp.intros : [];
       for (const status of list) {
         if (!status?.exists || typeof status.hid !== 'string') continue;
@@ -356,6 +384,14 @@ export function mountMessagesController({
     for (const cachedHid of [...introStatusByHid.keys()]) {
       if (!seenLiveHids.has(cachedHid)) {
         introStatusByHid.delete(cachedHid);
+      }
+    }
+    // Clear local pending deposit keys K for exchanges that were cancelled by the peer or expired on the server.
+    if (onClearPendingIntro && ctx.vaultRecord?.pendingIntros && typeof ctx.vaultRecord.pendingIntros === 'object') {
+      for (const [pendingHid, entry] of Object.entries(ctx.vaultRecord.pendingIntros)) {
+        if (polledEpochs.has(String(entry?.epoch ?? '')) && !seenLiveHids.has(pendingHid.toLowerCase())) {
+          await onClearPendingIntro(pendingHid);
+        }
       }
     }
   }
@@ -475,6 +511,8 @@ export function mountMessagesController({
             const ep = liveEp;
             const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
             // Stage 1 (Deposit): seal under a fresh per-deposit random 32-byte key K (not yet wrapped to peer).
+            // Never overwrite an existing pending deposit key before the server accepts the deposit, so a
+            // lost-response retry hitting 409 preserves the original matching key K.
             const { ciphertext, packageHash, depositKey } = await sealIntroContact({
               deploymentId: ctx.config.deploymentId,
               epoch: ep,
@@ -487,7 +525,8 @@ export function mountMessagesController({
               },
               personaSeed: ctx.identity.personaSeed0,
             });
-            if (onSavePendingIntro) {
+            const hadExistingPending = Boolean(ctx.vaultRecord?.pendingIntros?.[liveHid]?.depositKeyHex);
+            if (!hadExistingPending && onSavePendingIntro) {
               await onSavePendingIntro(liveHid, {
                 epoch: String(ep),
                 depositKeyHex: bytesToHex(depositKey),
@@ -507,6 +546,14 @@ export function mountMessagesController({
               entropy,
               credential: makeReadToken(ctx),
             });
+            if (hadExistingPending && onSavePendingIntro) {
+              await onSavePendingIntro(liveHid, {
+                epoch: String(ep),
+                depositKeyHex: bytesToHex(depositKey),
+                ownPkgHash: packageHash,
+                acceptedPeerPkgHash: null,
+              });
+            }
             introDraft = { name: '', contact: '', note: '' };
             introOpenHids.add(liveHid);
             await processIntroStatus({ ctx: getContext() ?? ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid: liveHid, status: nextStatus });
@@ -664,11 +711,14 @@ export function mountMessagesController({
                 tone: ConfirmTone.Normal,
                 run: () => runBusy('Wrapping decryption key & signing mutual release…', async () => {
                   const ep = activeEp;
-                  // Stage 2 (Accept): load the fresh per-deposit key K persisted on Deposit, pin the
-                  // peer's committed package hash before releasing K, and wrap K to the peer's X-Wing key.
+                  // Stage 2 (Accept): verify local deposit key K matches the exact package hash stored on
+                  // the server before wrapping K to the peer, preventing one-sided reveals after retries.
                   const pending = ctx.vaultRecord?.pendingIntros?.[hid] ?? null;
-                  if (!pending?.depositKeyHex) {
+                  if (!pending?.depositKeyHex || !pending?.ownPkgHash) {
                     throw new Error('This pending deposit was created on another device or cleared locally. Cancel and deposit again from this device.');
+                  }
+                  if (!view.ownPkgHash || pending.ownPkgHash.toLowerCase() !== view.ownPkgHash.toLowerCase()) {
+                    throw new Error('Your local deposit key does not match the encrypted package on the server (for example after an interrupted retry or deposit on another device). Cancel and deposit again from this device.');
                   }
                   const depositKey = hexToBytes(pending.depositKeyHex);
                   if (onSavePendingIntro) {
@@ -919,6 +969,17 @@ export function mountMessagesController({
             },
           }));
         }
+      } else if (decryptErr && decryptErr.reason === IntroRejectReason.MissingLocalPin) {
+        // Missing local pin happens on a second device or restored vault — never blame the peer,
+        // never offer an abuse report, and never Ack/erase the package needed by the original device.
+        bodyNodes.push(
+          el('p', {
+            id: 'intro-missing-pin',
+            className: 'notice',
+            role: 'status',
+            textContent: `This contact exchange with ${peerLabel} was confirmed on another device or before a vault restore, so this browser does not hold the local verification pin. Open Messages on the device where you confirmed release to view and save the contact.`,
+          }),
+        );
       } else if (decryptErr) {
         bodyNodes.push(
           el('p', {
@@ -1108,7 +1169,7 @@ export function mountMessagesController({
       const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
       const openedItems = [];
       for (const ep of epochList) {
-        const rawItems = await ctx.session.readAllContent({ epoch: ep, kind: 'mailbox', credential }).catch(() => []);
+        const rawItems = await ctx.session.readAllContent({ epoch: ep, kind: 'mailbox', credential });
         if (rawItems.length === 0) continue;
         const viewerKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep);
         for (const rawItem of rawItems) {
@@ -1152,7 +1213,8 @@ export function mountMessagesController({
     const senderKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep);
     const recipientKemPub = decodeBase64(peer.kemPubE);
     const objectId = randomHex32();
-    // Fresh random 32-byte target_hash per DM hides both the pair graph and thread clustering from the Coordinator.
+    // Fresh random 32-byte target_hash per DM hides recipient and thread clustering from stored rows and passive readers
+    // (the Coordinator still sees the submitting sender's claim_seq on POST /v2/content/mailbox).
     const targetHash = generateDmTargetHash();
     const ciphertext = await sealDirectMessage({
       recipientKemPub,

@@ -77,6 +77,9 @@ pub(super) fn verify_anonymous_content(
     if !kind.allows_anonymous() {
         return Err(invalid("Anonymous content not supported for this kind"));
     }
+    if s.anon_slot >= MAX_ANON_CONTENT_SLOTS {
+        return Err(invalid("Anonymous slot out of range"));
+    }
     if s.ciphertext.is_empty() {
         return Err(invalid("Empty content ciphertext"));
     }

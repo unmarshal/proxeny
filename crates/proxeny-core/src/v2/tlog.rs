@@ -11,9 +11,12 @@ use crate::{Rejection, crypto::canonical_decimal};
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// Maximum number of configured witnesses allowed in a `WitnessSetPayload`.
+pub const MAX_WITNESSES: usize = 64;
+
 /// Maximum number of signature lines permitted in a single C2SP signed note
-/// (1 Coordinator checkpoint signature + up to 64 configured witness cosignatures).
-pub const MAX_NOTE_SIGNATURES: usize = 65;
+/// (1 Coordinator checkpoint signature + up to `MAX_WITNESSES` witness cosignatures).
+pub const MAX_NOTE_SIGNATURES: usize = MAX_WITNESSES + 1;
 
 /// RFC 6962 §2.1 & C2SP `tlog-checkpoint` empty-tree hash (`SHA-256("")`).
 pub const EMPTY_TREE_ROOT: Sha256Digest = Sha256Digest::from_bytes([

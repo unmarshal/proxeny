@@ -272,11 +272,19 @@ export async function bootV2Session({
   const storagePersistence = await store.requestPersistentStorage();
   const proverArtifacts = artifacts ?? toProverArtifacts(config);
 
-  const rawInitialStoredAlarm = loadStoredAlarm(await store.readAlarm(ORIGIN_ALARM_KEY));
+  const rawInitialAlarmText = await store.readAlarm(ORIGIN_ALARM_KEY);
+  const rawInitialStoredAlarm = loadStoredAlarm(rawInitialAlarmText);
   // StaleOpenEpochDeadline is a recoverable liveness halt, never a permanent device brick.
-  const initialStoredAlarm = rawInitialStoredAlarm?.kind === AuditAlarmKind.StaleOpenEpochDeadline
-    ? null
-    : rawInitialStoredAlarm;
+  // Clear any legacy persisted record on boot so upgraded devices recover automatically.
+  let initialStoredAlarm = rawInitialStoredAlarm;
+  if (rawInitialStoredAlarm?.kind === AuditAlarmKind.StaleOpenEpochDeadline) {
+    initialStoredAlarm = null;
+    if (typeof store.clearAlarm === 'function' && activeOwnerEpoch !== null) {
+      try {
+        await store.clearAlarm(ORIGIN_ALARM_KEY, rawInitialAlarmText, writeOpts);
+      } catch { /* Non-fatal if fenced; live readers also filter this liveness alarm kind. */ }
+    }
+  }
   let storedPinText = await store.readPin(config.deploymentId);
   let pin = loadStrictPin(storedPinText);
   let progress = loadStrictProgress(await store.readProgress(config.deploymentId));
@@ -831,10 +839,15 @@ export async function bootV2Session({
     }
   }
 
+  function loadPersistedCompromiseAlarm(raw) {
+    const parsed = loadStoredAlarm(raw);
+    return parsed?.kind === AuditAlarmKind.StaleOpenEpochDeadline ? null : parsed;
+  }
+
   async function requireReadyNotHalted() {
     requireReady();
     // Persisted compromise alarms ALWAYS take precedence over fencing/parking!
-    const persistedExternalAlarm = loadStoredAlarm(await store.readAlarm(ORIGIN_ALARM_KEY));
+    const persistedExternalAlarm = loadPersistedCompromiseAlarm(await store.readAlarm(ORIGIN_ALARM_KEY));
     if (persistedExternalAlarm) {
       dispatch({ type: SessionEventKind.ExternalAlarmObserved, alarmRecord: persistedExternalAlarm });
       requireReady();
@@ -918,7 +931,7 @@ export async function bootV2Session({
         throw new Error(`Session halted (${state.posture.gate}): ${topBanner}`);
       }
       // Persisted compromise alarms ALWAYS take precedence over parking or fencing!
-      const persistedExternalAlarm = loadStoredAlarm(await store.readAlarm(ORIGIN_ALARM_KEY));
+      const persistedExternalAlarm = loadPersistedCompromiseAlarm(await store.readAlarm(ORIGIN_ALARM_KEY));
       if (persistedExternalAlarm) {
         dispatch({ type: SessionEventKind.ExternalAlarmObserved, alarmRecord: persistedExternalAlarm });
         const topBanner = state.posture.banners[0]?.message ?? 'Session halted';
@@ -940,7 +953,7 @@ export async function bootV2Session({
       }
 
       const run = (async () => {
-        const persistedExternalAlarm = loadStoredAlarm(await store.readAlarm(ORIGIN_ALARM_KEY));
+        const persistedExternalAlarm = loadPersistedCompromiseAlarm(await store.readAlarm(ORIGIN_ALARM_KEY));
         if (persistedExternalAlarm) {
           dispatch({ type: SessionEventKind.ExternalAlarmObserved, alarmRecord: persistedExternalAlarm });
         }

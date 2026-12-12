@@ -36,6 +36,7 @@ export const IntroRejectReason = Object.freeze({
   TooShort: 'too_short',
   TooLarge: 'too_large',
   InvalidKeyWrap: 'invalid_key_wrap',
+  MissingLocalPin: 'missing_local_pin',
   HashMismatch: 'hash_mismatch',
   DecryptFailed: 'decrypt_failed',
   BadPayload: 'bad_payload',
@@ -591,6 +592,7 @@ export function deriveIntroView({ status = null, role, savedContact = null }) {
   const peerKeyWrapHex = (status?.committed && !ownAcked)
     ? (isReq ? (status.resp_key_wrap ?? null) : (status.req_key_wrap ?? null))
     : null;
+  const ownPkgHash = isReq ? (status?.req_pkg_hash ?? null) : (status?.resp_pkg_hash ?? null);
   const peerPkgHash = isReq ? (status?.resp_pkg_hash ?? null) : (status?.req_pkg_hash ?? null);
 
   let phase = IntroPhase.Idle;
@@ -626,8 +628,10 @@ export function deriveIntroView({ status = null, role, savedContact = null }) {
     peerAcked,
     canCancel: Boolean(status?.exists && !status?.committed && (ownDeposited || peerDeposited)),
     needsDecrypt: Boolean(status?.committed && peerCiphertextHex && peerKeyWrapHex && !savedContact),
+    needsAckRetry: Boolean(savedContact && status?.exists && status?.committed && !ownAcked && status?.req_pkg_hash && status?.resp_pkg_hash),
     peerCiphertextHex,
     peerKeyWrapHex,
+    ownPkgHash,
     peerPkgHash,
     reqPkgHash: status?.req_pkg_hash ?? null,
     respPkgHash: status?.resp_pkg_hash ?? null,

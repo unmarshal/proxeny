@@ -504,9 +504,10 @@ export async function openAndVerifyJobListing({
   deploymentId,
   epoch,
   protocolState,
+  hiddenObjects = null,
   resolvedHandles = null,
   authorModerationPolicy = AuthorModerationPolicy.DropModerated,
-  postingPolicy = PostingPolicy.AllowAnonymous,
+  postingPolicy = PostingPolicy.HandleRequired,
   subtle = globalThis.crypto?.subtle,
 }) {
   if (!rawItem || typeof rawItem !== 'object') {
@@ -514,13 +515,6 @@ export async function openAndVerifyJobListing({
   }
   const objectId = typeof rawItem.object_id === 'string' ? rawItem.object_id.toLowerCase() : '';
   const createdAt = Number(rawItem.created_at ?? 0);
-  // Derive moderator visibility strictly from verified HideObject/UnhideObject leaves.
-  const modHidden = isObjectHiddenByModeration({
-    protocolState,
-    epoch,
-    objectKind: 'Post',
-    objectId,
-  });
   if (!HEX_32B_RE.test(objectId)) {
     return { ok: false, reason: JobsRejectReason.MalformedEnvelope };
   }
@@ -610,6 +604,13 @@ export async function openAndVerifyJobListing({
     if (!anonSigOk) {
       return { ok: false, reason: JobsRejectReason.InvalidAuthorSig };
     }
+    const modHidden = isObjectHiddenByModeration({
+      protocolState,
+      hiddenObjects,
+      epoch,
+      objectKind: 'Post',
+      objectId,
+    });
     return {
       ok: true,
       item: {
@@ -676,6 +677,13 @@ export async function openAndVerifyJobListing({
   if (attribution === 'anonymous' && postingPolicy === PostingPolicy.HandleRequired) {
     return { ok: false, reason: JobsRejectReason.AnonymousDisallowed };
   }
+  const modHidden = isObjectHiddenByModeration({
+    protocolState,
+    hiddenObjects,
+    epoch,
+    objectKind: 'Post',
+    objectId,
+  });
   return {
     ok: true,
     item: {
@@ -842,11 +850,31 @@ function jobReplyAnonSigPreimage({ deploymentId, epoch, objectId, listingObjectI
   ]);
 }
 
+function deriveJobReplyBoardKey(boardKey, deploymentId, epoch) {
+  if (!(boardKey instanceof Uint8Array) || boardKey.length !== 32) {
+    throw new Error('Expected 32-byte boardKey for job reply outer layer');
+  }
+  return deriveHkdf(boardKey, ['proxeny-jobs-reply-board-v2', deploymentId, String(BigInt(epoch))], 32);
+}
+
+function jobReplyOuterAad({ deploymentId, epoch, objectId, listingObjectId }) {
+  return canonical([
+    'proxeny-jobs-reply-outer-v2',
+    deploymentId,
+    String(BigInt(epoch)),
+    objectId.toLowerCase(),
+    listingObjectId.toLowerCase(),
+  ]);
+}
+
 /**
  * Encrypts an X-Wing private reply (with optional structured contact/resume reveal packet)
- * directly to a Roles/Talent listing author's KEM key (`kemPubE` or ephemeral `anonKemPub`).
+ * directly to a Roles/Talent listing author's KEM key (`kemPubE` or ephemeral `anonKemPub`),
+ * wrapped in an outer `boardKey` AES-GCM layer so an operator-blind Coordinator cannot
+ * fabricate anonymous replies.
  */
 export async function sealJobReply({
+  boardKey,
   recipientKemPub,
   deploymentId,
   epoch,
@@ -863,6 +891,7 @@ export async function sealJobReply({
   randomBytesFn = defaultRandomBytes,
 }) {
   if (!subtle) throw new Error('WebCrypto AES-GCM is unavailable');
+  const outerKeyBytes = deriveJobReplyBoardKey(boardKey, deploymentId, epoch);
   if (!(recipientKemPub instanceof Uint8Array) || recipientKemPub.length !== XWING_PUBKEY_BYTES) {
     throw new Error('Expected 1216-byte X-Wing recipient public key');
   }
@@ -941,22 +970,38 @@ export async function sealJobReply({
     aesKey,
     utf8ToBytes(JSON.stringify(payload)),
   ));
-  return concatBytes(xwingCt, iv, ct);
+  const innerBytes = concatBytes(xwingCt, iv, ct);
+  const outerIv = randomBytesFn(12);
+  const outerKey = await subtle.importKey('raw', outerKeyBytes, 'AES-GCM', false, ['encrypt']);
+  const outerCt = new Uint8Array(await subtle.encrypt(
+    { name: 'AES-GCM', iv: outerIv, additionalData: jobReplyOuterAad({ deploymentId, epoch, objectId: normId, listingObjectId: normListing }) },
+    outerKey,
+    innerBytes,
+  ));
+  const out = concatBytes(outerIv, outerCt);
+  if (out.length > MAX_CONTENT_CIPHERTEXT_BYTES) {
+    throw new Error('Private reply exceeds the maximum encrypted wire size (try shortening multi-byte text)');
+  }
+  return out;
 }
 
 /**
  * Decapsulates and verifies an incoming Roles/Talent private reply for the listing author.
+ * Requires the epoch `boardKey` outer AEAD layer (defeating Coordinator fabrication) and
+ * enforces `postingPolicy` (defaulting fail-closed to `HandleRequired`).
  */
 export async function openAndVerifyJobReply({
   rawItem,
+  boardKey,
   recipientSecretKey,
   deploymentId,
   epoch,
   protocolState,
   resolvedHandles = null,
+  postingPolicy = PostingPolicy.HandleRequired,
   subtle = globalThis.crypto?.subtle,
 }) {
-  if (!rawItem || typeof rawItem !== 'object') {
+  if (!rawItem || typeof rawItem !== 'object' || !(boardKey instanceof Uint8Array) || boardKey.length !== 32) {
     return { ok: false, reason: JobsRejectReason.MalformedEnvelope };
   }
   const objectId = typeof rawItem.object_id === 'string' ? rawItem.object_id.toLowerCase() : '';
@@ -974,15 +1019,35 @@ export async function openAndVerifyJobReply({
   } catch {
     return { ok: false, reason: JobsRejectReason.MalformedEnvelope };
   }
-  if (rawBytes.length < XWING_CIPHERTEXT_BYTES + 28) {
+  if (rawBytes.length < 28 + XWING_CIPHERTEXT_BYTES + 28) {
+    return { ok: false, reason: JobsRejectReason.MalformedEnvelope };
+  }
+
+  let innerBytes;
+  try {
+    const outerKeyBytes = deriveJobReplyBoardKey(boardKey, deploymentId, epoch);
+    const outerKey = await subtle.importKey('raw', outerKeyBytes, 'AES-GCM', false, ['decrypt']);
+    innerBytes = new Uint8Array(await subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: rawBytes.slice(0, 12),
+        additionalData: jobReplyOuterAad({ deploymentId, epoch, objectId, listingObjectId }),
+      },
+      outerKey,
+      rawBytes.slice(12),
+    ));
+  } catch {
+    return { ok: false, reason: JobsRejectReason.DecryptFailed };
+  }
+  if (innerBytes.length < XWING_CIPHERTEXT_BYTES + 28) {
     return { ok: false, reason: JobsRejectReason.MalformedEnvelope };
   }
 
   let envelope;
   try {
-    const xwingCt = rawBytes.slice(0, XWING_CIPHERTEXT_BYTES);
-    const iv = rawBytes.slice(XWING_CIPHERTEXT_BYTES, XWING_CIPHERTEXT_BYTES + 12);
-    const ct = rawBytes.slice(XWING_CIPHERTEXT_BYTES + 12);
+    const xwingCt = innerBytes.slice(0, XWING_CIPHERTEXT_BYTES);
+    const iv = innerBytes.slice(XWING_CIPHERTEXT_BYTES, XWING_CIPHERTEXT_BYTES + 12);
+    const ct = innerBytes.slice(XWING_CIPHERTEXT_BYTES + 12);
     const sharedSecret = xwing.decapsulate(xwingCt, recipientSecretKey);
     const replyKey = deriveHkdf(sharedSecret, ['proxeny-jobs-reply-aead-v2', deploymentId, String(BigInt(epoch)), listingObjectId], 32);
     const aesKey = await subtle.importKey('raw', replyKey, 'AES-GCM', false, ['decrypt']);
@@ -1014,6 +1079,9 @@ export async function openAndVerifyJobReply({
 
   // Ephemeral anonymous job reply (v2): zero senderClaimSeq, zero primary persona_pk.
   if (envelope.v === 2 && envelope.senderMode === 'anon_ephemeral') {
+    if (postingPolicy === PostingPolicy.HandleRequired) {
+      return { ok: false, reason: JobsRejectReason.AnonymousDisallowed };
+    }
     const anonSenderPkHex = typeof envelope.anonSenderPk === 'string' ? envelope.anonSenderPk.toLowerCase() : '';
     const anonSigHex = typeof envelope.anonSig === 'string' ? envelope.anonSig.toLowerCase() : '';
     if (!HEX_32B_RE.test(anonSenderPkHex) || !HEX_64B_RE.test(anonSigHex)) {
@@ -1066,6 +1134,9 @@ export async function openAndVerifyJobReply({
     return { ok: false, reason: JobsRejectReason.InvalidPayload };
   }
   const attribution = envelope.attribution === 'anonymous' ? 'anonymous' : 'handle';
+  if (attribution === 'anonymous' && postingPolicy === PostingPolicy.HandleRequired) {
+    return { ok: false, reason: JobsRejectReason.AnonymousDisallowed };
+  }
   const claim = protocolState?.claims instanceof Map
     ? protocolState.claims.get(BigInt(envelope.senderClaimSeq))
     : null;

@@ -33,6 +33,7 @@ import { ReportReason, ReportTargetKind } from './reports.mjs';
 import { buildInlineReportForm, submitAbuseReport } from './reports_ui.mjs';
 import {
   buildBanHandleTagAction,
+  buildHiddenObjectsSet,
   buildServerMuteAction,
   isServerMutedPersona,
   ServerMuteOp,
@@ -216,6 +217,7 @@ export function mountBoardController({
 
       const projectedSettings = projectCommunitySettings({ items: allSettingsItems, config: ctx.config });
       const effectivePostingPolicy = projectedSettings.postingPolicy;
+      const hiddenObjects = buildHiddenObjectsSet(ctx.protocolState);
 
       for (const { ep, boardKey, rawPosts, rawComments } of fetchedEpochs) {
         const verifiedPosts = [];
@@ -227,6 +229,7 @@ export function mountBoardController({
             deploymentId: ctx.config.deploymentId,
             epoch: ep,
             protocolState: ctx.protocolState,
+            hiddenObjects,
             resolvedHandles: ctx.resolvedHandles,
             postingPolicy: effectivePostingPolicy,
           });
@@ -244,6 +247,7 @@ export function mountBoardController({
             deploymentId: ctx.config.deploymentId,
             epoch: ep,
             protocolState: ctx.protocolState,
+            hiddenObjects,
             resolvedHandles: ctx.resolvedHandles,
             postingPolicy: effectivePostingPolicy,
           });

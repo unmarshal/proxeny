@@ -4190,6 +4190,31 @@ test('StaleOpenEpochDeadline is a recoverable liveness halt and witnessed k>=1 f
   assert.equal(recovered.getPosture().gate, SessionGate.Ready);
   recovered.dispose();
 
+  // Legacy upgrade recovery: even if an older build ALREADY persisted StaleOpenEpochDeadline in IndexedDB,
+  // inspectPersistedV2Origin MUST NOT permanently brick the origin, and bootV2Session clears it & recovers!
+  const legacyStore = createMemoryV2Store();
+  const legacyEp = (await legacyStore.advanceOwnerEpoch()).ownerEpoch;
+  await legacyStore.saveAlarm(
+    ORIGIN_ALARM_KEY,
+    null,
+    JSON.stringify({ kind: v.AuditAlarmKind.StaleOpenEpochDeadline, message: 'legacy stale deadline', detectedAt: 101 }),
+    { expectedOwnerEpoch: legacyEp },
+  );
+  const inspectedLegacy = await inspectPersistedV2Origin(legacyStore);
+  assert.equal(inspectedLegacy.persistedAlarm, null, 'Legacy persisted StaleOpenEpochDeadline must not brick browser boot');
+  assert.equal(inspectedLegacy.isV2Sticky, true);
+  const upgradedRecovery = await bootV2Session({
+    config: k0Config,
+    store: legacyStore,
+    transport: mockStale.transport,
+    nowSec: 50,
+    sessionId: 'stale-legacy-recovery',
+    fetchBootstrap: async () => ({ signed_checkpoint: mockStale.signedCheckpoint }),
+  });
+  assert.equal(upgradedRecovery.getPosture().gate, SessionGate.Ready);
+  assert.equal(await legacyStore.readAlarm(ORIGIN_ALARM_KEY), null, 'Legacy StaleOpenEpochDeadline alarm should be cleared on boot');
+  upgradedRecovery.dispose();
+
   // 2. Witnessed mode (k >= 1) first boot MUST NOT require fetching static bootstrap.json!
   const witness = { name: 'witness', seed: fill(32, 6) };
   const witnessPubHex = hex(ed25519.getPublicKey(witness.seed));

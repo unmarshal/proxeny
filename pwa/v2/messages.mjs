@@ -34,8 +34,9 @@ function defaultRandomBytes(len) {
 
 /**
  * Generates an unlinkable, fresh random 32-byte hex `target_hash` for a single
- * `v2_mailbox` direct message so the Coordinator sees neither the pair graph
- * nor which messages belong to the same conversation.
+ * `v2_mailbox` direct message so stored mailbox rows and passive readers learn
+ * neither the recipient nor which messages belong to the same conversation
+ * (submitting sender `claim_seq` remains visible to the Coordinator on write).
  */
 export function generateDmTargetHash(randomBytesFn = defaultRandomBytes) {
   const bytes = randomBytesFn(32);
@@ -156,9 +157,9 @@ async function tryUnwrapMsgKeyFromSlot({
  * Dual-recipient post-quantum X-Wing (`ml_kem768_x25519`) encrypted direct message
  * (readable by BOTH recipient and sender across restored devices, opaque to everyone else).
  *
- * Defaults to `DmEnvelopeVersion.OpaqueTarget` (`v: 2`), binding a caller-supplied fresh
- * random 32-byte `targetHash` into the key-wrap KDF/AAD, payload AEAD AAD, and Ed25519
- * author signature so the Coordinator learns neither the pair graph nor thread clustering.
+ * Defaults to `DmEnvelopeVersion.OpaqueTarget` (`v: 2`), binding an explicit fresh random
+ * 32-byte `targetHash` into the key-wrap KDF/AAD, payload AEAD AAD, and Ed25519 author
+ * signature so stored rows reveal neither the recipient nor thread clustering.
  */
 export async function sealDirectMessage({
   recipientKemPub,
@@ -185,7 +186,9 @@ export async function sealDirectMessage({
   if (typeof objectId !== 'string' || !HEX_32B_RE.test(objectId.toLowerCase())) {
     throw new Error('objectId must be 32-byte hex');
   }
-  const wireTargetHash = targetHash ?? threadHash;
+  const wireTargetHash = version === DmEnvelopeVersion.LegacyDeterministic
+    ? (targetHash ?? threadHash)
+    : targetHash;
   if (typeof wireTargetHash !== 'string' || !HEX_32B_RE.test(wireTargetHash.toLowerCase())) {
     throw new Error('targetHash must be 32-byte hex');
   }
@@ -406,9 +409,12 @@ export async function openAndVerifyDirectMessage({
   const recipientPkHex = recipientClaim.pk.toLowerCase();
 
   // Compute canonical local threadHash from verified claims.
-  // Legacy v1 envelopes bind wire target_hash === canonical threadHash; v2 uses a fresh random wire target_hash.
+  // Legacy v1 requires wire target_hash === canonical threadHash; v2 requires an opaque wire target_hash != canonical threadHash.
   const canonicalThreadHash = deriveDmThreadHash(deploymentId, ep, senderPkHex, recipientPkHex);
   if (envelope.v === DmEnvelopeVersion.LegacyDeterministic && canonicalThreadHash !== wireTargetHash) {
+    return { ok: false, reason: BoardRejectReason.InvalidPayload };
+  }
+  if (envelope.v === DmEnvelopeVersion.OpaqueTarget && canonicalThreadHash === wireTargetHash) {
     return { ok: false, reason: BoardRejectReason.InvalidPayload };
   }
 

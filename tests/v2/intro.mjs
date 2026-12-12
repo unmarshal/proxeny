@@ -407,9 +407,35 @@ test('intro: deriveIntroView projects all 6 phases, vault persists revealedConta
   });
   assert.equal(committedView.phase, IntroPhase.Committed);
   assert.equal(committedView.needsDecrypt, true);
+  assert.equal(committedView.needsAckRetry, false);
+  assert.equal(committedView.ownPkgHash, reqHash);
   assert.equal(committedView.peerCiphertextHex, 'bb'.repeat(64));
   assert.equal(committedView.peerKeyWrapHex, 'dd'.repeat(64));
   assert.equal(committedView.canCancel, false);
+
+  // If contact is already saved locally while server still has !ownAcked, needsAckRetry MUST be true!
+  const retryAckView = deriveIntroView({
+    status: {
+      exists: true,
+      has_req_deposit: true,
+      has_resp_deposit: true,
+      req_accepted: true,
+      resp_accepted: true,
+      committed: true,
+      req_acked: false,
+      resp_acked: false,
+      req_pkg_hash: reqHash,
+      resp_pkg_hash: respHash,
+      req_ciphertext: 'aa'.repeat(64),
+      resp_ciphertext: 'bb'.repeat(64),
+      req_key_wrap: 'cc'.repeat(64),
+      resp_key_wrap: 'dd'.repeat(64),
+    },
+    role: IntroRole.Requester,
+    savedContact: { name: 'Bob', contact: 'bob@example.org', note: '' },
+  });
+  assert.equal(retryAckView.needsDecrypt, false);
+  assert.equal(retryAckView.needsAckRetry, true);
 
   // Vault persistence + strict negative rejection of bad revealedContacts
   const keyring = createMemoryVaultKeyring();

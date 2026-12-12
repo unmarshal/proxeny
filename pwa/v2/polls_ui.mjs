@@ -2,7 +2,7 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import { resolvePersonaModeratorStatus } from './admin.mjs';
-import { isServerMutedPersona } from './unread.mjs';
+import { buildHiddenObjectsSet, isServerMutedPersona } from './unread.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import { attachLinkGuard } from './link_guard.mjs';
 import { ReportReason, ReportTargetKind } from './reports.mjs';
@@ -128,6 +128,7 @@ export function mountPollsController({
       }
 
       const sealedMap = ctx.protocolState?.sealedPolls instanceof Map ? ctx.protocolState.sealedPolls : new Map();
+      const hiddenObjects = buildHiddenObjectsSet(ctx.protocolState);
       const verified = [];
       for (const [ep, boardKey] of epochKeyPairs) {
         const rawPolls = await ctx.session.readAllContent({ epoch: ep, kind: 'polls', credential }).catch(() => []);
@@ -138,6 +139,7 @@ export function mountPollsController({
             deploymentId: ctx.config.deploymentId,
             epoch: ep,
             protocolState: ctx.protocolState,
+            hiddenObjects,
             resolvedHandles: ctx.resolvedHandles,
           });
           if (!opened.ok) continue;

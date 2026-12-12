@@ -10,6 +10,7 @@ import {
   openAndVerifyBoardItem,
   projectBoardThreads,
 } from './board.mjs';
+import { PostingPolicy } from './community_settings.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import { openAndVerifyJobListing, projectJobListings } from './jobs.mjs';
 import { openAndVerifyPollItem } from './polls.mjs';
@@ -36,6 +37,7 @@ import {
 } from './reports.mjs';
 import {
   buildBanHandleTagAction,
+  buildHiddenObjectsSet,
   buildServerMuteAction,
   isServerMutedPersona,
   ServerMuteOp,
@@ -438,10 +440,12 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
           ctx.session.readAllContent({ epoch: targetEp, kind: 'comments', credential: epCred }).catch(() => []),
           ctx.session.readAllContent({ epoch: targetEp, kind: 'polls', credential: epCred }).catch(() => []),
         ]);
+        const hiddenObjects = buildHiddenObjectsSet(ctx.protocolState);
         const openedBoard = [];
         const openedJobs = [];
         for (const item of rawBoard) {
           try {
+            // Steward audit explicitly inspects reported items regardless of current postingPolicy.
             const b = await openAndVerifyBoardItem({
               rawItem: item,
               kind: BoardContentKind.Board,
@@ -449,8 +453,10 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
               deploymentId: ctx.config.deploymentId,
               epoch: targetEp,
               protocolState: ctx.protocolState,
+              hiddenObjects,
               resolvedHandles: ctx.resolvedHandles,
               authorModerationPolicy: AuthorModerationPolicy.IncludeForStewardAudit,
+              postingPolicy: PostingPolicy.AllowAnonymous,
             });
             if (b.ok) {
               openedBoard.push(b.item);
@@ -462,8 +468,10 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
               deploymentId: ctx.config.deploymentId,
               epoch: targetEp,
               protocolState: ctx.protocolState,
+              hiddenObjects,
               resolvedHandles: ctx.resolvedHandles,
               authorModerationPolicy: AuthorModerationPolicy.IncludeForStewardAudit,
+              postingPolicy: PostingPolicy.AllowAnonymous,
             });
             if (j.ok) openedJobs.push(j.item);
           } catch { /* Skip malformed item. */ }
@@ -478,8 +486,10 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
               deploymentId: ctx.config.deploymentId,
               epoch: targetEp,
               protocolState: ctx.protocolState,
+              hiddenObjects,
               resolvedHandles: ctx.resolvedHandles,
               authorModerationPolicy: AuthorModerationPolicy.IncludeForStewardAudit,
+              postingPolicy: PostingPolicy.AllowAnonymous,
             });
             if (c.ok) openedComments.push(c.item);
           } catch { /* Skip malformed item. */ }

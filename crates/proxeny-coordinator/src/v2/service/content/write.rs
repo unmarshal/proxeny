@@ -170,17 +170,14 @@ impl ContentPermit<'_> {
         if self.epoch != s.epoch {
             return Err(invalid("Wrong content epoch"));
         }
-        if !kind.allows_anonymous() {
-            return Err(invalid("Anonymous content not supported for this kind"));
-        }
         self.rt.sql(WritePolicy::ActiveOnly, |db, state, now| {
             let time = quantize_timestamp_60s(now);
+            verify_anonymous_content(state, kind, s)?;
             let (_, scope) = s.proof_statement(state.deployment_id(), kind)?;
             db.execute(
                 "INSERT INTO v2_content_nullifiers VALUES(?,?,?,?)",
                 params![s.epoch.get(), scope, s.nullifier.to_decimal(), time],
             )?;
-            verify_anonymous_content(state, kind, s)?;
             db.execute(
                 &format!("INSERT INTO {} VALUES(?,?,?,?,?)", kind.table()),
                 params![

@@ -160,17 +160,30 @@ pub(super) fn create_anonymous(n: &V2Node, c: &Call) -> Result<Response> {
         ));
     }
     let epoch = from_value(v["epoch"].clone())?;
+    let anon_slot_str: String = from_value(v["anon_slot"].clone())?;
+    let anon_slot = parse_canonical_u16(&anon_slot_str)?;
     let submission = AnonymousContentSubmission {
         epoch,
         object_id: from_value(v["object_id"].clone())?,
         target_hash: from_value(v["target_hash"].clone())?,
         ciphertext: &wire::bytes(&v["ciphertext"])?,
+        anon_slot,
         merkle_root: from_value(v["merkle_root"].clone())?,
         nullifier: from_value(v["nullifier"].clone())?,
         proof: &from_value(v["proof"].clone())?,
     };
     permit.store_anonymous(kind, &submission)?;
     Ok(ok())
+}
+
+fn parse_canonical_u16(raw: &str) -> Result<u16> {
+    let parsed: u16 = raw
+        .parse()
+        .map_err(|_| fail(400, "Invalid anonymous slot"))?;
+    if parsed.to_string() != raw {
+        return Err(fail(400, "Invalid anonymous slot"));
+    }
+    Ok(parsed)
 }
 
 pub(super) fn vote(n: &V2Node, c: &Call) -> Result<Response> {

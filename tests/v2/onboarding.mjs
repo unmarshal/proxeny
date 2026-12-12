@@ -871,6 +871,62 @@ test('passkey PRF wrap, PBKDF2-600k passphrase wrap, protected vault lock/fencin
   const v2Reopen = makeVault(ep1);
   await v2Reopen.unlockWithPasskey();
 
+  // Regression guard: a restore-phrase (memory-only) session on a device that ALREADY has
+  // saved lock envelopes MUST fail closed rather than minting a fresh DEK and orphaning them.
+  const restoreVault = makeVault(ep1);
+  await restoreVault.inspectSavedMethods();
+  restoreVault.unlockInMemory({
+    version: 1,
+    entropyHex: inputs.entropy,
+    backedUp: true,
+    boardKeys: { '42': '33'.repeat(32) },
+    handle: 'thin-restore',
+    handleClaimSeq: '9',
+    mutedPks: [],
+  });
+  await assert.rejects(
+    () => restoreVault.enablePasskey(),
+    /An existing device lock is saved on this browser/u,
+  );
+  await assert.rejects(
+    () => restoreVault.enablePassphrase('different-passphrase-123'),
+    /An existing device lock is saved on this browser/u,
+  );
+  // Existing passkey/passphrase vault MUST remain intact with all boardKeys after rejected restore enables!
+  const stillIntact = makeVault(ep1);
+  const intactRecord = await stillIntact.unlockWithPassphrase('my-secret-passphrase');
+  assert.equal(intactRecord.handle, 'alice-3');
+  assert.equal(intactRecord.boardKeys['43'], '44'.repeat(32));
+
+  // Regression guard: cancelling WebAuthn during enablePasskey MUST leave zero writes to shared vault!
+  const cancelStore = createMemoryV2Store();
+  const cancelEp = (await cancelStore.advanceOwnerEpoch()).ownerEpoch;
+  const cancelVault = createProtectedMemberVault({
+    config: mockConfig,
+    readPasskeyEnvelope: () => cancelStore.readOriginBinding(VAULT_PASSKEY_PREFIX + d),
+    savePasskeyEnvelope: (prev, next) => cancelStore.saveOriginBinding(VAULT_PASSKEY_PREFIX + d, prev, next, { expectedOwnerEpoch: cancelEp }),
+    readPassphraseEnvelope: () => cancelStore.readOriginBinding(VAULT_PASSPHRASE_PREFIX + d),
+    savePassphraseEnvelope: (prev, next) => cancelStore.saveOriginBinding(VAULT_PASSPHRASE_PREFIX + d, prev, next, { expectedOwnerEpoch: cancelEp }),
+    readVaultEnvelope: () => cancelStore.readOriginBinding(VAULT_ENTRY_PREFIX + d),
+    saveVaultEnvelope: (prev, next) => cancelStore.saveOriginBinding(VAULT_ENTRY_PREFIX + d, prev, next, { expectedOwnerEpoch: cancelEp }),
+    createPasskeyWrapImpl: async () => {
+      throw Object.assign(new Error('User cancelled WebAuthn'), { name: 'NotAllowedError' });
+    },
+    unlockPasskeyWrapImpl: async () => { throw new Error('unused'); },
+  });
+  cancelVault.unlockInMemory({
+    version: 1,
+    entropyHex: inputs.entropy,
+    backedUp: true,
+    boardKeys: { '42': '33'.repeat(32) },
+    handle: 'alice',
+    handleClaimSeq: '9',
+    mutedPks: [],
+  });
+  await assert.rejects(() => cancelVault.enablePasskey(), /User cancelled WebAuthn/u);
+  assert.equal(await cancelStore.readOriginBinding(VAULT_ENTRY_PREFIX + d), null, 'Cancelled passkey setup must not write shared vault');
+  assert.equal(await cancelStore.readOriginBinding(VAULT_PASSKEY_PREFIX + d), null);
+
   // Stale ownerEpoch is fenced out on passkey/passphrase writes.
   await store.advanceOwnerEpoch();
   assert.equal((await v2Reopen.save({ ...v2Reopen.getCached(), handle: 'stale' })).status, VaultStatus.Fenced);

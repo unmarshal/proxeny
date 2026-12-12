@@ -298,6 +298,77 @@ test('dual-recipient X-Wing direct messages verify sender/recipient, reject eave
   assert.equal(shownIgnored.conversations.length, 1);
   assert.equal(shownIgnored.conversations[0].ignored, true);
 
+  // Negative 4: v2 opaque DM MUST reject wireTargetHash === canonicalThreadHash AND reject omitting targetHash!
+  await assert.rejects(
+    () => sealDirectMessage({
+      recipientKemPub: bob.kem.publicKey,
+      senderKemPub: alice.kem.publicKey,
+      deploymentId: d,
+      epoch: e,
+      objectId: '76'.repeat(32),
+      threadHash: threadAB,
+      op: DmOp.Message,
+      body: 'Missing explicit targetHash on v2',
+      senderClaimSeq: alice.claimSeq,
+      recipientClaimSeq: bob.claimSeq,
+      personaSeed: alice.seed,
+    }),
+    /targetHash must be 32-byte hex/u,
+  );
+  const leakedDeterministicV2Ct = await sealDirectMessage({
+    recipientKemPub: bob.kem.publicKey,
+    senderKemPub: alice.kem.publicKey,
+    deploymentId: d,
+    epoch: e,
+    objectId: '75'.repeat(32),
+    targetHash: threadAB,
+    op: DmOp.Message,
+    body: 'Deterministic targetHash in v2 envelope',
+    senderClaimSeq: alice.claimSeq,
+    recipientClaimSeq: bob.claimSeq,
+    personaSeed: alice.seed,
+  });
+  const leakedV2Res = await openAndVerifyDirectMessage({
+    rawItem: { object_id: '75'.repeat(32), target_hash: threadAB, created_at: 1025, ciphertext: bytesToHex(leakedDeterministicV2Ct) },
+    viewerKemSecretKey: bob.kem.secretKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(leakedV2Res.ok, false);
+  assert.equal(leakedV2Res.reason, BoardRejectReason.InvalidPayload);
+
+  // Negative 5: Cross-recipient misfiling (Alice wraps recipientSlot to Carol while signing recipientClaimSeq=Bob)
+  // MUST be discarded by projectDmConversations for Carol.
+  const misfiledCt = await sealDirectMessage({
+    recipientKemPub: carol.kem.publicKey,
+    senderKemPub: alice.kem.publicKey,
+    deploymentId: d,
+    epoch: e,
+    objectId: '74'.repeat(32),
+    targetHash: wireTarget1,
+    op: DmOp.Message,
+    body: 'Misfiled to Carol',
+    senderClaimSeq: alice.claimSeq,
+    recipientClaimSeq: bob.claimSeq,
+    personaSeed: alice.seed,
+  });
+  const carolOpenedMisfiled = await openAndVerifyDirectMessage({
+    rawItem: { object_id: '74'.repeat(32), target_hash: wireTarget1, created_at: 1026, ciphertext: bytesToHex(misfiledCt) },
+    viewerKemSecretKey: carol.kem.secretKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(carolOpenedMisfiled.ok, true);
+  const carolProjected = projectDmConversations({
+    items: [carolOpenedMisfiled.item],
+    viewerPkHex: carol.pkHex,
+  });
+  assert.equal(carolProjected.conversations.length, 0, 'Cross-recipient misfiled DM must be dropped for non-party Carol');
+
   // Multi-byte UTF-8 DM exceeding 32 KiB wire cap MUST fail cleanly before POSTing!
   await assert.rejects(
     () => sealDirectMessage({
@@ -306,7 +377,7 @@ test('dual-recipient X-Wing direct messages verify sender/recipient, reject eave
       deploymentId: d,
       epoch: e,
       objectId: '77'.repeat(32),
-      threadHash: threadAB,
+      targetHash: wireTarget1,
       op: DmOp.Message,
       body: '世'.repeat(4000),
       senderClaimSeq: alice.claimSeq,

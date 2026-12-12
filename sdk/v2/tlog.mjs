@@ -16,7 +16,8 @@ import {
   wasmVerifyInclusion,
 } from './wasm.mjs';
 
-export const MAX_NOTE_SIGNATURES = 64;
+export const MAX_WITNESSES = 64;
+export const MAX_NOTE_SIGNATURES = MAX_WITNESSES + 1;
 
 // RFC 6962 §2.1 & C2SP tlog-checkpoint / tlog-witness empty-tree hash (SHA-256("")).
 export const EMPTY_TREE_ROOT = sha256(new Uint8Array(0));

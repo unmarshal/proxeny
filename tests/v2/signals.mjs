@@ -89,11 +89,12 @@ test('postAnonymousContent enforces kind, target, privacy, and proof signal guar
     corrupt = undefined;
     let submittedKind;
     let submittedBody;
-    const { objectId } = await postAnonymousContent('board', {
+    const { objectId, anonSlot } = await postAnonymousContent('board', {
       state,
       epoch: e,
       entropy,
       ciphertext: Uint8Array.of(9, 8, 7),
+      anonSlot: 7,
       credential: {},
       transport: {
         postAnonymousContent(kind, body) {
@@ -105,8 +106,39 @@ test('postAnonymousContent enforces kind, target, privacy, and proof signal guar
     assert.equal(submittedKind, 'board');
     assert.equal(submittedBody.object_id, objectId);
     assert.equal(submittedBody.target_hash, null);
+    assert.equal(submittedBody.anon_slot, '7');
+    assert.equal(anonSlot, 7);
     assert.equal('claim_seq' in submittedBody, false);
     assert.equal('persona_sig' in submittedBody, false);
+
+    // Out-of-range anonSlot MUST fail closed before proving.
+    await assert.rejects(
+      postAnonymousContent('board', { state, epoch: e, entropy, anonSlot: 64, ciphertext: Uint8Array.of(1), transport: {} }),
+      /out of range|Expected|RangeError/u,
+    );
+
+    // Auto-selected slot retries with a fresh slot on 409 conflict.
+    const seenSlots = [];
+    let attemptCount = 0;
+    const retried = await postAnonymousContent('board', {
+      state,
+      epoch: e,
+      entropy,
+      ciphertext: Uint8Array.of(5, 4, 3),
+      credential: {},
+      transport: {
+        postAnonymousContent(_kind, body) {
+          seenSlots.push(body.anon_slot);
+          attemptCount += 1;
+          if (attemptCount === 1) {
+            throw Object.assign(new Error('Conflict'), { status: 409 });
+          }
+        },
+      },
+    });
+    assert.equal(attemptCount, 2);
+    assert.notEqual(seenSlots[0], seenSlots[1]);
+    assert.equal(String(retried.anonSlot), seenSlots[1]);
   } finally {
     await v.terminateProver();
   }

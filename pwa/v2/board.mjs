@@ -408,9 +408,10 @@ export async function openAndVerifyBoardItem({
   deploymentId,
   epoch,
   protocolState,
+  hiddenObjects = null,
   resolvedHandles = null,
   authorModerationPolicy = AuthorModerationPolicy.DropModerated,
-  postingPolicy = PostingPolicy.AllowAnonymous,
+  postingPolicy = PostingPolicy.HandleRequired,
   subtle = globalThis.crypto?.subtle,
 }) {
   if (!rawItem || typeof rawItem !== 'object') {
@@ -421,13 +422,6 @@ export async function openAndVerifyBoardItem({
     ? null
     : (typeof rawItem.target_hash === 'string' ? rawItem.target_hash.toLowerCase() : '');
   const createdAt = Number(rawItem.created_at ?? 0);
-  // Derive moderator visibility strictly from the verified state log (never rawItem.visibility).
-  const modHidden = isObjectHiddenByModeration({
-    protocolState,
-    epoch,
-    objectKind: kind === BoardContentKind.Comments ? 'Comment' : 'Post',
-    objectId,
-  });
   if (!HEX_32B_RE.test(objectId)) {
     return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
   }
@@ -526,6 +520,13 @@ export async function openAndVerifyBoardItem({
     if (!anonSigOk) {
       return { ok: false, reason: BoardRejectReason.InvalidAuthorSig };
     }
+    const modHidden = isObjectHiddenByModeration({
+      protocolState,
+      hiddenObjects,
+      epoch,
+      objectKind: kind === BoardContentKind.Comments ? 'Comment' : 'Post',
+      objectId,
+    });
     return {
       ok: true,
       item: {
@@ -596,6 +597,13 @@ export async function openAndVerifyBoardItem({
   if (attribution === AttributionMode.Anonymous && postingPolicy === PostingPolicy.HandleRequired) {
     return { ok: false, reason: BoardRejectReason.AnonymousDisallowed };
   }
+  const modHidden = isObjectHiddenByModeration({
+    protocolState,
+    hiddenObjects,
+    epoch,
+    objectKind: kind === BoardContentKind.Comments ? 'Comment' : 'Post',
+    objectId,
+  });
   return {
     ok: true,
     item: {

@@ -46,11 +46,18 @@ impl ContentSubmission<'_> {
     }
 }
 
+/// Hard per-member, per-epoch, per-kind anonymous content budget enforced via bounded
+/// Semaphore nullifier slots (`anon_slot ∈ [0, MAX_ANON_CONTENT_SLOTS)`). Prevents a single
+/// enrolled or muted/banned member from flooding the 64-page bulk read cap while keeping writes
+/// unlinkable to `claim_seq` and across slots.
+pub const MAX_ANON_CONTENT_SLOTS: u16 = 64;
+
 pub struct AnonymousContentSubmission<'a> {
     pub epoch: Epoch,
     pub object_id: Sha256Digest,
     pub target_hash: Option<Sha256Digest>,
     pub ciphertext: &'a [u8],
+    pub anon_slot: u16,
     pub merkle_root: Bn254Scalar,
     pub nullifier: Bn254Scalar,
     pub proof: &'a V2Groth16Proof,
@@ -66,6 +73,7 @@ impl AnonymousContentSubmission<'_> {
             self.object_id,
             self.target_hash,
             digest(self.ciphertext)?,
+            self.anon_slot.to_string(),
             self.merkle_root,
             self.nullifier
         ]))
@@ -79,11 +87,11 @@ impl AnonymousContentSubmission<'_> {
         Ok((
             signal(&self.signing_value(id, kind)?),
             signal(&json!([
-                "proxeny-anon-content-scope-v2",
+                "proxeny-anon-content-slot-v2",
                 id,
                 self.epoch,
                 kind.tag(),
-                self.object_id
+                self.anon_slot.to_string()
             ])),
         ))
     }

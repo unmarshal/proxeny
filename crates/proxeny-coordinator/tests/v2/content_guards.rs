@@ -774,16 +774,21 @@ fn anonymous_content_endpoint_enforces_kind_target_privacy_and_proof_guards() {
     let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
     let _seq = enroll_primary(&app, &dir, &g, &TIME);
     let v = &PROOFS["content"]["post"];
-    let base_anon = |target_hash: Value, ciphertext: &str| {
+    let base_anon = |target_hash: Value, ciphertext: &str, slot: &str| {
         json!({
             "epoch": epoch(),
             "object_id": v["id"],
             "target_hash": target_hash,
             "ciphertext": ciphertext,
+            "anon_slot": slot,
             "merkle_root": root("commitmentRoot"),
             "nullifier": v["nullifier"],
             "proof": v["proof"],
         })
+    };
+
+    let reject = |route: &str, body: &Value, expected: &str| {
+        assert_eq!(app.post(route, body, &[TOKEN], 400)["error"], expected);
     };
 
     // Unsupported kinds MUST fail closed before accepting anonymous writes.
@@ -792,81 +797,135 @@ fn anonymous_content_endpoint_enforces_kind_target_privacy_and_proof_guards() {
         ("content/mailbox/anonymous", json!(hex::encode([0x22; 32]))),
         ("content/polls/anonymous", Value::Null),
     ] {
-        assert_eq!(
-            app.post(route, &base_anon(target, "0707"), &[TOKEN], 400)["error"],
-            "Anonymous content not supported for this kind"
+        reject(
+            route,
+            &base_anon(target, "0707", "0"),
+            "Anonymous content not supported for this kind",
         );
     }
 
-    // Any client accidentally sending claim_seq or persona_sig MUST be rejected fail-closed.
-    let mut leaked_claim = base_anon(Value::Null, "0707");
-    leaked_claim["claim_seq"] = json!("0");
-    assert_eq!(
-        app.post("content/board/anonymous", &leaked_claim, &[TOKEN], 400)["error"],
-        "Anonymous content must not include author claim or signature"
+    // Slot bounds and canonical decimal slot parsing guards.
+    reject(
+        "content/board/anonymous",
+        &base_anon(Value::Null, "0707", "64"),
+        "Anonymous slot out of range",
     );
-    let mut leaked_sig = base_anon(Value::Null, "0707");
+    reject(
+        "content/board/anonymous",
+        &base_anon(Value::Null, "0707", "01"),
+        "Invalid anonymous slot",
+    );
+
+    // Any client accidentally sending claim_seq or persona_sig MUST be rejected fail-closed.
+    let mut leaked_claim = base_anon(Value::Null, "0707", "0");
+    leaked_claim["claim_seq"] = json!("0");
+    reject(
+        "content/board/anonymous",
+        &leaked_claim,
+        "Anonymous content must not include author claim or signature",
+    );
+    let mut leaked_sig = base_anon(Value::Null, "0707", "0");
     leaked_sig["persona_sig"] = json!(hex::encode([0u8; 64]));
-    assert_eq!(
-        app.post("content/board/anonymous", &leaked_sig, &[TOKEN], 400)["error"],
-        "Anonymous content must not include author claim or signature"
+    reject(
+        "content/board/anonymous",
+        &leaked_sig,
+        "Anonymous content must not include author claim or signature",
     );
 
     // Target hash and empty ciphertext guards.
-    assert_eq!(
-        app.post(
-            "content/board/anonymous",
-            &base_anon(Value::Null, ""),
-            &[TOKEN],
-            400
-        )["error"],
-        "Empty content ciphertext"
+    reject(
+        "content/board/anonymous",
+        &base_anon(Value::Null, "", "0"),
+        "Empty content ciphertext",
     );
-    assert_eq!(
-        app.post(
-            "content/board/anonymous",
-            &base_anon(json!(hex::encode([0xaa; 32])), "0707"),
-            &[TOKEN],
-            400
-        )["error"],
-        "Unexpected content target"
+    reject(
+        "content/board/anonymous",
+        &base_anon(json!(hex::encode([0xaa; 32])), "0707", "0"),
+        "Unexpected content target",
     );
-    assert_eq!(
-        app.post(
-            "content/responses/anonymous",
-            &base_anon(Value::Null, "0707"),
-            &[TOKEN],
-            400
-        )["error"],
-        "Missing content target"
+    reject(
+        "content/responses/anonymous",
+        &base_anon(Value::Null, "0707", "0"),
+        "Missing content target",
     );
 
     // Wrong epoch guard.
-    let mut wrong_epoch = base_anon(Value::Null, "0707");
+    let mut wrong_epoch = base_anon(Value::Null, "0707", "0");
     wrong_epoch["epoch"] = json!(Epoch::new(43).unwrap());
-    assert_eq!(
-        app.post("content/board/anonymous", &wrong_epoch, &[TOKEN], 400)["error"],
-        "Wrong content epoch"
+    reject(
+        "content/board/anonymous",
+        &wrong_epoch,
+        "Wrong content epoch",
     );
 
-    // Domain-separated Semaphore proof guard: a proof generated for attributed `proxeny-content-v2`
-    // MUST NOT verify against `proxeny-anon-content-v2`.
-    let resp = app.post(
+    // Domain-separated Semaphore proof guard: a valid attributed-path proof for the EXACT SAME
+    // ciphertext MUST fail closed on `/anonymous` with the exact Groth16 verification error.
+    let exact_ct = hex::encode([7u8; 32]);
+    reject(
         "content/board/anonymous",
-        &base_anon(Value::Null, &hex::encode([7u8; 32])),
-        &[TOKEN],
-        400,
+        &base_anon(Value::Null, &exact_ct, "0"),
+        "Invalid Semaphore membership proof",
     );
-    assert!(
-        resp["error"].as_str().unwrap_or_default().contains("proof")
-            || resp["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("Semaphore")
-            || resp["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("Invalid"),
-        "Expected Groth16 verification rejection, got: {resp}"
+}
+
+#[test]
+fn scheduler_expires_stale_intros_and_retains_fresh_rows() {
+    use proxeny_core::v2::intro::{
+        MIN_INTRO_CIPHERTEXT_BYTES, derive_intro_hid, hash_intro_ciphertext,
+    };
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let node = Arc::new(
+        V2Node::create(
+            &dir.0,
+            &V2GenesisDoc::from(&g),
+            key(2),
+            Arc::clone(&KEYS),
+            || Ok(TIME.load(Ordering::SeqCst)),
+        )
+        .unwrap(),
+    );
+    let (_, _, keys) = ordered_intro_seeds();
+    let stale_hid = derive_intro_hid(&g.deployment_id, epoch(), keys).unwrap();
+    let fresh_hid = Sha256Digest::from_bytes([0xee; 32]);
+    let ct = vec![0xab; MIN_INTRO_CIPHERTEXT_BYTES + 16];
+    let hash = hash_intro_ciphertext(&ct).unwrap();
+    seed_intro_row(&dir, &g, stale_hid, keys, Some((hash, &ct)), None);
+    let thirty_one_days = 31 * 86_400;
+    TIME.store(120 + thirty_one_days, Ordering::SeqCst);
+    dir.db(&g.deployment_id)
+        .execute(
+            "INSERT INTO v2_intros(epoch,hid,req_pk,resp_pk,req_pkg_hash,req_ciphertext,created_at) VALUES(?,?,?,?,?,?,?)",
+            rusqlite::params![
+                epoch().get(),
+                fresh_hid.to_hex(),
+                keys[0].to_hex(),
+                keys[1].to_hex(),
+                hash.to_hex(),
+                ct,
+                120 + thirty_one_days - 60,
+            ],
+        )
+        .unwrap();
+    node.run_scheduled_tick().unwrap();
+    let count = |hid: Sha256Digest| -> i64 {
+        dir.db(&g.deployment_id)
+            .query_row(
+                "SELECT count(*) FROM v2_intros WHERE epoch=? AND hid=?",
+                rusqlite::params![epoch().get(), hid.to_hex()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        count(stale_hid),
+        0,
+        "Stale intro past 30-day TTL must be erased"
+    );
+    assert_eq!(
+        count(fresh_hid),
+        1,
+        "Fresh intro within TTL must be retained"
     );
 }

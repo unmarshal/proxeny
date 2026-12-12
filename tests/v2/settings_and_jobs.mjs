@@ -618,9 +618,10 @@ test('jobs: schema guards, listing auth, X-Wing replies, reveal packets, filters
   assert.equal(filterJobCards(projectedFilled, { kind: JobCardKind.Role, visibility: JobVisibility.ActiveOnly }).length, 0);
   assert.equal(filterJobCards(projectedFilled, { kind: JobCardKind.Role, visibility: JobVisibility.IncludeClosed }).length, 1);
 
-  // X-Wing Job Reply from Bob to Alice + negative guards + domain separation from Board private reply
+  // X-Wing Job Reply from Bob to Alice + outer boardKey AEAD + postingPolicy + wire-size cap + domain separation
   const replyId = 'ab'.repeat(32);
   const replyCt = await sealJobReply({
+    boardKey: BOARD_KEY,
     recipientKemPub: alice.kem.publicKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -633,29 +634,77 @@ test('jobs: schema guards, listing auth, X-Wing replies, reveal packets, filters
     personaSeed: bob.seed,
     nonce: new Uint8Array(12).fill(9),
   });
-  const openedReply = await openAndVerifyJobReply({
+  // Fail-closed default postingPolicy (HandleRequired) MUST reject anonymous job replies!
+  const blockedAnonReply = await openAndVerifyJobReply({
     rawItem: { object_id: replyId, target_hash: roleId, created_at: 230, ciphertext: bytesToHex(replyCt) },
+    boardKey: BOARD_KEY,
     recipientSecretKey: alice.kem.secretKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
     protocolState,
     resolvedHandles,
   });
+  assert.equal(blockedAnonReply.ok, false);
+  assert.equal(blockedAnonReply.reason, JobsRejectReason.AnonymousDisallowed);
+
+  const openedReply = await openAndVerifyJobReply({
+    rawItem: { object_id: replyId, target_hash: roleId, created_at: 230, ciphertext: bytesToHex(replyCt) },
+    boardKey: BOARD_KEY,
+    recipientSecretKey: alice.kem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
+  });
   assert.equal(openedReply.ok, true);
   assert.equal(openedReply.reply.attribution, 'anonymous');
   assert.equal(openedReply.reply.parsedReveal.contact, 'bob@example.org');
 
+  // Coordinator fabrication guard: reply sealed under wrong boardKey MUST fail closed!
+  const wrongBoardReply = await openAndVerifyJobReply({
+    rawItem: { object_id: replyId, target_hash: roleId, created_at: 230, ciphertext: bytesToHex(replyCt) },
+    boardKey: new Uint8Array(32).fill(0x99),
+    recipientSecretKey: alice.kem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
+  });
+  assert.equal(wrongBoardReply.ok, false);
+  assert.equal(wrongBoardReply.reason, JobsRejectReason.DecryptFailed);
+
   // Wrong recipient key -> DecryptFailed
   const wrongRecipient = await openAndVerifyJobReply({
     rawItem: { object_id: replyId, target_hash: roleId, created_at: 230, ciphertext: bytesToHex(replyCt) },
+    boardKey: BOARD_KEY,
     recipientSecretKey: bob.kem.secretKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
     protocolState,
     resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
   });
   assert.equal(wrongRecipient.ok, false);
   assert.equal(wrongRecipient.reason, JobsRejectReason.DecryptFailed);
+
+  // Wire-size pre-check on sealJobReply (multi-byte UTF-8 body + reveal exceeding 14,000 B)
+  await assert.rejects(
+    () => sealJobReply({
+      boardKey: BOARD_KEY,
+      recipientKemPub: alice.kem.publicKey,
+      deploymentId: DEPLOYMENT,
+      epoch: 1n,
+      objectId: 'ac'.repeat(32),
+      listingObjectId: roleId,
+      body: '世'.repeat(4000),
+      reveal: '世'.repeat(1500),
+      senderClaimSeq: '11',
+      personaSeed: bob.seed,
+    }),
+    /maximum encrypted wire size/u,
+  );
 
   // Domain separation: job reply MUST NOT open as board private reply
   const asBoardReply = await openAndVerifyPrivateReply({
@@ -692,6 +741,19 @@ test('board anonymous attribution, listServerMutedPersonas, and MemberStanding g
     authorClaimSeq: '20',
     personaSeed: alice.seed,
   });
+  // Fail-closed default postingPolicy rejects named anonymous-attributed board post when omitted!
+  const blockedNamedAnonPost = await openAndVerifyBoardItem({
+    rawItem: { object_id: postId, created_at: 300, ciphertext: bytesToHex(postCt) },
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(blockedNamedAnonPost.ok, false);
+  assert.equal(blockedNamedAnonPost.reason, BoardRejectReason.AnonymousDisallowed);
+
   const openedPost = await openAndVerifyBoardItem({
     rawItem: { object_id: postId, created_at: 300, ciphertext: bytesToHex(postCt) },
     kind: BoardContentKind.Board,
@@ -700,6 +762,7 @@ test('board anonymous attribution, listServerMutedPersonas, and MemberStanding g
     epoch: 1n,
     protocolState,
     resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
   });
   assert.equal(openedPost.ok, true);
   const threads = projectBoardThreads({ postItems: [openedPost.item], commentItems: [] });
@@ -891,6 +954,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     epoch: 1n,
     protocolState,
     resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
   });
   assert.equal(openedPost1.ok, true);
   assert.equal(openedPost1.item.attribution, AttributionMode.Anonymous);
@@ -915,6 +979,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     epoch: 1n,
     protocolState,
     resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
   });
   assert.equal(forgedPostRes.ok, false);
   assert.equal(forgedPostRes.reason, BoardRejectReason.InvalidAuthorSig);
@@ -940,6 +1005,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     epoch: 1n,
     protocolState,
     resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
   });
   assert.equal(bobEditOpened.ok, true);
 
@@ -963,6 +1029,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     epoch: 1n,
     protocolState,
     resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
   });
   assert.equal(aliceEditOpened.ok, true);
 
@@ -1044,6 +1111,18 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     anonEditSeed: jobEdit.seed,
     anonKemPub: jobKem.publicKey,
   });
+  // Ephemeral anonymous job listing MUST be rejected under default HandleRequired posting policy!
+  const blockedAnonJob = await openAndVerifyJobListing({
+    rawItem: { object_id: jobId, created_at: 440, ciphertext: bytesToHex(jobCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+  });
+  assert.equal(blockedAnonJob.ok, false);
+  assert.equal(blockedAnonJob.reason, JobsRejectReason.AnonymousDisallowed);
+
   const openedJob = await openAndVerifyJobListing({
     rawItem: { object_id: jobId, created_at: 440, ciphertext: bytesToHex(jobCt) },
     boardKey: BOARD_KEY,
@@ -1051,6 +1130,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     epoch: 1n,
     protocolState,
     resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
   });
   assert.equal(openedJob.ok, true);
   assert.equal(openedJob.item.authorClaimSeq, null);
@@ -1080,6 +1160,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     epoch: 1n,
     protocolState,
     resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
   });
   const projectedJobs = projectJobListings({ items: [openedJob.item, bobJobEdit.item] });
   assert.equal(projectedJobs.length, 1);
@@ -1088,6 +1169,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
   const jobReplyId = '78'.repeat(32);
   const bobJobReplySender = deriveAnonEditKeypair({ entropy: bobEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: jobReplyId });
   const jobReplyCt = await sealJobReply({
+    boardKey: BOARD_KEY,
     recipientKemPub: jobKem.publicKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -1096,18 +1178,53 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     body: 'Interested confidentially.',
     anonSenderSeed: bobJobReplySender.seed,
   });
-  const openedJobReply = await openAndVerifyJobReply({
+  // Ephemeral anonymous job reply MUST also be rejected under HandleRequired!
+  const blockedAnonJobReply = await openAndVerifyJobReply({
     rawItem: { object_id: jobReplyId, target_hash: jobId, created_at: 450, ciphertext: bytesToHex(jobReplyCt) },
+    boardKey: BOARD_KEY,
     recipientSecretKey: jobKem.secretKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
     protocolState,
     resolvedHandles,
+    postingPolicy: PostingPolicy.HandleRequired,
+  });
+  assert.equal(blockedAnonJobReply.ok, false);
+  assert.equal(blockedAnonJobReply.reason, JobsRejectReason.AnonymousDisallowed);
+
+  const openedJobReply = await openAndVerifyJobReply({
+    rawItem: { object_id: jobReplyId, target_hash: jobId, created_at: 450, ciphertext: bytesToHex(jobReplyCt) },
+    boardKey: BOARD_KEY,
+    recipientSecretKey: jobKem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
   });
   assert.equal(openedJobReply.ok, true);
   assert.equal(openedJobReply.reply.attribution, 'anonymous');
   assert.equal(openedJobReply.reply.senderClaimSeq, null);
   assert.equal(openedJobReply.reply.senderPkHex, null);
+
+  // sealJobListing UTF-8 wire-size cap guard (<= 4000 UTF-16 chars + anonKemPub exceeds 14,000 B encrypted wire cap)
+  await assert.rejects(
+    () => sealJobListing({
+      boardKey: BOARD_KEY,
+      deploymentId: DEPLOYMENT,
+      epoch: 1n,
+      objectId: '79'.repeat(32),
+      op: JobsOp.CreateListing,
+      fields: {
+        title: 'Oversized listing',
+        body: '世'.repeat(4000),
+        job: openedJob.item.fields.job,
+      },
+      anonEditSeed: jobEdit.seed,
+      anonKemPub: jobKem.publicKey,
+    }),
+    /maximum encrypted wire size/u,
+  );
 });
 
 test('walkthrough regressions: 60s-quantized same-minute edits/deletes, renderGuideBlocks emptyText, and zero inline styles (CSP)', async () => {
@@ -1726,23 +1843,23 @@ test('walkthrough regressions: 60s-quantized same-minute edits/deletes, renderGu
   assert.equal(openedMutedPoll.ok, false);
   assert.equal(openedMutedPoll.reason, BoardRejectReason.AuthorModerated);
 
-  const { deriveDmThreadHash, openAndVerifyDirectMessage, sealDirectMessage } = await import('../../pwa/v2/messages.mjs');
+  const { generateDmTargetHash, openAndVerifyDirectMessage, sealDirectMessage } = await import('../../pwa/v2/messages.mjs');
   const dmObjId = 'a3'.repeat(32);
-  const threadHash = deriveDmThreadHash(DEPLOYMENT, 1n, mutedAuthor.pkHex, recipientPeer.pkHex);
+  const dmTargetHash = generateDmTargetHash();
   const dmCt = await sealDirectMessage({
     recipientKemPub: recipientPeer.kem.publicKey,
     senderKemPub: mutedAuthor.kem.publicKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
     objectId: dmObjId,
-    threadHash,
+    targetHash: dmTargetHash,
     senderClaimSeq: 51n,
     recipientClaimSeq: 52n,
     personaSeed: mutedAuthor.seed,
     body: 'Sneaky DM',
   });
   const openedBannedDm = await openAndVerifyDirectMessage({
-    rawItem: { object_id: dmObjId, target_hash: threadHash, created_at: 120, ciphertext: bytesToHex(dmCt) },
+    rawItem: { object_id: dmObjId, target_hash: dmTargetHash, created_at: 120, ciphertext: bytesToHex(dmCt) },
     viewerKemSecretKey: recipientPeer.kem.secretKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
