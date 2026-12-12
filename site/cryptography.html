@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Proxeny primitives, key hierarchy, domain-separation tags, canonical JSON encoding, wire sizes and post-quantum status.">
+  <meta name="color-scheme" content="dark light">
+  <title>Cryptography — Proxeny protocol</title>
+  <link rel="canonical" href="https://proxeny.net/cryptography.html">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Proxeny">
+  <meta property="og:title" content="Cryptography — Proxeny protocol">
+  <meta property="og:description" content="Proxeny primitives, key hierarchy, domain-separation tags, canonical JSON encoding, wire sizes and post-quantum status.">
+  <meta property="og:url" content="https://proxeny.net/cryptography.html">
+  <meta name="twitter:card" content="summary">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="./" aria-label="Proxeny home">
+        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
+        Proxeny
+      </a>
+      <nav aria-label="Primary"><a href="./">Overview</a><a href="concepts.html" aria-current="page">Documentation</a><a href="threat-model.html">Threat model</a><a href="implementations.html">Implementations</a></nav>
+      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap doc-layout">
+    <nav class="doc-side" aria-label="Documentation"><h2>Start here</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="threat-model.html">Threat model</a></li></ul><h2>Protocol</h2><ul><li><a href="state-log.html">State log</a></li><li><a href="cryptography.html" aria-current="page">Cryptography</a></li><li><a href="circuits.html">Zero-knowledge circuits</a></li><li><a href="membership.html">Membership and terms</a></li><li><a href="content.html">Boards and polls</a></li><li><a href="messaging.html">Private messages and contact exchange</a></li><li><a href="governance.html">Governance and moderation</a></li></ul><h2>Interfaces</h2><ul><li><a href="api.html">HTTP API</a></li><li><a href="client.html">Client verification</a></li><li><a href="implementations.html">Implementations and conformance</a></li></ul></nav>
+    <main id="main" class="doc">
+      <header class="doc-head">
+        <p class="eyebrow">Protocol / epoch-derived-v2</p>
+        <h1>Cryptography</h1>
+        <p class="lede">Every cryptographic primitive Proxeny uses, the key hierarchy derived from the twelve-word phrase, domain-separation tags, canonical encoding and wire sizes. It also states which mechanisms are post-quantum and which are not.</p>
+      </header>
+<section id="overview">
+<h2>Overview</h2>
+<p>Proxeny (protocol profile <code>epoch-derived-v2</code>) is a membership protocol in which a coordinator stores and orders data that it cannot decrypt, and in which membership proofs do not show the coordinator which admitted member is acting. The coordinator does see pseudonymous persona keys and which persona submits each attributed item. An anonymous board post or response carries a membership proof and no persona key or signature. <a href="threat-model.html">Threat model</a> lists what the coordinator can observe. This page lists every cryptographic primitive the reference implementation uses, the keys derived from a member's recovery phrase, the domain-separation strings, the canonical encoding that signatures and hashes are computed over, and the fixed sizes of what goes on the wire.</p>
+<p>Four terms recur. A <strong>deployment</strong> is one community instance, identified by a deployment ID <code>D</code> (1 to 128 printable ASCII bytes). An <strong>epoch</strong> <code>e</code> is a numbered membership term (an integer from 1 to <code>2^53 - 1</code>); most keys are re-derived per epoch. The <strong>board key</strong> <code>board_key_e</code> is the 32-byte symmetric key shared by the members of epoch <code>e</code>. A <strong>persona</strong> is a pseudonymous Ed25519 signing key that a member binds to an epoch with a zero-knowledge proof; each member can make two claims per epoch (slot 0, the primary, and slot 1, the secondary).</p>
+<p>Two implementations must agree byte for byte: the Rust core in <a href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-core/src/v2">crates/proxeny-core/src/v2</a>, which the coordinator runs natively and clients run as WebAssembly, and the JavaScript SDK in <a href="https://github.com/unmarshal/proxeny/tree/main/sdk/v2">sdk/v2</a>. Shared test vectors are in <a href="https://github.com/unmarshal/proxeny/blob/main/interop/v2/vectors.json">interop/v2/vectors.json</a>. The zero-knowledge statements are described separately in <a href="circuits.html">Zero-knowledge circuits</a>.</p>
+</section>
+
+<section id="primitives">
+<h2>Primitives</h2>
+<p>The table lists each primitive, its parameters as used, and whether it resists an attacker with a large quantum computer. "Symmetric" means the primitive is not known to be broken by quantum algorithms beyond a generic square-root speed-up.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Primitive</th><th>Parameters</th><th>Used for</th><th>Status</th></tr></thead>
+<tbody>
+<tr><th>Ed25519</th><td data-label="Parameters">32-byte seed, 32-byte public key, 64-byte signature. Verification is strict and cofactorless (see <a href="#ed25519">below</a>).</td><td data-label="Used for">Persona signatures, coordinator seals, checkpoints, operator controls, admission certificates, ban certificates, bearer-invite keys, wrap-owner keys, the classical half of hybrid signatures.</td><td data-label="Status"><span class="status status-classical">classical</span></td></tr>
+<tr><th>ML-DSA-65</th><td data-label="Parameters">FIPS 204. 32-byte key-generation seed, 1,952-byte public key, 3,309-byte signature. Empty context string. Signing takes a 32-byte randomizer supplied by the caller; the SDK client functions pass 32 fresh random bytes.</td><td data-label="Used for">The post-quantum half of hybrid signatures.</td><td data-label="Status"><span class="status status-pq">post-quantum</span></td></tr>
+<tr><th>Hybrid signature</th><td data-label="Parameters">One Ed25519 signature and one ML-DSA-65 signature over the same message bytes. Both MUST verify.</td><td data-label="Used for">Administrator, moderator and recovery-root authority.</td><td data-label="Status"><span class="status status-pq">post-quantum</span></td></tr>
+<tr><th>X-Wing KEM</th><td data-label="Parameters">ML-KEM-768 combined with X25519. 32-byte seed, 1,216-byte public key, 1,120-byte ciphertext, 32-byte shared secret.</td><td data-label="Used for">Wrapping the board key and per-message keys to a recipient.</td><td data-label="Status"><span class="status status-pq">post-quantum</span></td></tr>
+<tr><th>AES-256-GCM</th><td data-label="Parameters">32-byte key, 12-byte nonce, 16-byte tag. In the constructions on this page the associated data is a canonical JSON array or a 32-byte digest.</td><td data-label="Used for">All symmetric encryption.</td><td data-label="Status"><span class="status status-sym">symmetric</span></td></tr>
+<tr><th>HKDF-SHA-256</th><td data-label="Parameters">For the key hierarchy: fixed salt <code>SHA-256("introducer/hkdf/v1")</code>, <code>info</code> is a canonical JSON array, output 32 bytes, or 64 bytes for the root scalar. The reference client's passkey lock uses HKDF-SHA-256 with its own random salt (see <a href="#device-storage">Keys at rest on a device</a>).</td><td data-label="Used for">The key hierarchy; the passkey device lock.</td><td data-label="Status"><span class="status status-sym">symmetric</span></td></tr>
+<tr><th>HMAC-SHA-256</th><td data-label="Parameters">Key is the 32-byte board key.</td><td data-label="Used for">The epoch read token.</td><td data-label="Status"><span class="status status-sym">symmetric</span></td></tr>
+<tr><th>SHA-256</th><td data-label="Parameters">32-byte output, lowercase hex on the wire.</td><td data-label="Used for">Content addresses, commitments, the state-log Merkle tree, proof-of-work, hashing into the BN254 field.</td><td data-label="Status"><span class="status status-sym">symmetric</span></td></tr>
+<tr><th>SHA-512</th><td data-label="Parameters">64-byte output reduced modulo the BN254 scalar field order.</td><td data-label="Used for">The deployment hash <code>D_hash</code> and the empty ban-slot sentinel.</td><td data-label="Status"><span class="status status-sym">symmetric</span></td></tr>
+<tr><th>Poseidon</th><td data-label="Parameters">BN254 scalar field, S-box <code>x^5</code>, 8 full rounds, circomlib constants. Arity 2, 3, 4, 5 (state width 3, 4, 5, 6) with 57, 56, 60, 60 partial rounds.</td><td data-label="Used for">Every hash evaluated inside a circuit: identity values, tags, nullifiers, membership trees.</td><td data-label="Status"><span class="status status-sym">symmetric</span></td></tr>
+<tr><th>Baby Jubjub</th><td data-label="Parameters">Twisted Edwards curve over the BN254 scalar field, <code>a = 168700</code>, <code>d = 168696</code>, fixed base point <code>Base8</code>.</td><td data-label="Used for">The per-epoch identity public key hidden inside the membership commitment.</td><td data-label="Status"><span class="status status-classical">classical</span></td></tr>
+<tr><th>Groth16 over BN254</th><td data-label="Parameters">256-byte uncompressed proof. Three protocol circuits and the Semaphore depth-16 circuit.</td><td data-label="Used for">Anonymous enrollment, persona claims, ban non-membership, anonymous votes, posting rights and anonymous content submissions.</td><td data-label="Status"><span class="status status-classical">classical</span></td></tr>
+<tr><th>Keccak-256</th><td data-label="Parameters">Output shifted right by 8 bits.</td><td data-label="Used for">Only inside the Semaphore convention for hashing <code>message</code> and <code>scope</code> into the field.</td><td data-label="Status"><span class="status status-sym">symmetric</span></td></tr>
+<tr><th>BIP-39</th><td data-label="Parameters">English word list, 12 words, 16 bytes of entropy. Used only as an encoding: the 16 entropy bytes, not the BIP-39 seed, are the input to key derivation.</td><td data-label="Used for">The member recovery phrase (reference client only; the core and the SDK take the 16 bytes).</td><td data-label="Status">encoding only</td></tr>
+<tr><th>PBKDF2-HMAC-SHA-256</th><td data-label="Parameters">600,000 iterations, which is also the minimum accepted, 16-byte salt.</td><td data-label="Used for">Optional passphrase protection of the vault on a device (reference client only).</td><td data-label="Status"><span class="status status-sym">symmetric</span></td></tr>
+<tr><th>WebAuthn PRF</th><td data-label="Parameters">32-byte PRF output, 32-byte PRF salt, then HKDF-SHA-256 with a 16-byte random salt.</td><td data-label="Used for">Optional passkey protection of the vault on a device (reference client only).</td><td data-label="Status"><span class="status status-classical">classical</span></td></tr>
+</tbody></table></div>
+<p>The Rust core uses <code>ed25519-dalek</code>, <code>fips204</code>, <code>aes-gcm</code>, <code>hkdf</code>, <code>hmac</code>, <code>sha2</code>, <code>tiny-keccak</code>, <code>light-poseidon</code> and the arkworks BN254 and Groth16 crates. The SDK uses the <code>@noble</code> libraries (including <code>@noble/post-quantum</code> for X-Wing and ML-DSA-65), <code>poseidon-lite</code>, <code>snarkjs</code>, the <code>@semaphore-protocol</code> packages and WebCrypto for AES-GCM. The Rust core has no KEM dependency, so the coordinator never performs a KEM operation: it checks the length and base64 encoding of an X-Wing public key or ciphertext and otherwise treats it as opaque bytes.</p>
+
+<h3 id="ed25519">Strict Ed25519 verification</h3>
+<p>Ed25519 libraries disagree on edge cases (non-canonical encodings, small-order points, whether the cofactor is cleared). If two verifiers of the same log disagreed on one signature, they would disagree on the log's state. Proxeny therefore fixes one verification rule, and the SDK verifies by calling the Rust core through WebAssembly rather than using a JavaScript verifier. Signing in the SDK uses <code>@noble/curves</code>.</p>
+<ol>
+<li>The public key <code>A</code> MUST decompress and MUST re-encode to the same 32 bytes (canonical encoding).</li>
+<li><code>A</code> MUST NOT be a small-order point.</li>
+<li>The signature's <code>R</code> component MUST pass the same two checks.</li>
+<li>The scalar <code>S</code> MUST be less than the order of the prime-order subgroup.</li>
+<li>The verifier accepts only if <code>[S]B = R + [k]A</code> holds exactly, with no multiplication by the cofactor.</li>
+</ol>
+<p>Mixed-order points (a prime-order point plus a torsion component) are not rejected by rules 1 to 3. A signature involving them verifies only if the cofactorless equation in rule 5 happens to hold. Public keys that fail rules 1 or 2 are rejected at parse time with <code>Invalid Ed25519 public key</code>, before any signature is checked.</p>
+<p>The SDK exports thirteen edge-case vectors as <code>SPECCHECK_VECTORS</code> in <a href="https://github.com/unmarshal/proxeny/blob/main/sdk/v2/ed25519.mjs">sdk/v2/ed25519.mjs</a>, with the expected result for each, so that an independent implementation can confirm that it accepts and rejects the same signatures.</p>
+
+<h3 id="hybrid-signatures">Hybrid signatures</h3>
+<p>A hybrid signature keeps an authority action unforgeable if either Ed25519 or ML-DSA-65 is broken, but not both. The public key and the signature are JSON objects with two fields.</p>
+<div class="code-panel"><div class="code-head"><span>HybridPubKey and HybridSignature</span><span>hex strings</span></div><pre><code>HybridPubKey   = { "ed25519": hex(32 bytes),  "mldsa65": hex(1952 bytes) }
+HybridSignature = { "ed25519": hex(64 bytes),  "mldsa65": hex(3309 bytes) }
+
+m = canonical(signing_value)          <span class="c">// identical bytes for both halves</span>
+accept iff  Ed25519.verify_strict(pk.ed25519, m, sig.ed25519)
+       and  ML-DSA-65.verify(pk.mldsa65, m, sig.mldsa65, ctx = "")</code></pre></div>
+<p>Verification fails with <code>Invalid Ed25519 signature</code> or <code>Invalid ML-DSA-65 signature</code>. There is no mode in which one half is optional. Unknown fields in either object are rejected.</p>
+<p>When a quorum of administrators signs, each signature is wrapped as <code>{ "signer_index": decimal, "signature": HybridSignature }</code>, where the index is the signer's position in the ordered administrator set. A quorum certificate MUST carry at least <code>threshold_m</code> entries, MUST NOT repeat an index (<code>Duplicate admin signer</code>), and every entry present MUST verify. See <a href="governance.html">Governance</a> for what is signed.</p>
+
+<h3 id="kem-wraps">X-Wing key wraps</h3>
+<p>A key wrap delivers a 32-byte key to one recipient. The sender encapsulates to the recipient's X-Wing public key and encrypts the key with AES-256-GCM. For board-key wraps the 32-byte X-Wing shared secret is used directly as the AES key, and the wrap is bound to its context only through the associated data. Message-level wraps in the reference client pass the shared secret through a domain-separated key derivation first: the HKDF construction defined under <a href="#key-hierarchy">Key hierarchy</a> for direct messages, private replies and contact exchange, and <code>SHA-256(shared_secret || canonical(context))</code> for the per-recipient wraps of an abuse report. The tags and fields are listed under <a href="#tags-application">Application-layer tags</a>.</p>
+<div class="code-panel"><div class="code-head"><span>Board-key wrap</span><span>1,180 bytes of key material</span></div><pre><code>(xwing_ct, ss) = XWing.Encapsulate(recipient_kem_pub)     <span class="c">// 1120 B, 32 B</span>
+aead_nonce     = random(12)
+wrapped_board_key = AES-256-GCM(key = ss, nonce = aead_nonce, aad, board_key_e)
+                                                            <span class="c">// 32 B + 16 B tag = 48 B</span>
+wire fields: xwing_ct (base64, 1496 chars), aead_nonce (hex), wrapped_board_key (hex)</code></pre></div>
+</section>
+
+<section id="key-hierarchy">
+<h2>Key hierarchy</h2>
+<p>A member holds one secret: 16 bytes of entropy. The reference client shows it as a 12-word BIP-39 English phrase; the core and the SDK take the 16 bytes directly. Every member key in every epoch is derived from it deterministically, so restoring the phrase on a new device restores the member's keys without any server-side account. The protocol never sends the entropy to the coordinator. What the coordinator receives are public keys and Poseidon hash outputs derived from it.</p>
+<div class="code-panel"><div class="code-head"><span>derive(ikm, info, length)</span><span>HKDF-SHA-256</span></div><pre><code>HKDF_SALT = SHA-256(utf8(<span class="s">"introducer/hkdf/v1"</span>))
+derive(ikm, info, length) =
+    HKDF-SHA-256(ikm, salt = HKDF_SALT, info = canonical(info), L = length)
+
+<span class="c">// info is always a JSON array of strings. Epochs and slots appear as</span>
+<span class="c">// decimal strings: ["proxeny-epoch-kem-v2", D, "42"].</span></code></pre></div>
+
+<h3 id="keys-from-entropy">Keys derived from the entropy</h3>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Key</th><th>Derivation</th><th>Result</th></tr></thead>
+<tbody>
+<tr><th>Root scalar <code>s</code></th><td data-label="Derivation"><code>derive(entropy, ["proxeny-zk-root-v2", D], 64)</code>, read as a big-endian integer and reduced modulo the BN254 scalar field order <code>r</code></td><td data-label="Result">Field element. The private witness of every protocol circuit.</td></tr>
+<tr><th>Epoch KEM key</th><td data-label="Derivation"><code>derive(entropy, ["proxeny-epoch-kem-v2", D, e], 32)</code> as the X-Wing key-generation seed</td><td data-label="Result"><code>kem_pub_e</code> (1,216 bytes). Receives the member's wrap of <code>board_key_e</code>.</td></tr>
+<tr><th>Wrap-owner key</th><td data-label="Derivation"><code>derive(entropy, ["proxeny-wrap-owner-v2", D, e], 32)</code> as an Ed25519 seed</td><td data-label="Result"><code>wrap_owner_pk_e</code>. Signs a request to delete a malformed wrap addressed to the member.</td></tr>
+<tr><th>Persona key</th><td data-label="Derivation"><code>derive(entropy, ["proxeny-persona-seed-v2", D, e, slot], 32)</code> as an Ed25519 seed, <code>slot</code> is <code>"0"</code> or <code>"1"</code></td><td data-label="Result"><code>persona_pk</code>. Signs the persona claim, the handle, attributed content submissions, contact-exchange actions and acceptance of a moderator appointment.</td></tr>
+<tr><th>Administrator KEM key</th><td data-label="Derivation"><code>derive(entropy, ["proxeny-admin-kem-v2", D], 32)</code> as the X-Wing seed</td><td data-label="Result"><code>admin_kem_pub</code>. Not epoch-scoped. <code>OpenEpoch</code> MUST carry one board-key wrap for each member of the administrator set at the time.</td></tr>
+<tr><th>Administrator signing key</th><td data-label="Derivation"><code>derive(entropy, ["proxeny-admin-ed25519-v2", D], 32)</code> and <code>derive(entropy, ["proxeny-admin-mldsa65-v2", D], 32)</code></td><td data-label="Result">Hybrid signing key. Not epoch-scoped.</td></tr>
+<tr><th>Moderator signing key</th><td data-label="Derivation"><code>derive(persona_seed, ["proxeny-mod-ed25519-v3", D], 32)</code> and <code>derive(persona_seed, ["proxeny-mod-mldsa65-v3", D], 32)</code></td><td data-label="Result">Hybrid signing key derived from the 32-byte persona seed, not from the entropy.</td></tr>
+<tr><th>Per-object anonymous keys</th><td data-label="Derivation"><code>derive(entropy, ["proxeny-anon-edit-ed25519-v2", D, e, object_id], 32)</code> and <code>derive(entropy, ["proxeny-anon-reply-xwing-v2", D, e, object_id], 32)</code></td><td data-label="Result">An Ed25519 key and an X-Wing key used once, for one anonymous post.</td></tr>
+</tbody></table></div>
+<p>The first five rows are fixed by the Rust core and the SDK. The administrator signing, moderator signing and per-object rows are conventions of the reference client in <a href="https://github.com/unmarshal/proxeny/tree/main/pwa/v2">pwa/v2</a>: the protocol only sees the resulting public keys, so another client may derive them differently at the cost of not being restorable by the reference client.</p>
+<p>A persona key does not have to be re-derived each epoch. A claim accepts any Ed25519 key the member can sign with, and the reference client by default keeps using the member's existing slot-0 key (initially the one derived for the member's first epoch) so that the member's handle carries over. A persona key that is reused this way links the member's activity across those epochs to anyone who can see persona keys, including the coordinator. Deriving the key for the new epoch instead yields a persona that cannot be linked to the old one by its key. Because the moderator key is derived from the persona seed, a fresh persona also gets a fresh moderator key.</p>
+
+<h3 id="field-values">Field values derived from <code>s</code></h3>
+<p>These are computed with Poseidon over the BN254 scalar field. The first input is a small integer tag that separates the five uses. <code>D_hash</code> binds each value to one deployment, so the same phrase used in two deployments yields unrelated values.</p>
+<div class="code-panel"><div class="code-head"><span>Identity values</span><span>Poseidon, BN254 scalar field</span></div><pre><code>D_hash       = int_be(SHA-512(canonical([<span class="s">"proxeny-deployment-v2"</span>, D]))) mod r
+BAN_SENTINEL = int_be(SHA-512(canonical([<span class="s">"proxeny-empty-ban-slot-v2"</span>]))) mod r
+
+directory_id = Poseidon3(1, D_hash, s)                   <span class="c">// TAG_DIR_ID</span>
+sk_e         = low 250 bits of Poseidon4(2, D_hash, s, e) <span class="c">// TAG_TERM_SK</span>
+(Ax, Ay)     = sk_e * Base8                               <span class="c">// Baby Jubjub</span>
+C_e          = Poseidon2(Ax, Ay)
+persona_tag  = Poseidon4(3, D_hash, s, tag_nonce)         <span class="c">// TAG_BAN_TAG</span>
+L            = Poseidon4(4, D_hash, s, link_nonce)        <span class="c">// TAG_LINK_TAG</span>
+nullifier    = Poseidon5(5, D_hash, s, e, slot)           <span class="c">// TAG_CLAIM_NULLIFIER</span></code></pre></div>
+<dl class="defs">
+<div><dt><code>directory_id</code></dt><dd>The member's permanent, deployment-scoped identifier. An administrator admits a member by signing a certificate over it. It is the only value in this list that is fixed for the life of the deployment.</dd></div>
+<div><dt><code>sk_e</code>, <code>C_e</code></dt><dd>The per-epoch identity secret and its commitment. <code>C_e</code> is a leaf of the epoch's enrollment tree. It is also a valid Semaphore identity commitment, so <code>sk_e</code> is used as the secret scalar in Semaphore proofs for that epoch.</dd></div>
+<div><dt><code>persona_tag</code></dt><dd>Published with each persona claim together with its random nonzero <code>tag_nonce</code>. Banning a persona adds the pair to the ban list. Any later proof by the same <code>s</code> must show that it does not reproduce a listed tag.</dd></div>
+<div><dt><code>L</code></dt><dd>A link tag that ties several proofs in one submission to the same <code>s</code>. <code>link_nonce</code> is random, nonzero, and never published.</dd></div>
+<div><dt><code>nullifier</code></dt><dd>Fixed by <code>(D, s, e, slot)</code>. Recording it limits each member to one claim per slot per epoch.</dd></div>
+</dl>
+<p>Two public keys enter circuits as single field elements. They are hashed with SHA-256 outside the circuit and reduced modulo <code>r</code>.</p>
+<div class="code-panel"><div class="code-head"><span>Keys as field elements</span><span>SHA-256 mod r</span></div><pre><code>persona_pk_field = int_be(SHA-256(persona_pk)) mod r      <span class="c">// raw 32 key bytes</span>
+kem_pub_field    = int_be(SHA-256(canonical([<span class="s">"proxeny-wrap-target-v2"</span>,
+                       base64(kem_pub_e), hex(wrap_owner_pk_e)]))) mod r   <span class="c">// slot 0</span>
+kem_pub_field    = 0                                                       <span class="c">// slot 1</span></code></pre></div>
+
+<h3 id="board-key">The board key</h3>
+<p>The administrator client that builds the <code>OpenEpoch</code> entry for epoch <code>e</code> generates <code>board_key_e</code>; the SDK uses 32 random bytes. It is not derived from anything, and the protocol cannot check how it was generated. The log entry that opens the epoch (<code>OpenEpoch</code>) commits to the key without revealing it, so that anyone who later receives a wrap can check that they were given the right key.</p>
+<div class="code-panel"><div class="code-head"><span>Commitments published in OpenEpoch</span><span>SHA-256</span></div><pre><code>epoch_key_commit = SHA-256(canonical([<span class="s">"proxeny-epoch-key-commit-v2"</span>, D, e,
+                                      hex(board_key_e)]))
+read_token_e     = HMAC-SHA-256(key = board_key_e,
+                       msg = canonical([<span class="s">"proxeny-read-token-v2"</span>, D, e]))
+read_token_hash  = SHA-256(read_token_e)</code></pre></div>
+<p>A recipient who unwraps a candidate key recomputes both values and rejects the key on any mismatch (<code>Wrong epoch key commitment</code>, <code>Wrong read token commitment</code>). The read token is a bearer credential that shows the coordinator the caller holds the board key of a recent epoch. Only its hash is published, in <code>OpenEpoch</code>; the coordinator compares the hash of a presented token against the hashes of at most four recent epochs.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Key derived from <code>board_key_e</code></th><th>Derivation</th><th>Encrypts</th></tr></thead>
+<tbody>
+<tr><th>Persona log key</th><td data-label="Derivation"><code>derive(board_key_e, ["proxeny-persona-log-v2", D, e], 32)</code></td><td data-label="Encrypts">Handles (<code>PersonaName</code> blobs).</td></tr>
+<tr><th>Back-chain wrap key</th><td data-label="Derivation"><code>derive(board_key_e, ["proxeny-backchain-v2", D, e], 32)</code></td><td data-label="Encrypts">The previous epoch's board key.</td></tr>
+<tr><th>Board content key</th><td data-label="Derivation"><code>derive(board_key_e, ["proxeny-board-content-key-v2", D, e], 32)</code></td><td data-label="Encrypts">Posts and comments (reference client).</td></tr>
+<tr><th>Poll vote key</th><td data-label="Derivation"><code>derive(board_key_e, ["proxeny-poll-vote-key-v2", D, e, poll_id], 32)</code></td><td data-label="Encrypts">Ballot choices (reference client).</td></tr>
+</tbody></table></div>
+
+<h3 id="board-key-distribution">How the board key reaches members</h3>
+<p>There are five delivery paths. Each uses different associated data, so a wrap produced for one path, epoch or recipient does not decrypt in another. A recipient on any path checks the unwrapped key against the two commitments above before using it.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Path</th><th>Key-encryption key</th><th>Associated data</th></tr></thead>
+<tbody>
+<tr><th>Administrator wrap, inside <code>OpenEpoch</code></th><td data-label="Key-encryption key">X-Wing shared secret to <code>admin_kem_pub</code></td><td data-label="Associated data"><code>canonical(["proxeny-admin-key-wrap-aad-v2", D, e, member_index, base64(admin_kem_pub)])</code></td></tr>
+<tr><th>Member wrap record</th><td data-label="Key-encryption key">X-Wing shared secret to the recipient's <code>kem_pub_e</code></td><td data-label="Associated data"><code>canonical(["proxeny-key-wrap-aad-v2", D, e, claim_seq, kem_pub_field])</code></td></tr>
+<tr><th>Invite code</th><td data-label="Key-encryption key"><code>derive(utf8(code), ["proxeny-invite-wrap-v2", D, e_mint], 32)</code></td><td data-label="Associated data"><code>canonical(["proxeny-invite-wrap-aad-v2", D, e_mint, code_hash])</code></td></tr>
+<tr><th>In-person handoff</th><td data-label="Key-encryption key">X-Wing shared secret to a handoff key generated by the new member's device</td><td data-label="Associated data">The 32-byte SHA-256 digest of the canonical admission certificate. The coordinator stores this wrap as opaque bytes; the layout is the SDK's.</td></tr>
+<tr><th>Back-chain, inside <code>OpenEpoch</code></th><td data-label="Key-encryption key">Back-chain wrap key of epoch <code>e</code></td><td data-label="Associated data"><code>canonical(["proxeny-backchain-aad-v2", D, e, e-1])</code></td></tr>
+</tbody></table></div>
+<p>In a member wrap record, <code>claim_seq</code> is the log position of the recipient's slot-0 persona claim, and <code>kem_pub_field</code> is the hash of the wrap target that the claim's proof bound. A member finds their record by <code>claim_seq</code>. A member wrap may be uploaded by an administrator, authenticated with a hybrid signature, or by another member, authenticated with a Semaphore proof. The procedure is in <a href="membership.html">Membership</a>.</p>
+<p>The back-chain lets a member of epoch <code>e</code> read earlier epochs: <code>OpenEpoch</code> for every epoch after the first MUST carry the previous board key encrypted under a key derived from the new one, so holding one board key gives access to every earlier one in the chain. The reverse does not hold. The consequence is that compromise of one board key exposes all earlier epochs' content.</p>
+
+<h3 id="invite-keys">Keys derived from an invite code</h3>
+<p>An invite code is 16 random bytes written as 32 lowercase hex characters. The 32-character ASCII string, not the decoded bytes, is the input to the derivations.</p>
+<div class="code-panel"><div class="code-head"><span>Invite code</span><span>32 hex characters</span></div><pre><code><span class="c">// public identifier; the all-zero digest is rejected</span>
+code_hash   = SHA-256(canonical([<span class="s">"proxeny-invite-v2"</span>, D, code]))
+wrap_key    = derive(utf8(code), [<span class="s">"proxeny-invite-wrap-v2"</span>, D, e_mint], 32)
+<span class="c">// Ed25519 seed, bearer invites only</span>
+bearer_seed = derive(utf8(code), [<span class="s">"proxeny-bearer-claim-key-v2"</span>, D], 32)</code></pre></div>
+<p>The coordinator stores <code>code_hash</code> and the wrapped board key. It releases the ciphertext to a caller who presents the hash with an admission certificate that names it, but cannot decrypt it without the code. The wrap key has the strength of the 16-byte code. A bearer invite is one that is not issued to a known <code>directory_id</code>: the administrator certifies the bearer public key, and whoever holds the code signs their own <code>directory_id</code> with the bearer key.</p>
+
+<h3 id="sas">In-person confirmation code</h3>
+<p>For an in-person admission, the administrator and the new member compare a six-digit code so that a relay between the two devices cannot substitute its own handoff key. The reference client generates the administrator's 16-byte nonce at random for each admission, after the administrator's device has received the handoff key, so a substituted key cannot be chosen to match a code in advance.</p>
+<div class="code-panel"><div class="code-head"><span>Short authentication string</span><span>6 decimal digits</span></div><pre><code>h   = SHA-256(canonical([<span class="s">"proxeny-sas-v2"</span>, D, decimal(directory_id),
+                          base64(handoff_kem_pub), hex(admin_nonce)]))
+SAS = int_be(h[0..4]) mod 1000000</code></pre></div>
+<p class="callout limit"><strong>Limit.</strong> Six digits give about 20 bits. The comparison is meant to defeat a relay that must commit to a handoff key before it sees the nonce. A party able to choose the handoff key after seeing the nonce can find a matching key in about a million attempts. The core defines only the code computation; the order of the exchange is the client's responsibility.</p>
+</section>
+
+<section id="canonical-encoding">
+<h2>Canonical encoding</h2>
+<p>Signatures, AEAD associated-data values, HKDF <code>info</code> and structured hashes are computed over the canonical JSON encoding of a value. There is exactly one byte string for each value, which is what lets two implementations sign and verify the same thing. The exceptions are stated where they occur: <code>persona_pk_field</code> and <code>read_token_hash</code> hash raw bytes, the in-person handoff uses a digest as associated data, and checkpoints use the signed-note format.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Element</th><th>Rule</th></tr></thead>
+<tbody>
+<tr><th>Output</th><td data-label="Rule">UTF-8 bytes with no whitespace between tokens.</td></tr>
+<tr><th>Objects</th><td data-label="Rule">Keys sorted by their UTF-8 byte sequence, applied recursively. This equals Unicode code-point order. It differs from the UTF-16 code-unit order of RFC 8785 for keys containing characters outside the Basic Multilingual Plane, so an RFC 8785 library is not a drop-in replacement. All protocol field names are ASCII.</td></tr>
+<tr><th>Arrays</th><td data-label="Rule">Element order is preserved.</td></tr>
+<tr><th>Strings</th><td data-label="Rule">Quoted. <code>"</code> and <code>\</code> are escaped with a backslash. Control characters below U+0020 use <code>\b</code>, <code>\f</code>, <code>\n</code>, <code>\r</code>, <code>\t</code> or <code>\u00xx</code> with lowercase hex digits. All other characters, including <code>/</code> and non-ASCII characters, are written literally.</td></tr>
+<tr><th>Numbers</th><td data-label="Rule">Formatted as ECMAScript formats a double: negative zero becomes <code>0</code>, integers below <code>10^21</code> are written without an exponent. Protocol payloads carry integers and scalars as strings; JSON numbers appear in a few places only, such as <code>nPublic</code> in a verifying key and the timestamp in the contact-exchange list request.</td></tr>
+<tr><th><code>true</code>, <code>false</code>, <code>null</code></th><td data-label="Rule">Written as the literals.</td></tr>
+</tbody></table></div>
+<p>Values inside signed payloads use fixed string encodings:</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Value</th><th>Encoding</th><th>Rejected as</th></tr></thead>
+<tbody>
+<tr><th>Unsigned integers (epochs, sequence numbers, counts, indices)</th><td data-label="Encoding">Decimal string, no leading zeros, no sign.</td><td data-label="Rejected as"><code>Noncanonical unsigned decimal</code></td></tr>
+<tr><th>BN254 scalars</th><td data-label="Encoding">Decimal string, strictly less than <code>r</code>.</td><td data-label="Rejected as"><code>Invalid BN254 scalar</code></td></tr>
+<tr><th>Digests, Ed25519 keys and signatures, ML-DSA keys and signatures, nonces, proofs</th><td data-label="Encoding">Lowercase hex of the exact byte length. Uppercase is rejected.</td><td data-label="Rejected as"><code>Invalid fixed-width lowercase hex</code> and type-specific messages</td></tr>
+<tr><th>X-Wing public keys and ciphertexts</th><td data-label="Encoding">RFC 4648 base64 with padding: 1,624 characters for a public key, 1,496 for a ciphertext.</td><td data-label="Rejected as"><code>Invalid X-Wing ciphertext length</code> and related</td></tr>
+<tr><th>Enumerations inside signing arrays</th><td data-label="Encoding">Governance kind, moderation kind, admission kind and persona slot: the numeric discriminant as a decimal string. Moderation role, contact-exchange role, content kind, proof-of-work scope and epoch mode: a fixed lowercase ASCII string such as <code>bound_moderator</code>, <code>requester</code>, <code>post</code> or <code>proof-submit</code>.</td><td data-label="Rejected as">Kind-specific messages</td></tr>
+</tbody></table></div>
+<p>A structured payload received from the network MUST already be in canonical form. The parser re-encodes what it parsed and compares it byte for byte with the input, failing with <code>Noncanonical JSON payload</code>. Objects with unknown fields are rejected. Because a payload has one encoding, its SHA-256 digest is a stable content address, and log entries commit to payloads by that digest.</p>
+<p>A signing value is a JSON array whose first element is a domain-separation string. In all but a few cases the second element is the deployment ID; the tables under <a href="#domain-separation">Domain separation</a> give the fields of each.</p>
+<div class="code-panel"><div class="code-head"><span>Example signing value</span><span>persona claim</span></div><pre><code>[<span class="s">"proxeny-persona-claim-v2"</span>, D, e, slot, L, nullifier, persona_tag, tag_nonce,
+ persona_pk_field, kem_pub_field, merkle_root_e]
+
+<span class="c">// in this value every element is a string; scalars are decimal strings</span>
+signature = Ed25519.sign(persona_seed, canonical(value))</code></pre></div>
+<p>The SDK additionally refuses to canonicalize values that JSON cannot represent faithfully: non-finite numbers, strings with unpaired surrogates, objects that are not plain objects, and nesting deeper than 127 containers.</p>
+</section>
+
+<section id="domain-separation">
+<h2>Domain separation</h2>
+<p>Each use of a hash, signature, key derivation or AEAD listed here starts from a distinct ASCII tag. Almost all include the deployment ID, and those scoped to an epoch include the epoch. A signature or ciphertext made for one purpose, deployment or epoch therefore cannot be presented as valid for another. The tables list the tags the core and the coordinator check. Fields follow the tag in the order shown; <code>D</code> is the deployment ID and <code>e</code> the epoch as a decimal string.</p>
+
+<h3 id="tags-signatures">Signature preimages</h3>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Tag</th><th>Fields after the tag</th><th>Signed by</th></tr></thead>
+<tbody>
+<tr><th><code>proxeny-gov-v2</code></th><td data-label="Fields after the tag"><code>D, kind, auth_seq, expected_auth_seq, payload_digest</code></td><td data-label="Signed by">Administrator quorum, hybrid</td></tr>
+<tr><th><code>proxeny-checkpoint-origin-v2</code></th><td data-label="Fields after the tag">The complete <code>proxeny-gov-v2</code> signing array of the accompanying checkpoint-key change, then the new origin string. No separate <code>D</code>.</td><td data-label="Signed by">Administrator quorum, hybrid</td></tr>
+<tr><th><code>proxeny-recovery-propose-v2</code></th><td data-label="Fields after the tag"><code>D, current_auth_seq, nonce, proposed_admin_set_digest, proposed_at_secs</code></td><td data-label="Signed by">Recovery root, hybrid</td></tr>
+<tr><th><code>proxeny-moderation-v2</code></th><td data-label="Fields after the tag"><code>D, e, kind, role, payload_digest, nonce</code>, where <code>role</code> is <code>admin</code> or <code>bound_moderator</code></td><td data-label="Signed by">Administrator or moderator, hybrid</td></tr>
+<tr><th><code>proxeny-ban-v2</code></th><td data-label="Fields after the tag"><code>D, e, target_claim_seq, target_tag, target_persona_pk_hash, ban_slot</code></td><td data-label="Signed by">The acting administrator's or moderator's Ed25519 key, inside a ban action that also carries the hybrid moderation signature</td></tr>
+<tr><th><code>proxeny-mod-accept-v2</code></th><td data-label="Fields after the tag"><code>D, persona_pk_hash, mod_signing_pks_digest</code></td><td data-label="Signed by">Persona key (Ed25519) and the new moderator key (hybrid)</td></tr>
+<tr><th><code>proxeny-admin-wrap-batch-v2</code></th><td data-label="Fields after the tag"><code>D, e, auth_seq, batch_nonce, records_digest</code></td><td data-label="Signed by">One administrator, hybrid</td></tr>
+<tr><th><code>proxeny-invite-v2</code> (six-element form)</th><td data-label="Fields after the tag"><code>D, e_mint, code_hash, valid_epochs, SHA-256(wrapped_board_key)</code></td><td data-label="Signed by">One administrator, hybrid</td></tr>
+<tr><th><code>proxeny-direct-handoff-v2</code></th><td data-label="Fields after the tag"><code>D, cert_digest, handoff_key_hash, SHA-256(wrapped_board_key)</code></td><td data-label="Signed by">One administrator, hybrid</td></tr>
+<tr><th><code>proxeny-migration-wraps-v2</code></th><td data-label="Fields after the tag"><code>D, e, issued_at_secs, [[handoff_key_hash, SHA-256(wrapped_board_key)], ...]</code></td><td data-label="Signed by">One administrator, hybrid</td></tr>
+<tr><th><code>proxeny-admit-v2</code></th><td data-label="Fields after the tag"><code>D, admit_kind, code_hash_or_zero, directory_id, e_mint, valid_epochs</code></td><td data-label="Signed by">One administrator, Ed25519 only</td></tr>
+<tr><th><code>proxeny-bearer-admit-v2</code></th><td data-label="Fields after the tag"><code>D, "2", code_hash, bearer_pk, e_mint, valid_epochs</code></td><td data-label="Signed by">One administrator, Ed25519 only</td></tr>
+<tr><th><code>proxeny-bearer-claim-sig-v2</code></th><td data-label="Fields after the tag"><code>D, code_hash, directory_id, e_mint, valid_epochs</code></td><td data-label="Signed by">Bearer key derived from the invite code, Ed25519 only</td></tr>
+<tr><th><code>proxeny-persona-claim-v2</code></th><td data-label="Fields after the tag"><code>D, e, slot, L, nullifier, persona_tag, tag_nonce, persona_pk_field, kem_pub_field, merkle_root_e</code></td><td data-label="Signed by">Persona key</td></tr>
+<tr><th><code>proxeny-persona-name-v2</code></th><td data-label="Fields after the tag"><code>D, persona_pk_hash, claim_seq, claim_epoch, ciphertext_digest</code></td><td data-label="Signed by">Persona key</td></tr>
+<tr><th><code>proxeny-wrap-delete-v2</code></th><td data-label="Fields after the tag"><code>D, e, claim_seq, kem_pub_field, wrap_digest</code></td><td data-label="Signed by">Wrap-owner key, Ed25519 only</td></tr>
+<tr><th><code>proxeny-content-v2</code></th><td data-label="Fields after the tag"><code>D, e, kind_tag, object_id, target_hash, SHA-256(ciphertext), claim_seq, merkle_root, nullifier</code>. <code>target_hash</code> is JSON <code>null</code> for a post or poll. The same array is the Semaphore message of the submission's proof.</td><td data-label="Signed by">Persona key</td></tr>
+<tr><th><code>proxeny-intro-deposit-v2</code></th><td data-label="Fields after the tag"><code>D, e, hid, role, req_pk, resp_pk, package_hash, claim_seq, merkle_root, nullifier</code>, where <code>role</code> is <code>requester</code> or <code>responder</code></td><td data-label="Signed by">Persona key</td></tr>
+<tr><th><code>proxeny-intro-accept-v3</code></th><td data-label="Fields after the tag"><code>D, e, hid, role, requester_package_hash, responder_package_hash, key_wrap_hash</code></td><td data-label="Signed by">Persona key</td></tr>
+<tr><th><code>proxeny-intro-ack-v3</code></th><td data-label="Fields after the tag"><code>D, e, hid, role, requester_package_hash, responder_package_hash</code>. Both hashes MUST be present (409 <code>Both parties must accept first</code>).</td><td data-label="Signed by">Persona key</td></tr>
+<tr><th><code>proxeny-intro-cancel-v3</code></th><td data-label="Fields after the tag"><code>D, e, hid, role, requester_package_hash, responder_package_hash</code>, where a hash that is not yet recorded is the empty string</td><td data-label="Signed by">Persona key</td></tr>
+<tr><th><code>proxeny-intro-list-v3</code></th><td data-label="Fields after the tag"><code>D, e, persona_pk, timestamp_secs</code>, where <code>timestamp_secs</code> is a JSON number</td><td data-label="Signed by">Persona key</td></tr>
+<tr><th><code>proxeny-enrollment-seal-v2</code></th><td data-label="Fields after the tag"><code>D, log_seq, e, batch_count, batch_digest, merkle_root_e</code></td><td data-label="Signed by">Coordinator, Ed25519 only</td></tr>
+<tr><th><code>proxeny-epoch-activate-v2</code></th><td data-label="Fields after the tag"><code>D, log_seq, e</code></td><td data-label="Signed by">Coordinator, Ed25519 only</td></tr>
+<tr><th><code>proxeny-poll-seal-v2</code></th><td data-label="Fields after the tag"><code>D, log_seq, poll_id, e, vote_count, sorted_votes_digest</code></td><td data-label="Signed by">Coordinator, Ed25519 only</td></tr>
+<tr><th><code>proxeny-gateway-config-v2</code></th><td data-label="Fields after the tag"><code>D, log_seq, key_id, hpke_config_digest, valid_from_seq</code></td><td data-label="Signed by">Coordinator, Ed25519 only</td></tr>
+<tr><th><code>proxeny-operator-control-v2</code></th><td data-label="Fields after the tag"><code>D, tree_size, root_hash, operation</code>, where <code>operation</code> is a JSON array naming the control. See <a href="api.html">API</a>.</td><td data-label="Signed by">Coordinator checkpoint key, Ed25519 only</td></tr>
+</tbody></table></div>
+<p>The acknowledge and cancel preimages name the package hashes of the exchange they act on, so a signature made for one exchange between two personas cannot be replayed against a later exchange between the same pair in the same epoch, which has the same <code>hid</code> but different packages.</p>
+<p>Signed checkpoints of the state log do not use this scheme. They follow the C2SP signed-note format with an Ed25519 coordinator signature and optional witness cosignatures, described in <a href="state-log.html">State log</a>.</p>
+
+<h3 id="tags-aead">AEAD associated data and key derivation</h3>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Tag</th><th>Fields after the tag</th><th>Role</th></tr></thead>
+<tbody>
+<tr><th><code>proxeny-key-wrap-aad-v2</code></th><td data-label="Fields after the tag"><code>D, e, claim_seq, kem_pub_field</code></td><td data-label="Role">AAD, member board-key wrap</td></tr>
+<tr><th><code>proxeny-admin-key-wrap-aad-v2</code></th><td data-label="Fields after the tag"><code>D, e, member_index, base64(admin_kem_pub)</code></td><td data-label="Role">AAD, administrator board-key wrap</td></tr>
+<tr><th><code>proxeny-invite-wrap-aad-v2</code></th><td data-label="Fields after the tag"><code>D, e_mint, code_hash</code></td><td data-label="Role">AAD, invite board-key wrap</td></tr>
+<tr><th><code>proxeny-backchain-aad-v2</code></th><td data-label="Fields after the tag"><code>D, e, e-1</code></td><td data-label="Role">AAD, previous board key</td></tr>
+<tr><th><code>proxeny-persona-name-aad-v2</code></th><td data-label="Fields after the tag"><code>D, claim_epoch, claim_seq, persona_pk_hash</code></td><td data-label="Role">AAD, encrypted handle</td></tr>
+<tr><th><code>proxeny-zk-root-v2</code>, <code>proxeny-epoch-kem-v2</code>, <code>proxeny-wrap-owner-v2</code>, <code>proxeny-persona-seed-v2</code>, <code>proxeny-admin-kem-v2</code></th><td data-label="Fields after the tag">See <a href="#keys-from-entropy">keys derived from the entropy</a></td><td data-label="Role">HKDF info, input is the entropy</td></tr>
+<tr><th><code>proxeny-invite-wrap-v2</code>, <code>proxeny-bearer-claim-key-v2</code></th><td data-label="Fields after the tag">See <a href="#invite-keys">invite keys</a></td><td data-label="Role">HKDF info, input is the invite code</td></tr>
+<tr><th><code>proxeny-persona-log-v2</code>, <code>proxeny-backchain-v2</code></th><td data-label="Fields after the tag"><code>D, e</code></td><td data-label="Role">HKDF info, input is the board key</td></tr>
+<tr><th><code>proxeny-read-token-v2</code></th><td data-label="Fields after the tag"><code>D, e</code></td><td data-label="Role">HMAC message, key is the board key</td></tr>
+</tbody></table></div>
+
+<h3 id="tags-hashes">Hashes and proof signals</h3>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Tag</th><th>Fields after the tag</th><th>Output</th></tr></thead>
+<tbody>
+<tr><th><code>proxeny-deployment-v2</code></th><td data-label="Fields after the tag"><code>D</code></td><td data-label="Output">SHA-512 mod <code>r</code>: <code>D_hash</code></td></tr>
+<tr><th><code>proxeny-empty-ban-slot-v2</code></th><td data-label="Fields after the tag">none</td><td data-label="Output">SHA-512 mod <code>r</code>: <code>BAN_SENTINEL</code></td></tr>
+<tr><th><code>proxeny-wrap-target-v2</code></th><td data-label="Fields after the tag"><code>base64(kem_pub_e), hex(wrap_owner_pk_e)</code></td><td data-label="Output">SHA-256 mod <code>r</code>: <code>kem_pub_field</code></td></tr>
+<tr><th><code>proxeny-invite-v2</code> (three-element form)</th><td data-label="Fields after the tag"><code>D, code</code></td><td data-label="Output">SHA-256: <code>code_hash</code></td></tr>
+<tr><th><code>proxeny-epoch-key-commit-v2</code></th><td data-label="Fields after the tag"><code>D, e, hex(board_key_e)</code></td><td data-label="Output">SHA-256: <code>epoch_key_commit</code></td></tr>
+<tr><th><code>proxeny-intro-hid-v2</code></th><td data-label="Fields after the tag"><code>D, e, req_pk, resp_pk</code>, with the two persona keys in ascending byte order</td><td data-label="Output">SHA-256: the contact-exchange handshake identifier <code>hid</code></td></tr>
+<tr><th><code>proxeny-sas-v2</code></th><td data-label="Fields after the tag"><code>D, directory_id, base64(handoff_kem_pub), hex(admin_nonce)</code></td><td data-label="Output">First 4 bytes of SHA-256, mod 1,000,000</td></tr>
+<tr><th><code>proxeny-epoch-audit-v2</code></th><td data-label="Fields after the tag"><code>type_heads, r_base_root, next_open_deadline_secs, mode</code>. No <code>D</code>. <code>type_heads</code> is an array of ten <code>[count, last_seq, chain_hash]</code> triples and <code>mode</code> is <code>normal</code> or <code>emergency</code>.</td><td data-label="Output">SHA-256: <code>audit_note_digest</code> in <code>OpenEpoch</code></td></tr>
+<tr><th><code>proxeny-pow-v2</code>, <code>proxeny-pow-id-v2</code></th><td data-label="Fields after the tag"><code>D, e, scope, bucket, binding, bits, nonce</code> for the work hash; the same without <code>bits</code> for the replay identifier</td><td data-label="Output">SHA-256: proof-of-work hash and replay identifier</td></tr>
+<tr><th><code>proxeny-poll-v2</code>, <code>proxeny-vote-msg-v2</code></th><td data-label="Fields after the tag"><code>D, e, hex(poll_id)</code> and <code>D, e, hex(poll_id), base64(encrypted_choice)</code></td><td data-label="Output">Semaphore scope and message for a ballot</td></tr>
+<tr><th><code>proxeny-content-scope-v2</code></th><td data-label="Fields after the tag"><code>D, e, kind_tag, object_id</code></td><td data-label="Output">Semaphore scope for an attributed content submission</td></tr>
+<tr><th><code>proxeny-anon-content-v2</code></th><td data-label="Fields after the tag"><code>D, e, kind_tag, object_id, target_hash, SHA-256(ciphertext), anon_slot, merkle_root, nullifier</code>, where <code>kind_tag</code> is <code>post</code> or <code>response</code>, <code>target_hash</code> is JSON <code>null</code> for a post, and <code>anon_slot</code> is a slot number from 0 to 63 as a decimal string</td><td data-label="Output">Semaphore message for an anonymous content submission. Nothing signs this array: the proof is the only authorisation.</td></tr>
+<tr><th><code>proxeny-anon-content-slot-v2</code></th><td data-label="Fields after the tag"><code>D, e, kind_tag, anon_slot</code></td><td data-label="Output">Semaphore scope for an anonymous content submission. There is one scope, and therefore one nullifier per member, for each of the 64 slots of an epoch and content kind.</td></tr>
+<tr><th><code>proxeny-wrap-batch-v2</code>, <code>proxeny-wrap-batch-msg-v2</code></th><td data-label="Fields after the tag"><code>D, e, batch_slot</code> and <code>D, e, records_digest</code></td><td data-label="Output">Semaphore scope and message for a member wrap batch</td></tr>
+<tr><th><code>proxeny-intro-scope-v2</code></th><td data-label="Fields after the tag"><code>D, e, hid, role, package_hash</code></td><td data-label="Output">Semaphore scope for a contact-exchange deposit</td></tr>
+<tr><th>Integers 1 to 5</th><td data-label="Fields after the tag">See <a href="#field-values">field values</a></td><td data-label="Output">First input of each Poseidon hash</td></tr>
+</tbody></table></div>
+<p>A Semaphore scope or message is the SHA-256 digest of the canonical array, read as an unsigned 256-bit integer and written in decimal. It is not reduced modulo <code>r</code>; the Semaphore convention then hashes it into the field with Keccak-256. <a href="circuits.html">Zero-knowledge circuits</a> describes what each scope limits.</p>
+<p>The anonymous-content message differs from the attributed <code>proxeny-content-v2</code> array in its tag, in having no <code>claim_seq</code> and in carrying the slot number, and the two scopes have different tags. A proof made for one form therefore does not verify for the other. The attributed scope names the object, so its nullifier stops one member from submitting the same object twice and places no limit on how many objects a member submits. The reference coordinator keeps no per-member count of attributed submissions other than polls. The anonymous scope names a slot instead, so the nullifier of an anonymous submission does not depend on the object, is unrelated to the nullifier the same member would produce for an attributed submission, and can take only 64 values per member in one epoch and content kind. A coordinator that records nullifiers thereby limits each member to 64 submissions of that kind through the anonymous route in the epoch without learning which member made them. Neither proof covers the form of the envelope inside the ciphertext, which the coordinator cannot read. The reference client connects the two through a route label, <code>submission_route</code>, that the coordinator serves with each stored post and response: a reader rejects an item in an anonymous form whose label is present and is not <code>anonymous</code>, and accepts one in an unlabelled row. The label is not an input to either proof, to any signature or to the associated data of any ciphertext. It is the coordinator's assertion, so the rule holds members to the 64 slots on a coordinator that labels rows by the route it admitted them on, and is no check on the coordinator; see <a href="threat-model.html#risk-anonymous">Threat model</a>.</p>
+
+<h3 id="tags-application">Application-layer tags</h3>
+<p>The coordinator stores content as opaque ciphertext. The encryption and inner author signatures of posts, comments, polls, direct messages, private replies, contact packets, job listings, abuse reports and community settings are defined by the reference client, each with its own tag. These are conventions of the reference client that the coordinator does not check. They follow the same pattern (tag, <code>D</code>, <code>e</code>, object identifiers). The envelopes are specified in <a href="content.html">Content</a> and <a href="messaging.html">Messaging</a>, which also list the board, poll, private-reply, job and settings tags such as <code>proxeny-board-aead-v2</code>, <code>proxeny-board-author-v2</code>, <code>proxeny-private-reply-key-v2</code> and <code>proxeny-poll-aead-v2</code>. The table gives the tags of the three messaging constructions. <code>derive</code> is the HKDF construction under <a href="#key-hierarchy">Key hierarchy</a>.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Tag</th><th>Fields after the tag</th><th>Role</th></tr></thead>
+<tbody>
+<tr><th><code>proxeny-dm-wrap-v2</code></th><td data-label="Fields after the tag"><code>D, e, object_id, target_hash, slot</code>, where <code>slot</code> is <code>r</code> (recipient) or <code>s</code> (sender)</td><td data-label="Role">HKDF info: <code>derive(xwing_shared_secret, info, 32)</code> is the key that wraps the 32-byte message key in that slot</td></tr>
+<tr><th><code>proxeny-dm-wrap-aad-v2</code></th><td data-label="Fields after the tag"><code>D, e, object_id, target_hash, slot</code></td><td data-label="Role">AAD of the message-key wrap</td></tr>
+<tr><th><code>proxeny-dm-aead-v2</code></th><td data-label="Fields after the tag"><code>D, e, object_id, target_hash</code></td><td data-label="Role">AAD of the message body</td></tr>
+<tr><th><code>proxeny-dm-author-v2</code></th><td data-label="Fields after the tag"><code>D, e, object_id, target_hash, sender_claim_seq, recipient_claim_seq, op, body, target_message_id</code></td><td data-label="Role">Ed25519 preimage, signed by the sender's persona key inside the encrypted envelope</td></tr>
+<tr><th><code>proxeny-dm-thread-v2</code></th><td data-label="Fields after the tag"><code>D, e, pk_low, pk_high</code>, the two persona keys in ascending order</td><td data-label="Role">SHA-256: the conversation identifier. In envelope version 2 it is computed locally after decryption and never sent. In the legacy envelope version 1 it is the item's <code>target_hash</code>.</td></tr>
+<tr><th><code>proxeny-intro-keywrap-kdf-v3</code></th><td data-label="Fields after the tag"><code>D, e, hid, role</code></td><td data-label="Role">HKDF info: <code>derive(xwing_shared_secret, info, 32)</code> is the key that wraps the 32-byte deposit key for the peer at acceptance</td></tr>
+<tr><th><code>proxeny-intro-keywrap-aad-v3</code></th><td data-label="Fields after the tag"><code>D, e, hid, role</code></td><td data-label="Role">AAD of the deposit-key wrap</td></tr>
+<tr><th><code>proxeny-intro-aead-v2</code></th><td data-label="Fields after the tag"><code>D, e, hid, role</code></td><td data-label="Role">AAD of the padded contact packet, encrypted under the deposit key</td></tr>
+<tr><th><code>proxeny-intro-contact-sig-v2</code></th><td data-label="Fields after the tag"><code>D, e, hid, role, name, contact, note</code></td><td data-label="Role">Ed25519 preimage, signed by the depositor's persona key inside the contact packet</td></tr>
+<tr><th><code>proxeny-report-board-key-v2</code></th><td data-label="Fields after the tag"><code>D, e</code></td><td data-label="Role"><code>SHA-256(board_key_e || canonical(array))</code>: the key of a report's outer layer</td></tr>
+<tr><th><code>proxeny-report-outer-v2</code></th><td data-label="Fields after the tag"><code>D, e, object_id</code></td><td data-label="Role">AAD of the outer layer</td></tr>
+<tr><th><code>proxeny-report-wrap-tag-v3</code></th><td data-label="Fields after the tag"><code>D, e, object_id, hex(report_nonce), recipient_id</code>, where <code>recipient_id</code> is <code>admin:&lt;index&gt;</code> or <code>mod:&lt;persona_pk hex&gt;</code></td><td data-label="Role">First 16 bytes of SHA-256: the prefix of a recipient's wrap slot in a legacy report form. The reference client writes 16 random bytes as the prefix and does not compute this value; readers ignore the prefix.</td></tr>
+<tr><th><code>proxeny-report-wrap-v2</code></th><td data-label="Fields after the tag"><code>D, e, object_id, recipient_id</code></td><td data-label="Role">AAD of a recipient's wrap of the report key, and the context in <code>SHA-256(xwing_shared_secret || canonical(array))</code>, which is the wrapping key</td></tr>
+<tr><th><code>proxeny-report-aead-v2</code></th><td data-label="Fields after the tag"><code>D, e, object_id</code></td><td data-label="Role">AAD of the padded report body, encrypted under the report key</td></tr>
+</tbody></table></div>
+<p>Three properties of these constructions are relied on elsewhere:</p>
+<ul>
+<li><strong>Direct messages.</strong> In envelope version 2 the item's <code>target_hash</code> is 32 random bytes chosen per message. It is bound into the wrap key, both associated-data values and the author signature, so a ciphertext cannot be moved to another <code>target_hash</code>, but it carries no information about the two parties. A reader accepts version 1, in which <code>target_hash</code> MUST equal the <code>proxeny-dm-thread-v2</code> hash of the authenticated sender and recipient, and version 2, in which that equality is not required.</li>
+<li><strong>Contact exchange.</strong> The deposit key is 32 fresh random bytes for each deposit. It is not derived from any long-term secret, so a deposit that is cancelled and never accepted cannot be decrypted later, including by a new exchange between the same two personas. The depositor keeps the key in the device vault until it acknowledges or cancels the exchange, or until the exchange's epoch is more than one behind the live epoch.</li>
+<li><strong>Abuse reports.</strong> The inner layer is binary: a version byte <code>3</code>, a 16-byte <code>report_nonce</code>, a slot count, that many 1,196-byte wrap slots in random order, a 12-byte nonce and the encrypted body. A slot is a 16-byte random prefix, the 1,120-byte X-Wing ciphertext, a 12-byte nonce and the 48-byte wrapped report key. The prefix is not derived from the recipient, and a reader finds its slot by trial decapsulation of every slot. A slot written in place of an excluded moderator is a decoy of the same shape, encapsulated to a discarded key. A report has at most 9 slots. A reader also accepts the legacy inner layer, a JSON object with <code>"v": 2</code> that names each recipient in the clear.</li>
+</ul>
+<p class="callout limit"><strong>Limit.</strong> A member who opens the outer layer with the board key sees the slots. That such a member cannot tell which steward a slot belongs to, or which slot is a decoy, rests on an X-Wing ciphertext not revealing the public key it was encapsulated to, which this protocol assumes and does not prove. In the legacy form whose prefix is the <code>proxeny-report-wrap-tag-v3</code> value, every input to the prefix is known to any member of the epoch, who can recompute the prefix of each Admin and moderator and see which stewards have a slot. See <a href="messaging.html#report-layout">Messaging</a>.</p>
+</section>
+
+<section id="sizes">
+<h2>Sizes on the wire</h2>
+<p>Fixed sizes matter for two reasons: a parser can reject malformed input before doing any cryptographic work, and a fixed-size response does not reveal how much it contains.</p>
+
+<h3 id="fixed-sizes">Fixed-length values</h3>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Value</th><th>Bytes</th><th>Layout</th></tr></thead>
+<tbody>
+<tr><th>Recovery entropy</th><td data-label="Bytes">16</td><td data-label="Layout">12 BIP-39 words</td></tr>
+<tr><th>Invite code</th><td data-label="Bytes">16</td><td data-label="Layout">32 lowercase hex characters</td></tr>
+<tr><th>Board key, read token, derived symmetric keys</th><td data-label="Bytes">32</td><td data-label="Layout">Read token is lowercase hex when presented</td></tr>
+<tr><th>BN254 scalar</th><td data-label="Bytes">32</td><td data-label="Layout">Big-endian in log leaves, decimal string in JSON, strictly less than <code>r</code></td></tr>
+<tr><th>Ed25519 public key / signature</th><td data-label="Bytes">32 / 64</td><td data-label="Layout"></td></tr>
+<tr><th>ML-DSA-65 public key / signature</th><td data-label="Bytes">1,952 / 3,309</td><td data-label="Layout"></td></tr>
+<tr><th>X-Wing public key / ciphertext</th><td data-label="Bytes">1,216 / 1,120</td><td data-label="Layout"></td></tr>
+<tr><th>Groth16 proof</th><td data-label="Bytes">256</td><td data-label="Layout">Eight 32-byte big-endian coordinates</td></tr>
+<tr><th><code>wrapped_board_key</code> in a wrap record</th><td data-label="Bytes">48</td><td data-label="Layout">32-byte ciphertext, 16-byte tag. Nonce (12) and X-Wing ciphertext (1,120) are separate fields.</td></tr>
+<tr><th>Invite <code>wrapped_board_key</code></th><td data-label="Bytes">60</td><td data-label="Layout">12-byte nonce, 32-byte ciphertext, 16-byte tag</td></tr>
+<tr><th><code>prev_key_wrap</code></th><td data-label="Bytes">60</td><td data-label="Layout">12-byte nonce, 32-byte ciphertext, 16-byte tag</td></tr>
+<tr><th>Contact-exchange key wrap</th><td data-label="Bytes">1,180</td><td data-label="Layout">The coordinator enforces the length only. Reference client layout: 1,120-byte X-Wing ciphertext, 12-byte nonce, 32-byte ciphertext, 16-byte tag</td></tr>
+<tr><th>Contact-exchange deposit key</th><td data-label="Bytes">32</td><td data-label="Layout">Reference client: random per deposit</td></tr>
+<tr><th>Direct-message <code>target_hash</code></th><td data-label="Bytes">32</td><td data-label="Layout">Reference client: random per message</td></tr>
+<tr><th>Abuse-report wrap slot</th><td data-label="Bytes">1,196</td><td data-label="Layout">Reference client: 16-byte random prefix, 1,120-byte X-Wing ciphertext, 12-byte nonce, 32-byte ciphertext, 16-byte tag</td></tr>
+<tr><th>Administrator nonce, governance nonce, batch nonce</th><td data-label="Bytes">16</td><td data-label="Layout"></td></tr>
+</tbody></table></div>
+
+<h3 id="padded-sizes">Padded containers</h3>
+<p>Lists that a client fetches are served as fixed-size pages so that the response size does not reveal how many records a page holds or which record the client wanted. A page is canonical JSON followed by ASCII spaces (<code>0x20</code>) up to the fixed size. A reader MUST reject a page whose length is not exactly the fixed size (<code>Incorrect padded size</code>), strips trailing spaces, and requires the remainder to be canonical JSON.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Container</th><th>Size in bytes</th><th>Contents</th></tr></thead>
+<tbody>
+<tr><th>Wrap page</th><td data-label="Size in bytes">524,288</td><td data-label="Contents"><code>{ epoch, page_index, total_pages, records }</code> where <code>records</code> are board-key wrap records</td></tr>
+<tr><th>Content page</th><td data-label="Size in bytes">524,288</td><td data-label="Contents"><code>{ page_index, total_pages, items }</code>, a page of stored items (posts, comments, polls and similar)</td></tr>
+<tr><th>Wrap bitmap bucket</th><td data-label="Size in bytes">2,048, 8,192 or 32,768 (smallest that fits)</td><td data-label="Contents"><code>{ epoch, slot_count, bitmap_hex }</code>, one bit per slot-0 claim showing whether a wrap exists, at most 65,536 slots</td></tr>
+<tr><th>Contact packet plaintext</th><td data-label="Size in bytes">2,048 (ciphertext 2,076)</td><td data-label="Contents">Reference client: 12-byte nonce, 2,048 bytes of space-padded plaintext, 16-byte tag. The coordinator accepts deposit ciphertexts from 29 to 8,192 bytes (<code>Introduction ciphertext too short</code> below that).</td></tr>
+<tr><th>Ballot plaintext</th><td data-label="Size in bytes">32 (ciphertext 60)</td><td data-label="Contents">Reference client: the JSON choice followed by ASCII spaces up to 32 bytes, then a 12-byte nonce in front and a 16-byte tag behind. Every ballot in a poll has the same length whichever option it names. The coordinator accepts an encrypted choice of 1 to 256 bytes.</td></tr>
+<tr><th>Abuse report plaintext</th><td data-label="Size in bytes">4,096</td><td data-label="Contents">Reference client. The stored ciphertext also grows by 1,196 bytes for each wrap slot, so its length shows the number of slots.</td></tr>
+</tbody></table></div>
+<p class="callout limit"><strong>Not padded.</strong> Individual posts, comments, poll definitions and direct-message bodies are not padded to a fixed length by the reference client. The coordinator sees each ciphertext's length, which is the plaintext length plus a constant. An encrypted handle is 28 bytes plus the handle length (the core defines bounds of 28 to 256 bytes; a valid handle is 3 to 24 ASCII characters), so it reveals the handle's length. The reference client refuses to submit a post, comment, listing or direct message whose ciphertext exceeds 14,000 bytes, which keeps the hex-encoded request under the body cap. Request bodies are capped at 32 KiB, or 1 MiB for wrap uploads.</p>
+<p>The creation times that the coordinator stores with content items, ballots and content nullifiers are rounded down to a multiple of 60 seconds.</p>
+</section>
+
+<section id="proof-of-work">
+<h2>Proof of work</h2>
+<p>A caller who cannot present a read token (for example, a member who has not yet received the board key) attaches a proof of work instead, so that anonymous requests that trigger proof verification have a cost. The work is a SHA-256 hash with a required number of leading zero bits.</p>
+<div class="code-panel"><div class="code-head"><span>Work hash</span><span>18 to 24 leading zero bits</span></div><pre><code>h = SHA-256(canonical([<span class="s">"proxeny-pow-v2"</span>, D, e, scope, bucket, binding, bits, nonce]))
+valid iff leading_zero_bits(h) &gt;= bits  and  bits &gt;= difficulty currently required</code></pre></div>
+<p><code>bucket</code> is a time bucket (the Unix time divided by 3,600 for proof submissions, by 60 for other routes). <code>binding</code> is the submission's link tag <code>L</code> for proof submissions, so a solution cannot be reused for a different join or claim, and a 16-byte client nonce for other routes. <code>scope</code> is one of <code>proof-submit</code>, <code>wraps-fetch</code>, <code>migration-wraps-fetch</code>, <code>blob-upload</code>, <code>blob-fetch</code> or <code>read-fetch</code>. Difficulty is between 18 and 24 bits. The routes and the replay rules are in <a href="api.html">API</a>.</p>
+</section>
+
+<section id="device-storage">
+<h2>Keys at rest on a device</h2>
+<p>The protocol does not define how a client stores the entropy. The reference client encrypts its vault once with AES-256-GCM under a random 32-byte data key, with associated data <code>canonical(["proxeny-v2-vault-v1", D])</code>. The data key is stored only inside device-lock envelopes, each of which encrypts <code>{"v": 2, "dekHex": hex(data_key)}</code> under a key derived by that lock. A member can enable either or both of two device locks, and both wrap the same data key:</p>
+<ul>
+<li><strong>Passkey.</strong> The WebAuthn PRF extension is evaluated on a random 32-byte salt. The 32-byte output is expanded with HKDF-SHA-256 (random 16-byte salt, <code>info = canonical(["proxeny-v2-device-passkey-wrap-v1", D, origin, credential_id_hex])</code>) into an AES-256-GCM key.</li>
+<li><strong>Passphrase.</strong> PBKDF2-HMAC-SHA-256 with a random 16-byte salt and 600,000 iterations yields an AES-256-GCM key. Stored wraps that declare fewer than 600,000 iterations are refused. The reference client requires a passphrase of at least 8 characters. The associated data is <code>canonical(["proxeny-v2-device-passphrase-wrap-v1", D, origin])</code>.</li>
+</ul>
+<p>In both locks <code>origin</code> is the checkpoint origin string of the community, not the web origin. Details of the vault, including the order of writes when a lock is enabled and a legacy envelope form that readers accept, are in <a href="client.html#key-custody">Client</a>.</p>
+</section>
+
+<section id="post-quantum">
+<h2>What is and is not post-quantum</h2>
+<p>The design aims to keep content confidential, and authority unforgeable, against an attacker who records traffic now and obtains a quantum computer later. Anonymous membership proofs and several signatures are classical. The split is as follows.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Property</th><th>Mechanism</th><th>Status</th></tr></thead>
+<tbody>
+<tr><th>Confidentiality of the board key in transit</th><td data-label="Mechanism">X-Wing wraps; for invites, AES-256-GCM under an HKDF key derived from the 16-byte code (symmetric only)</td><td data-label="Status"><span class="status status-pq">post-quantum</span></td></tr>
+<tr><th>Confidentiality of content, handles, ballots</th><td data-label="Mechanism">AES-256-GCM under keys derived from the board key</td><td data-label="Status"><span class="status status-sym">symmetric</span></td></tr>
+<tr><th>Confidentiality of direct messages, private replies, contact packets and abuse reports</th><td data-label="Mechanism">X-Wing to each recipient, then AES-256-GCM</td><td data-label="Status"><span class="status status-pq">post-quantum</span></td></tr>
+<tr><th>Governance, moderation actions including bans, recovery, administrator wrap batches, invite and handoff issuance</th><td data-label="Mechanism">Hybrid Ed25519 + ML-DSA-65</td><td data-label="Status"><span class="status status-pq">post-quantum</span></td></tr>
+<tr><th>Admission certificates (which <code>directory_id</code> is admitted)</th><td data-label="Mechanism">Ed25519 signature by the Ed25519 half of one administrator's key; the ML-DSA-65 half is not used</td><td data-label="Status"><span class="status status-classical">classical</span></td></tr>
+<tr><th>Persona signatures: claims, handles, attributed content submissions, contact-exchange actions</th><td data-label="Mechanism">Ed25519</td><td data-label="Status"><span class="status status-classical">classical</span></td></tr>
+<tr><th>Coordinator signatures: checkpoints, enrollment seals, epoch activation, poll seals, operator controls</th><td data-label="Mechanism">Ed25519</td><td data-label="Status"><span class="status status-classical">classical</span></td></tr>
+<tr><th>Witness cosignatures on checkpoints</th><td data-label="Mechanism">Ed25519</td><td data-label="Status"><span class="status status-classical">classical</span></td></tr>
+<tr><th>Soundness of enrollment, claim, ban and Semaphore proofs</th><td data-label="Mechanism">Groth16 over BN254</td><td data-label="Status"><span class="status status-classical">classical</span></td></tr>
+<tr><th>Hiding of <code>s</code> behind <code>directory_id</code>, tags, nullifiers and commitments</th><td data-label="Mechanism">Poseidon preimage resistance</td><td data-label="Status"><span class="status status-sym">symmetric</span></td></tr>
+</tbody></table></div>
+<p class="callout limit"><strong>Groth16 is not post-quantum.</strong> An attacker able to compute discrete logarithms on BN254 could forge proofs: enroll without being admitted, claim personas without enrolling, evade a ban, or cast extra ballots. Such an attacker could likewise forge any Ed25519-only signature in the table, including a coordinator checkpoint and an admission certificate that admits a <code>directory_id</code> of the attacker's choosing. Neither break by itself decrypts a board-key wrap or content encrypted under a board key, and neither lets the attacker forge a hybrid-signed governance action. A forged admission lets the attacker enroll and claim a persona; it does not by itself deliver a board key.</p>
+<p class="callout limit"><strong>128-bit root.</strong> Every member key is derived from 16 bytes of entropy. No key in a member's hierarchy is stronger than that phrase, whatever the nominal strength of the algorithm it feeds. An invite wrap is likewise no stronger than its 16-byte code.</p>
+<p>The complete threat analysis, including what the coordinator can observe and do, is in <a href="threat-model.html">Threat model</a>.</p>
+</section>
+      <nav class="doc-next" aria-label="Previous and next page"><a href="state-log.html"><small>Previous</small>State log</a><a class="next" href="circuits.html"><small>Next</small>Zero-knowledge circuits</a></nav>
+    </main>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Overview</a></li><li><a href="#primitives">Primitives</a></li><li><a href="#key-hierarchy">Key hierarchy</a></li><li><a href="#canonical-encoding">Canonical encoding</a></li><li><a href="#domain-separation">Domain separation</a></li><li><a href="#sizes">Sizes on the wire</a></li><li><a href="#proof-of-work">Proof of work</a></li><li><a href="#device-storage">Keys at rest on a device</a></li><li><a href="#post-quantum">What is and is not post-quantum</a></li></ul></nav>
+  </div>
+  <footer>
+    <div class="wrap">
+      <span>Proxeny <span class="footer-divider">/</span> protocol profile <code>epoch-derived-v2</code></span>
+      <span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span>
+    </div>
+  </footer>
+</body>
+</html>

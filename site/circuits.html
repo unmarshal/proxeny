@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Proxeny Groth16 circuits: statements, public inputs, ban-list chunking, nullifiers, proof encoding, trusted setup and key pinning.">
+  <meta name="color-scheme" content="dark light">
+  <title>Zero-knowledge circuits — Proxeny protocol</title>
+  <link rel="canonical" href="https://proxeny.net/circuits.html">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Proxeny">
+  <meta property="og:title" content="Zero-knowledge circuits — Proxeny protocol">
+  <meta property="og:description" content="Proxeny Groth16 circuits: statements, public inputs, ban-list chunking, nullifiers, proof encoding, trusted setup and key pinning.">
+  <meta property="og:url" content="https://proxeny.net/circuits.html">
+  <meta name="twitter:card" content="summary">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="./" aria-label="Proxeny home">
+        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
+        Proxeny
+      </a>
+      <nav aria-label="Primary"><a href="./">Overview</a><a href="concepts.html" aria-current="page">Documentation</a><a href="threat-model.html">Threat model</a><a href="implementations.html">Implementations</a></nav>
+      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap doc-layout">
+    <nav class="doc-side" aria-label="Documentation"><h2>Start here</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="threat-model.html">Threat model</a></li></ul><h2>Protocol</h2><ul><li><a href="state-log.html">State log</a></li><li><a href="cryptography.html">Cryptography</a></li><li><a href="circuits.html" aria-current="page">Zero-knowledge circuits</a></li><li><a href="membership.html">Membership and terms</a></li><li><a href="content.html">Boards and polls</a></li><li><a href="messaging.html">Private messages and contact exchange</a></li><li><a href="governance.html">Governance and moderation</a></li></ul><h2>Interfaces</h2><ul><li><a href="api.html">HTTP API</a></li><li><a href="client.html">Client verification</a></li><li><a href="implementations.html">Implementations and conformance</a></li></ul></nav>
+    <main id="main" class="doc">
+      <header class="doc-head">
+        <p class="eyebrow">Protocol / epoch-derived-v2</p>
+        <h1>Zero-knowledge circuits</h1>
+        <p class="lede">The four Groth16 circuits Proxeny uses: join_gate, claim_gate, ban_chunk_gate and stock Semaphore at depth 16. For each: the statement, inputs, verifier bindings, nullifiers, proof encoding, trusted setup and key pinning.</p>
+      </header>
+<section id="overview">
+<h2>Overview</h2>
+<p>Proxeny (protocol profile <code>epoch-derived-v2</code>) lets a member act inside a community without the proofs showing the coordinator, the server that stores and orders the community's data, which admitted member is acting. Zero-knowledge proofs are what make that possible: a member proves "I am one of the admitted members, I am not banned, and I have not done this before" without revealing which member they are.</p>
+<p>The protocol uses four Groth16 circuits over the BN254 curve. Constraint counts in the table are those recorded by the repository's build script in <code>circuits/spike_report.json</code>. Three are specific to Proxeny and their source is in <a href="https://github.com/unmarshal/proxeny/tree/main/circuits">circuits/</a>. The fourth is the unmodified Semaphore version 4 circuit at tree depth 16.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Circuit</th><th>Proves</th><th>Public inputs</th><th>Constraints</th></tr></thead>
+<tbody>
+<tr><th><code>join_gate</code></th><td data-label="Proves">An admitted, unbanned member is enrolling a fresh per-epoch identity.</td><td data-label="Public inputs">37</td><td data-label="Constraints">11,048</td></tr>
+<tr><th><code>claim_gate</code></th><td data-label="Proves">An enrolled, unbanned member is binding a pseudonymous signing key to one of their two slots for the epoch.</td><td data-label="Public inputs">42</td><td data-label="Constraints">11,407</td></tr>
+<tr><th><code>ban_chunk_gate</code></th><td data-label="Proves">The same member is also absent from 32 further ban-list entries.</td><td data-label="Public inputs">66</td><td data-label="Constraints">9,735</td></tr>
+<tr><th><code>semaphore-16</code></th><td data-label="Proves">An enrolled member endorses a message, with a nullifier that is unique per member and scope.</td><td data-label="Public inputs">4</td><td data-label="Constraints">not stated in the repository</td></tr>
+</tbody></table></div>
+<p>Terms used on this page:</p>
+<dl class="defs">
+<div><dt>Deployment, <code>D_hash</code></dt><dd>A deployment is one community instance with a deployment ID string <code>D</code>. <code>D_hash</code> is that ID hashed into the BN254 scalar field. It is a public input of every Proxeny circuit, so a proof made for one deployment does not verify in another.</dd></div>
+<div><dt>Epoch <code>e</code></dt><dd>A numbered membership term. Members re-enroll in each epoch with a new commitment that cannot be linked to their commitment in the previous one. Whether a member's personas are linkable across epochs depends on whether the persona key is reused; see <a href="cryptography.html">Cryptography</a>.</dd></div>
+<div><dt>Root scalar <code>s</code></dt><dd>A member's long-term secret field element, derived from their 12-word recovery phrase. It is the private witness of all three Proxeny circuits and never leaves the member's device.</dd></div>
+<div><dt><code>directory_id</code></dt><dd>A member's permanent identifier, <code>Poseidon3(1, D_hash, s)</code>. An administrator admits a member by signing a certificate over it; admitted identifiers form the admission tree.</dd></div>
+<div><dt>Epoch commitment <code>C_e</code></dt><dd>The member's identity for epoch <code>e</code>, derived from <code>s</code> and <code>e</code>. Enrolled commitments form the epoch's enrollment tree.</dd></div>
+<div><dt>Persona</dt><dd>A pseudonymous Ed25519 key that a member binds to an epoch. Each member has two slots per epoch: slot 0 (primary) and slot 1 (secondary).</dd></div>
+<div><dt>State log</dt><dd>The append-only, publicly verifiable log of membership and governance events that every client replays. See <a href="state-log.html">State log</a>.</dd></div>
+</dl>
+<p>The derivations of <code>s</code>, <code>D_hash</code> and the other values are specified in <a href="cryptography.html">Cryptography</a>. This page restates them only where a circuit constrains them.</p>
+</section>
+
+<section id="building-blocks">
+<h2>Shared building blocks</h2>
+<p>The three Proxeny circuits are assembled from the templates in <a href="https://github.com/unmarshal/proxeny/blob/main/circuits/lib/proxeny_v2.circom">circuits/lib/proxeny_v2.circom</a>, together with circomlib and the <code>BinaryMerkleRoot</code> template from <code>@zk-kit/circuits</code>.</p>
+
+<h3 id="poseidon">Poseidon hashes and tags</h3>
+<p>All in-circuit hashing is Poseidon over the BN254 scalar field with the circomlib parameters: S-box <code>x^5</code>, 8 full rounds, and 57, 56, 60 or 60 partial rounds for 2, 3, 4 or 5 inputs. Every hash of the secret <code>s</code> takes a small integer tag as its first input so that the five derived values can never collide with one another.</p>
+<div class="code-panel"><div class="code-head"><span>Derived values</span><span>tag is the first Poseidon input</span></div><pre><code>TAG_DIR_ID = 1   TAG_TERM_SK = 2   TAG_BAN_TAG = 3
+TAG_LINK_TAG = 4 TAG_CLAIM_NULLIFIER = 5
+
+directory_id = Poseidon3(1, D_hash, s)
+sk_e         = low 250 bits of Poseidon4(2, D_hash, s, e)
+C_e          = Poseidon2(BabyPbk(sk_e).Ax, BabyPbk(sk_e).Ay)
+tag(nonce)   = Poseidon4(3, D_hash, s, nonce)        <span class="c">// persona_tag and ban checks</span>
+L            = Poseidon4(4, D_hash, s, link_nonce)
+nullifier    = Poseidon5(5, D_hash, s, e, slot)</code></pre></div>
+
+<h3 id="epoch-commitment">Epoch commitment</h3>
+<p><code>DeriveEpochCommitment</code> turns <code>s</code> and <code>e</code> into a Semaphore-compatible identity. It decomposes the Poseidon output into its canonical 254 bits with <code>Num2Bits_strict</code>, which rules out a second bit pattern that is congruent modulo the field order. It keeps bits 0 to 249, so the secret scalar <code>sk_e</code> is below <code>2^250</code> and therefore below the Baby Jubjub subgroup order. It multiplies the Baby Jubjub base point by <code>sk_e</code> (<code>BabyPbk</code>) and hashes the two coordinates with Poseidon. The result has exactly the form of a Semaphore version 4 identity commitment, which is why the stock Semaphore circuit can be used with <code>sk_e</code> as its secret.</p>
+
+<h3 id="lean-imt">Membership trees</h3>
+<p>Both membership trees are LeanIMT trees: binary, append-only Merkle trees hashed with Poseidon2, in which a node that has no right sibling is carried up unchanged instead of being hashed with a padding value. The root of a one-leaf tree is the leaf itself.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Property</th><th>Value</th></tr></thead>
+<tbody>
+<tr><th>Node hash</th><td data-label="Value"><code>Poseidon2(left, right)</code></td></tr>
+<tr><th>Maximum depth</th><td data-label="Value">16, so at most 65,536 leaves (<code>Depth-16 tree full</code>)</td></tr>
+<tr><th>Leaf rules</th><td data-label="Value">Nonzero (<code>Zero tree leaf</code>) and unique within the tree (<code>Duplicate tree leaf</code>)</td></tr>
+<tr><th>Admission tree leaves</th><td data-label="Value">Built separately for each epoch: when the epoch is opened, the <code>directory_id</code> of every admitted member whose admission has not been revoked, in log order; each later admission appends a leaf. Every root the tree has had is an acceptable <code>R_e</code>.</td></tr>
+<tr><th>Enrollment tree leaves</th><td data-label="Value"><code>C_e</code> of each enrolled member, in the order sealed. The root after each seal is a <code>merkle_root_e</code>.</td></tr>
+</tbody></table></div>
+<p><code>LeanImtInclusion(16)</code> checks a path whose length is a private input. It constrains <code>depth</code> to 5 bits and to at most 16, constrains <code>index</code> to 16 bits, computes the root with <code>BinaryMerkleRoot(16)</code>, and forces the computed root to be nonzero. The explicit range check on <code>depth</code> is needed because <code>BinaryMerkleRoot</code> outputs zero, without failing, when <code>depth</code> exceeds its maximum. A prover supplies the siblings on the member's path, padded with zeros to 16 entries; <code>depth</code> is the number of real siblings.</p>
+
+<h3 id="link-tag">Link tag</h3>
+<p>A ban list can be longer than one circuit can check, so one submission can consist of several proofs. <code>DeriveLinkTag</code> gives each proof in a submission the same public value <code>L = Poseidon4(4, D_hash, s, link_nonce)</code> and forces <code>link_nonce</code> to be nonzero. Because <code>L</code> depends on <code>s</code>, proofs that share <code>L</code> were made with the same secret. Because <code>link_nonce</code> is random and private, <code>L</code> does not link two different submissions by the same member. Verifiers record every <code>L</code> they accept and reject a repeat, which stops a recorded submission from being replayed.</p>
+
+<h3 id="ban-check">Ban check</h3>
+<p><code>BanChunkCheck(N)</code> takes <code>N</code> public pairs <code>(packed_tag_nonce[i], banned_tag[i])</code>. For each pair it recomputes the tag the prover's own secret would have produced with that nonce and requires it to differ from the listed tag:</p>
+<div class="code-panel"><div class="code-head"><span>BanChunkCheck(N)</span><span>one inequality per slot</span></div><pre><code>for i in 0..N:
+    Poseidon4(3, D_hash, s, packed_tag_nonce[i]) != banned_tag[i]</code></pre></div>
+<p>The inequality costs one constraint: the prover supplies the inverse of the difference, which exists only if the difference is nonzero.</p>
+</section>
+
+<section id="join-gate">
+<h2>join_gate</h2>
+<p><strong>Statement.</strong> "I know a secret <code>s</code> such that my <code>directory_id</code> is a leaf of the admission tree with root <code>R_e</code>; <code>C_e</code> is the commitment that <code>s</code> yields for epoch <code>e</code>; <code>L</code> is a link tag of <code>s</code>; and <code>s</code> does not reproduce any of the 16 listed ban tags."</p>
+<p><strong>Purpose.</strong> Enrollment moves a member from the admission tree, where an administrator knows who they are, to the enrollment tree, where they are one unlabelled commitment among many. The proof shows the commitment belongs to some admitted member without showing which. The <code>directory_id</code> is a private intermediate value and is never published with the proof.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>#</th><th>Public input</th><th>Verifier binds it to</th></tr></thead>
+<tbody>
+<tr><th>0</th><td data-label="Public input"><code>D_hash</code></td><td data-label="Verifier binds it to">Its own deployment ID, hashed</td></tr>
+<tr><th>1</th><td data-label="Public input"><code>e</code></td><td data-label="Verifier binds it to">The epoch being joined</td></tr>
+<tr><th>2</th><td data-label="Public input"><code>R_e</code></td><td data-label="Verifier binds it to">A root the epoch's admission tree has had (<code>Unknown admission prefix</code> otherwise); nonzero</td></tr>
+<tr><th>3</th><td data-label="Public input"><code>C_e</code></td><td data-label="Verifier binds it to">The commitment in the submitted record, which becomes an enrollment-tree leaf; nonzero</td></tr>
+<tr><th>4</th><td data-label="Public input"><code>L</code></td><td data-label="Verifier binds it to">The link tag in the record; nonzero and never seen before</td></tr>
+<tr><th>5&ndash;20</th><td data-label="Public input"><code>packed_tag_nonce[16]</code></td><td data-label="Verifier binds it to">Nonces of the first 16 entries of the epoch's frozen ban list</td></tr>
+<tr><th>21&ndash;36</th><td data-label="Public input"><code>banned_tag[16]</code></td><td data-label="Verifier binds it to">Tags of the same 16 entries</td></tr>
+</tbody></table></div>
+<p><strong>Private inputs (20):</strong> <code>s</code>, <code>link_nonce</code>, <code>r_depth</code>, <code>r_index</code>, <code>r_siblings[16]</code>.</p>
+<p><strong>Constraints.</strong></p>
+<ol>
+<li><code>LeanImtInclusion(16)</code> of <code>Poseidon3(1, D_hash, s)</code> under <code>(r_depth, r_index, r_siblings)</code> equals <code>R_e</code>.</li>
+<li><code>DeriveEpochCommitment(D_hash, s, e)</code> equals <code>C_e</code>.</li>
+<li><code>DeriveLinkTag(D_hash, s, link_nonce)</code> equals <code>L</code>, with <code>link_nonce != 0</code>.</li>
+<li><code>BanChunkCheck(16)</code> over the 16 public pairs.</li>
+</ol>
+<p><strong>Double enrollment.</strong> This circuit has no nullifier. <code>C_e</code> is a deterministic function of <code>(D, s, e)</code>, so a member who enrolls twice in one epoch produces the same leaf, and the enrollment tree rejects a duplicate leaf.</p>
+<p><strong>Submitted record.</strong> A join is submitted as a <code>JoinProofRecord</code>:</p>
+<div class="code-panel"><div class="code-head"><span>JoinProofRecord</span><span>canonical JSON</span></div><pre><code>{
+  "commitment_c":    decimal scalar,      <span class="c">// C_e</span>
+  "r_root":          decimal scalar,      <span class="c">// R_e</span>
+  "link_tag_l":      decimal scalar,      <span class="c">// L</span>
+  "ban_list_digest": hex(32),             <span class="c">// digest of the frozen ban list</span>
+  "proof":           hex(256),            <span class="c">// join_gate proof</span>
+  "ban_chunks":      [ BanChunkBlob, ... ] <span class="c">// overflow proofs, possibly empty</span>
+}</code></pre></div>
+<p>The record does not carry <code>D_hash</code>, <code>e</code> or the 16 ban pairs. The verifier supplies those from its own state, so a prover cannot choose them.</p>
+</section>
+
+<section id="claim-gate">
+<h2>claim_gate</h2>
+<p><strong>Statement.</strong> "I know a secret <code>s</code> whose epoch-<code>e</code> commitment is a leaf of the enrollment tree with root <code>merkle_root_e</code>. <code>slot</code> is 0 or 1. <code>persona_tag</code> is my tag under the nonzero nonce <code>tag_nonce</code>. <code>nullifier</code> is my claim nullifier for <code>(e, slot)</code>. <code>L</code> is a link tag of <code>s</code>. <code>s</code> does not reproduce any of the 16 listed ban tags. This proof is made for the persona key and wrap target whose hashes are <code>persona_pk_field</code> and <code>kem_pub_field</code>."</p>
+<p><strong>Purpose.</strong> A claim attaches a pseudonymous signing key to an anonymous enrollment. The proof shows the key belongs to some enrolled, unbanned member, limits each member to one key per slot, and publishes a tag by which that key's owner can later be banned without being identified.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>#</th><th>Public input</th><th>Verifier binds it to</th></tr></thead>
+<tbody>
+<tr><th>0</th><td data-label="Public input"><code>D_hash</code></td><td data-label="Verifier binds it to">Its own deployment ID, hashed</td></tr>
+<tr><th>1</th><td data-label="Public input"><code>e</code></td><td data-label="Verifier binds it to">The epoch in the claim's log leaf</td></tr>
+<tr><th>2</th><td data-label="Public input"><code>slot</code></td><td data-label="Verifier binds it to">The slot in the leaf, 0 or 1</td></tr>
+<tr><th>3</th><td data-label="Public input"><code>merkle_root_e</code></td><td data-label="Verifier binds it to">One of the epoch's three most recent sealed enrollment roots (<code>Claim outside seal window</code> otherwise); nonzero</td></tr>
+<tr><th>4</th><td data-label="Public input"><code>tag_nonce</code></td><td data-label="Verifier binds it to">The nonce in the leaf; nonzero</td></tr>
+<tr><th>5</th><td data-label="Public input"><code>persona_tag</code></td><td data-label="Verifier binds it to">The tag in the leaf</td></tr>
+<tr><th>6</th><td data-label="Public input"><code>persona_pk_field</code></td><td data-label="Verifier binds it to"><code>SHA-256(persona_pk) mod r</code>, recomputed from the key in the leaf</td></tr>
+<tr><th>7</th><td data-label="Public input"><code>kem_pub_field</code></td><td data-label="Verifier binds it to">The hash of the published KEM key and wrap-owner key for slot 0; zero for slot 1</td></tr>
+<tr><th>8</th><td data-label="Public input"><code>nullifier</code></td><td data-label="Verifier binds it to">The nullifier in the leaf; not previously used in this epoch</td></tr>
+<tr><th>9</th><td data-label="Public input"><code>L</code></td><td data-label="Verifier binds it to">The link tag in the leaf; nonzero and never seen before</td></tr>
+<tr><th>10&ndash;25</th><td data-label="Public input"><code>packed_tag_nonce[16]</code></td><td data-label="Verifier binds it to">Nonces of the first 16 entries of the epoch's frozen ban list</td></tr>
+<tr><th>26&ndash;41</th><td data-label="Public input"><code>banned_tag[16]</code></td><td data-label="Verifier binds it to">Tags of the same 16 entries</td></tr>
+</tbody></table></div>
+<p><strong>Private inputs (20):</strong> <code>s</code>, <code>link_nonce</code>, <code>c_depth</code>, <code>c_index</code>, <code>c_siblings[16]</code>.</p>
+<p><strong>Constraints.</strong></p>
+<ol>
+<li><code>slot * (slot - 1) = 0</code>, so <code>slot</code> is 0 or 1.</li>
+<li><code>slot * kem_pub_field = 0</code>, so a slot-1 claim cannot carry a wrap target.</li>
+<li><code>LeanImtInclusion(16)</code> of <code>DeriveEpochCommitment(D_hash, s, e).C_e</code> equals <code>merkle_root_e</code>. <code>C_e</code> stays private.</li>
+<li><code>tag_nonce != 0</code>, and <code>Poseidon4(3, D_hash, s, tag_nonce)</code> equals <code>persona_tag</code>.</li>
+<li><code>Poseidon5(5, D_hash, s, e, slot)</code> equals <code>nullifier</code>.</li>
+<li><code>DeriveLinkTag(D_hash, s, link_nonce)</code> equals <code>L</code>.</li>
+<li><code>BanChunkCheck(16)</code> over the 16 public pairs.</li>
+</ol>
+<p><code>persona_pk_field</code> and <code>kem_pub_field</code> are not derived from anything inside the circuit. They are public inputs that the proof is bound to: a proof verifies only with the exact values it was generated for, so nobody who observes a claim in transit can reuse its proof with a different persona key or a different KEM key. The circuit squares each of them so that the compiler keeps them in the constraint system.</p>
+<p><strong>What the verifier checks outside the circuit.</strong> The claim's log leaf also carries an Ed25519 signature by the persona key over all of the public values (tag <code>proxeny-persona-claim-v2</code>), which shows the claimant holds the key. For slot 0 the claim publishes the member's epoch KEM public key (1,216 bytes) and wrap-owner key (32 bytes), and the verifier recomputes <code>kem_pub_field</code> from them (<code>Claim wrap target mismatch</code>). The verifier rebuilds the full public-input vector from the leaf and its own ban list and requires it to equal the vector in the submitted blob (<code>Claim public inputs mismatch</code>).</p>
+<div class="code-panel"><div class="code-head"><span>PersonaClaimProofBlob</span><span>canonical JSON, content-addressed by the leaf</span></div><pre><code>{
+  "claim_gate_inputs": { d_hash, epoch, slot, merkle_root_e, tag_nonce, persona_tag,
+                         persona_pk_field, kem_pub_field, nullifier, link_tag_l,
+                         packed_tag_nonce[16], banned_tag[16] },
+  "kem_pub_e":       base64(1216) | null,   <span class="c">// slot 0 only</span>
+  "wrap_owner_pk_e": hex(32) | null,        <span class="c">// slot 0 only</span>
+  "proof":           hex(256),
+  "ban_chunks":      [ BanChunkBlob, ... ]
+}</code></pre></div>
+<p class="callout limit"><strong>What a claim reveals.</strong> A claim publishes <code>persona_pk</code>, <code>persona_tag</code>, <code>tag_nonce</code>, the nullifier, and for slot 0 the KEM key. It does not reveal <code>C_e</code> or <code>directory_id</code>. The enrollment root it names bounds the anonymity set: the claimant is one of the members enrolled under that root. The nullifiers of a member's slot-0 and slot-1 claims are unrelated hash outputs and do not link the two personas.</p>
+</section>
+
+<section id="ban-list">
+<h2>Ban list and ban_chunk_gate</h2>
+<p>A ban targets a persona, not a known member. It records the pair <code>(tag_nonce, persona_tag)</code> that the persona's claim published. The tag is a function of the claimant's long-term secret <code>s</code> and the deployment, not of the epoch, so the ban follows the member into every later epoch: in each new join and claim the member must prove that their <code>s</code>, combined with each listed nonce, does not give the listed tag. A banned member cannot produce that proof for their own entry. Nobody learns which admitted member the banned persona was.</p>
+
+<h3 id="ban-freezing">Frozen, positional list</h3>
+<p>The deployment keeps one ordered ban list. When an epoch is opened, the list as it stands is copied into the opening log entry as <code>ban_entries</code>, with a digest, and that frozen copy is what every proof for the epoch is checked against.</p>
+<div class="code-panel"><div class="code-head"><span>Ban list encoding</span><span>decimal scalars</span></div><pre><code>BanEntry        = [ decimal(tag_nonce), decimal(banned_tag) ]
+ban_list_digest = SHA-256(canonical([ BanEntry, BanEntry, ... ]))
+
+tombstone       = [ "0", decimal(BAN_SENTINEL) ]
+BAN_SENTINEL    = int_be(SHA-512(<span class="s">'["proxeny-empty-ban-slot-v2"]'</span>)) mod r</code></pre></div>
+<p>Positions are stable. Revoking a ban replaces its entry with the tombstone instead of removing it, and unused slots in a partly filled chunk hold the same tombstone. An entry with a zero nonce MUST be the tombstone (<code>Invalid positional ban tombstone</code>). A tombstone slot does not exclude anyone in practice: the check asks that <code>Poseidon4(3, D_hash, s, 0)</code> differ from the sentinel, which fails only if a member's hash output happens to equal that fixed value. <code>claim_gate</code> forces real tag nonces to be nonzero, so no published tag is ever computed with nonce zero.</p>
+
+<h3 id="ban-chunking">Chunking</h3>
+<p>The list is cut into fixed positional chunks. Chunk 0 is the first 16 entries and is checked inside <code>join_gate</code> or <code>claim_gate</code>. Each following chunk holds 32 entries and is checked by one <code>ban_chunk_gate</code> proof.</p>
+<div class="code-panel"><div class="code-head"><span>Chunk layout for a list B</span><span>tombstone-padded</span></div><pre><code>chunk 0      = B[0..16]              <span class="c">// inside join_gate / claim_gate</span>
+chunk k &gt;= 1 = B[16 + 32(k-1) .. 16 + 32k]   <span class="c">// one ban_chunk_gate proof each</span>
+
+proofs per submission = 1 + ceil(max(0, |B| - 16) / 32)</code></pre></div>
+<p>With up to 16 entries a submission is a single proof. With 17 to 48 entries it is two proofs, and so on.</p>
+
+<h3 id="ban-chunk-gate">The overflow circuit</h3>
+<p><strong>Statement.</strong> "I know a secret <code>s</code> and a nonzero <code>link_nonce</code> such that <code>L</code> is their link tag, and <code>s</code> does not reproduce any of these 32 ban tags."</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>#</th><th>Public input</th><th>Verifier binds it to</th></tr></thead>
+<tbody>
+<tr><th>0</th><td data-label="Public input"><code>D_hash</code></td><td data-label="Verifier binds it to">The same value as in the primary proof</td></tr>
+<tr><th>1</th><td data-label="Public input"><code>L</code></td><td data-label="Verifier binds it to">The link tag of the primary proof; nonzero</td></tr>
+<tr><th>2&ndash;33</th><td data-label="Public input"><code>packed_tag_nonce[32]</code></td><td data-label="Verifier binds it to">Nonces of the verifier's own chunk <code>k</code> of the frozen list</td></tr>
+<tr><th>34&ndash;65</th><td data-label="Public input"><code>banned_tag[32]</code></td><td data-label="Verifier binds it to">Tags of the same chunk</td></tr>
+</tbody></table></div>
+<p><strong>Private inputs (2):</strong> <code>s</code>, <code>link_nonce</code>. <strong>Constraints:</strong> <code>DeriveLinkTag</code> equals <code>L</code>, and <code>BanChunkCheck(32)</code>.</p>
+<div class="code-panel"><div class="code-head"><span>BanChunkBlob</span><span>one per overflow chunk</span></div><pre><code>{
+  "chunk_index": decimal,             <span class="c">// 1, 2, 3, ... in order</span>
+  "entries":     [ BanEntry x 32 ],   <span class="c">// must equal the verifier's chunk</span>
+  "proof":       hex(256)
+}</code></pre></div>
+
+<h3 id="ban-verification">How non-membership is checked across all chunks</h3>
+<p>The prover does not choose what it proves against. A verifier, whether the coordinator or a client replaying the log, holds the epoch's frozen list and derives the expected chunks itself.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Check the list digest</h3><p>For a join, the record's <code>ban_list_digest</code> must equal the digest of the verifier's frozen list (<code>Join ban list digest mismatch</code>).</p></div></li>
+<li><span class="step-num">02</span><div><h3>Rebuild the chunk layout</h3><p>Split the frozen list into chunk 0 and the overflow chunks, padding with tombstones. The submission must contain exactly one <code>BanChunkBlob</code> per overflow chunk (<code>Missing or extra overflow ban chunk</code>), with <code>chunk_index</code> running 1, 2, 3 in order (<code>Out-of-order ban chunk</code>), and each blob's entries must equal the verifier's chunk (<code>Ban chunk entries mismatch</code>).</p></div></li>
+<li><span class="step-num">03</span><div><h3>Verify the primary proof</h3><p>Verify <code>join_gate</code> or <code>claim_gate</code> with chunk 0 taken from the verifier's list as public inputs 5 to 36 or 10 to 41.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Verify each overflow proof</h3><p>Verify each <code>ban_chunk_gate</code> proof with the same <code>D_hash</code>, the primary proof's <code>L</code>, and the verifier's chunk (<code>Invalid overflow ban proof</code>).</p></div></li>
+<li><span class="step-num">05</span><div><h3>Check and record the link tag</h3><p>The submission is rejected if <code>L</code> has been accepted before in any join or claim (<code>Repeated enrollment link tag</code>, <code>Repeated claim link tag</code>). The implementation makes this check before verifying the proofs and records <code>L</code> once the submission is accepted.</p></div></li>
+</ol>
+<p>Since every chunk is fixed by position and all proofs share one <code>L</code>, the proofs together show that a single secret avoids every entry of the frozen list. A prover cannot skip a chunk, reorder chunks, or satisfy different chunks with different secrets.</p>
+<p class="callout limit"><strong>Cost grows with the list.</strong> Proof count, proving time and verification time are linear in the length of the ban list, and revoked entries keep their slots. A ban issued after an epoch is opened is not in that epoch's frozen list; it takes effect in proofs for epochs opened afterwards. How a ban affects an already claimed persona in the current epoch is described in <a href="governance.html">Governance</a>.</p>
+</section>
+
+<section id="semaphore">
+<h2>Semaphore depth-16</h2>
+<p>Once enrolled, a member uses the stock Semaphore version 4 circuit for recurring anonymous actions. The enrollment tree is a Semaphore group, and <code>sk_e</code> is the Semaphore secret scalar, so no Proxeny-specific circuit is needed. The circuit source is not in the Proxeny repository; the prover uses the published <code>semaphore-16</code> artifacts and the <code>@semaphore-protocol</code> packages unmodified.</p>
+<p><strong>Statement.</strong> "I know a secret scalar whose identity commitment is a leaf of the tree with root <code>merkleTreeRoot</code>, and <code>nullifier</code> is the Poseidon hash of the scope and that scalar. I am endorsing <code>message</code>." Because the circuit source is not in the repository, this statement is taken from the Semaphore version 4 design; what the repository itself establishes is the public-input order below, which the verifier uses, and the nullifier formula, which the SDK recomputes and compares with the prover's output.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>#</th><th>Public input</th><th>Value</th></tr></thead>
+<tbody>
+<tr><th>0</th><td data-label="Public input"><code>merkleTreeRoot</code></td><td data-label="Value">A sealed enrollment root of the epoch; nonzero</td></tr>
+<tr><th>1</th><td data-label="Public input"><code>nullifier</code></td><td data-label="Value"><code>Poseidon2(H(scope), sk_e)</code></td></tr>
+<tr><th>2</th><td data-label="Public input"><code>H(message)</code></td><td data-label="Value"><code>Keccak-256(be32(message)) &gt;&gt; 8</code></td></tr>
+<tr><th>3</th><td data-label="Public input"><code>H(scope)</code></td><td data-label="Value"><code>Keccak-256(be32(scope)) &gt;&gt; 8</code></td></tr>
+</tbody></table></div>
+<p><code>message</code> and <code>scope</code> are 256-bit integers. Proxeny always computes them the same way: the SHA-256 digest of a canonical JSON array that starts with a domain-separation tag, read as an unsigned big-endian integer and written as a decimal string. <code>be32</code> is that integer as 32 big-endian bytes. The verifier recomputes both from the request it received, so a proof cannot be moved to a different request.</p>
+
+<h3 id="scopes">Scopes and what each nullifier prevents</h3>
+<p>A Semaphore nullifier is the same for every proof a member makes with one scope in one epoch, and reveals nothing else about the member. The scope therefore defines what a member can do only once.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Action</th><th>Scope array</th><th>Message array</th><th>Effect of nullifier uniqueness</th></tr></thead>
+<tbody>
+<tr><th>Poll ballot</th><td data-label="Scope array"><code>["proxeny-poll-v2", D, e, poll_id]</code></td><td data-label="Message array"><code>["proxeny-vote-msg-v2", D, e, poll_id, base64(encrypted_choice)]</code></td><td data-label="Effect of nullifier uniqueness">One ballot per member per poll. The coordinator's ballot table is keyed by <code>(e, poll_id, nullifier)</code>, so a second ballot with the same nullifier is refused, and a sealed ballot list with a repeated nullifier is rejected on replay.</td></tr>
+<tr><th>Named content submission</th><td data-label="Scope array"><code>["proxeny-content-scope-v2", D, e, kind, object_id]</code></td><td data-label="Message array">The <code>proxeny-content-v2</code> signing value, which includes the ciphertext digest, the persona's claim position, the root and the nullifier</td><td data-label="Effect of nullifier uniqueness">A member cannot submit the same kind and object identifier twice in an epoch. It is not a quota: the scope includes the client-chosen <code>object_id</code>, and the route has no per-member count apart from the poll cap, which the coordinator keeps outside the proof.</td></tr>
+<tr><th>Anonymous content submission</th><td data-label="Scope array"><code>["proxeny-anon-content-slot-v2", D, e, kind, anon_slot]</code>, <code>anon_slot</code> 0 to 63</td><td data-label="Message array"><code>["proxeny-anon-content-v2", D, e, kind, object_id, target_hash, sha256_hex(ciphertext), anon_slot, merkle_root, nullifier]</code></td><td data-label="Effect of nullifier uniqueness">At most 64 anonymous submissions per member, per kind and per epoch, whatever <code>object_id</code> values are used. Nullifiers of different slots are unrelated; a slot's nullifier is the same each time it is presented.</td></tr>
+<tr><th>Member wrap batch</th><td data-label="Scope array"><code>["proxeny-wrap-batch-v2", D, e, batch_slot]</code>, <code>batch_slot</code> 0 to 15</td><td data-label="Message array"><code>["proxeny-wrap-batch-msg-v2", D, e, records_digest]</code></td><td data-label="Effect of nullifier uniqueness">At most 16 batches per member per epoch, each of at most 3 wrap records.</td></tr>
+<tr><th>Contact-exchange deposit</th><td data-label="Scope array"><code>["proxeny-intro-scope-v2", D, e, hid, role, package_hash]</code></td><td data-label="Message array">The <code>proxeny-intro-deposit-v2</code> signing value</td><td data-label="Effect of nullifier uniqueness">A member cannot deposit the same package twice for one handshake and role.</td></tr>
+</tbody></table></div>
+<p>In the named content row, <code>kind</code> is one of <code>post</code>, <code>comment</code>, <code>response</code>, <code>mailbox</code> or <code>poll</code>. In the anonymous content row it is <code>post</code> or <code>response</code>, the only two collections the anonymous route accepts; <code>target_hash</code> is 32 bytes of hex or <code>null</code>, <code>anon_slot</code> is written as a decimal string in both arrays, and <code>merkle_root</code> and <code>nullifier</code> are the decimal public inputs of the same proof. The prover computes the nullifier from the scope before it builds the message, and checks that the circuit outputs the same value. The two content scopes use different tags and different final elements, so a proof made for one route does not verify on the other and a member's nullifiers on the two routes are unrelated. A wrap batch is an upload of board-key wraps by one member for other members; see <a href="membership.html">Membership</a>.</p>
+<h3 id="anonymous-content">Semaphore as the only authorisation</h3>
+<p>Three actions are authorised by a Semaphore proof and nothing else: a poll ballot, a member wrap batch, and a content submission on the anonymous route <code>POST /v2/content/{kind}/anonymous</code>. For these the proof identifies the sender only as someone who knows the secret behind some leaf of the enrollment tree with the stated root; the request credential that accompanies every route is shared by all members of an epoch or is a proof of work, and names no member either. A named content submission and a contact-exchange deposit carry, next to the proof, a signature by the submitter's slot-0 persona key and that persona's claim position in the log (<code>claim_seq</code>), and the coordinator rejects them without both. For those the coordinator sees which persona submits each object, whatever the encrypted content says about its author, and the proof additionally shows that the submitter is enrolled under a recent root. The stored content row does not include <code>claim_seq</code> on either route, and the coordinator keeps no count of submissions per <code>claim_seq</code>; for polls alone it stores a hash of the author's persona key while the epoch is live, to cap poll creation. With each <code>post</code> and <code>response</code> row it stores which of the two routes admitted it, and returns that label to readers. The request formats and the coordinator's checks are specified in <a href="content.html#write-authorisation">Boards and polls</a>.</p>
+<p>What the proof establishes on the anonymous route is membership of the epoch as it was sealed, and the use of one of the member's slots. It carries no persona, so the coordinator cannot check a mute, a persona suspension or the slot of a claim, and a member needs no persona claim to use it. Enrollment-tree leaves are not removed during an epoch, so a member banned in the current epoch can still produce valid proofs until an epoch whose frozen ban list contains the ban.</p>
+<p class="callout limit"><strong>The anonymous content budget is a bounded scope.</strong> On the anonymous route the scope is drawn from a set of 64 values per kind and epoch, as the wrap-batch scope is drawn from 16. The coordinator rejects <code>anon_slot</code> values of 64 and above (<code>Anonymous slot out of range</code>) and stores each <code>(e, scope, nullifier)</code> once, so a member can have at most 64 anonymous submissions accepted for <code>post</code> and 64 for <code>response</code> in an epoch. The proof is verified before the nullifier is recorded, and a submission rejected for any reason does not consume its slot. Three properties follow from the construction. Submissions in different slots are unlinkable to each other and to the member's persona, but two requests that present the same slot nullifier are visibly from the same member, including a request that is refused as a repeat. The budget is shared by every use of a kind: posts, listings and their edits and deletes for <code>post</code>, private replies and abuse reports for <code>response</code>. And the budget does not extend to the named route, whose scope contains the client-chosen <code>object_id</code>: there a member with a primary persona in good standing can produce any number of distinct nullifiers in an epoch. The coordinator keeps no per-member count on that route for <code>post</code>, <code>comment</code>, <code>response</code> and <code>mailbox</code>; only poll creation is capped, at 8 per persona and epoch, and that cap is enforced outside the proof. What stops a named writer is the persona's standing: the coordinator refuses named submissions from a muted or suspended persona. Readers do not receive the proof or the nullifier of a content submission. What they receive is the coordinator's label saying which route admitted a <code>post</code> or <code>response</code> row, and they reject a post, listing or listing reply in the anonymous envelope form, and an abuse report marked anonymous, when the row carries a label other than the anonymous route; a row without a label is accepted. That check holds members to the 64-slot budget only as far as the coordinator labels rows truthfully, and is no check on the coordinator; see <a href="content.html#route-label">Boards and polls</a>. Rate limits are applied separately and per community, by read token or proof of work, as described in <a href="api.html">API</a>.</p>
+
+<h3 id="nullifier-summary">Summary of replay and duplicate protections</h3>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Protection</th><th>Value that must be unique</th><th>Rejection</th></tr></thead>
+<tbody>
+<tr><th>Double enrollment in an epoch</th><td data-label="Value that must be unique"><code>C_e</code> as an enrollment-tree leaf</td><td data-label="Rejection"><code>Duplicate tree leaf</code></td></tr>
+<tr><th>Second claim of a slot in an epoch</th><td data-label="Value that must be unique"><code>(e, nullifier)</code> with <code>nullifier = Poseidon5(5, D_hash, s, e, slot)</code></td><td data-label="Rejection"><code>Repeated claim nullifier</code></td></tr>
+<tr><th>Replay of a join or claim submission</th><td data-label="Value that must be unique"><code>L</code>, across all joins and claims</td><td data-label="Rejection"><code>Repeated enrollment link tag</code>, <code>Repeated claim link tag</code></td></tr>
+<tr><th>Double vote</th><td data-label="Value that must be unique"><code>(e, poll_id, nullifier)</code></td><td data-label="Rejection">Primary-key conflict in the coordinator's ballot table at submission; <code>Unsorted or duplicate vote nullifier</code> on replay of the sealed list</td></tr>
+<tr><th>Duplicate content object on the named route, reuse of an anonymous content slot, or duplicate contact deposit</th><td data-label="Value that must be unique"><code>(e, scope, nullifier)</code>, where <code>scope</code> is the decimal scope value</td><td data-label="Rejection">Primary-key conflict in the coordinator's content-nullifier table at submission (<code>409</code>, code <code>constraint_conflict</code>)</td></tr>
+<tr><th>Wrap-batch flooding</th><td data-label="Value that must be unique"><code>(e, nullifier)</code> for the batch slot's scope</td><td data-label="Rejection"><code>Repeated wrap batch nullifier</code> at submission</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="verification">
+<h2>Where proofs are verified</h2>
+<p>Enrollment and claim proofs are verified twice: by the coordinator when they are submitted, and by a client when it replays the state log. A client does not rely on the coordinator's check. A coordinator that logged an enrollment or claim with an invalid proof would produce a log that a replaying client refuses to accept.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Proof</th><th>Coordinator</th><th>Clients</th></tr></thead>
+<tbody>
+<tr><th><code>join_gate</code> and its overflow proofs</th><td data-label="Coordinator">At submission, before the record is queued for sealing</td><td data-label="Clients">When replaying an <code>EnrollmentSeal</code> leaf: every record in the sealed batch is verified, the enrollment tree is rebuilt, and its root must equal the root in the leaf (<code>Rebuilt enrollment root mismatch</code>)</td></tr>
+<tr><th><code>claim_gate</code> and its overflow proofs</th><td data-label="Coordinator">At submission</td><td data-label="Clients">When replaying a <code>PersonaClaim</code> leaf, together with the persona signature</td></tr>
+<tr><th>Semaphore, poll ballots</th><td data-label="Coordinator">At submission, while the poll's epoch is live, against one of its three most recent sealed roots</td><td data-label="Clients">When replaying a <code>PollSeal</code> leaf: every ballot's root must be a sealed root of the poll's epoch (<code>Unknown vote root</code>) and its proof must verify</td></tr>
+<tr><th>Semaphore, named and anonymous content, wrap batches, contact deposits</th><td data-label="Coordinator">At submission, against one of the three most recent sealed roots of the epoch</td><td data-label="Clients">Not part of log replay. These proofs are checked by the coordinator only, so they limit what a member can make an honest coordinator accept; they are not evidence to other members.</td></tr>
+</tbody></table></div>
+<p>An <code>EnrollmentSeal</code> is the log leaf by which the coordinator publishes a batch of up to 1,024 join records and the resulting enrollment root. Replay of an <code>EnrollmentSeal</code> or <code>PersonaClaim</code> leaf fails with <code>Missing pinned verification keys</code> if the client has no verifying keys bound, so a client cannot skip proof verification by omission.</p>
+<p>Before the pairing check, the verifier rejects trivially degenerate statements: a zero <code>R_e</code>, <code>C_e</code> or <code>L</code> for <code>join_gate</code>; a zero <code>merkle_root_e</code>, <code>tag_nonce</code> or <code>L</code> for <code>claim_gate</code>; a zero <code>L</code> for <code>ban_chunk_gate</code>; a zero root for Semaphore.</p>
+</section>
+
+<section id="proof-encoding">
+<h2>Proof encoding</h2>
+<p>All four circuits use the same proof encoding: 256 bytes, written as 512 lowercase hex characters in JSON. The proof is the three Groth16 group elements in uncompressed affine form, each coordinate a 32-byte big-endian integer.</p>
+<div class="code-panel"><div class="code-head"><span>Groth16 proof</span><span>256 bytes</span></div><pre><code>offset  size  field
+     0    32  A.x            <span class="c">// G1</span>
+    32    32  A.y
+    64    32  B.x.c0         <span class="c">// G2, snarkjs coefficient order:</span>
+    96    32  B.x.c1         <span class="c">// pi_b[0][0], pi_b[0][1], pi_b[1][0], pi_b[1][1]</span>
+   128    32  B.y.c0
+   160    32  B.y.c1
+   192    32  C.x            <span class="c">// G1</span>
+   224    32  C.y</code></pre></div>
+<p>A decoder MUST reject a coordinate that is not below the BN254 base field modulus (<code>Invalid Groth16 coordinate</code>), a G1 point that is not on the curve (<code>Groth16 G1 point is off curve</code>), a G2 point that is off the curve (<code>Groth16 G2 point is off curve</code>), and a G2 point that is on the curve but outside the prime-order subgroup (<code>Groth16 G2 point is outside the subgroup</code>). The encoding cannot represent the point at infinity. The G2 coefficient order is the one <code>snarkjs</code> and arkworks use; Solidity verifiers and Semaphore's packed format swap each pair, and the Proxeny verifier performs that swap internally for Semaphore proofs.</p>
+<p>Public inputs are BN254 scalars, written in JSON as canonical decimal strings strictly below the scalar field order <code>r</code>, and in log leaves as 32-byte big-endian values. They are passed to the verifier in the order of the tables above.</p>
+</section>
+
+<section id="setup">
+<h2>Proving system and trusted setup</h2>
+<p>All circuits are written in Circom (<code>pragma circom 2.1.5</code>), compiled with optimization level <code>--O2</code> (the recorded build used circom 2.2.3), and proved with Groth16 over BN254 using <code>snarkjs</code>. Groth16 needs a structured reference string produced in two phases. Whoever knows the secret randomness of either phase can forge proofs for the affected circuit, so the provenance of the keys is part of the security argument.</p>
+
+<h3 id="setup-phase1">Phase 1</h3>
+<p>The three Proxeny circuits use the powers-of-tau file <code>ppot_0080_14.ptau</code> published by the Privacy and Scaling Explorations perpetual powers-of-tau project, which supports circuits of up to <code>2^14 = 16,384</code> rows. The build script downloads it and refuses to proceed unless its SHA-256 is <code>3ca1149e9349b22b0ee0649399cfb787677129b7b1189d1899fc0d615d9583db</code>. All three circuits fit: constraints plus public inputs total 11,085, 11,449 and 9,801 rows.</p>
+
+<h3 id="setup-phase2">Phase 2</h3>
+<p>The repository's build script, <a href="https://github.com/unmarshal/proxeny/blob/main/circuits/spike_build_and_bench.mjs">circuits/spike_build_and_bench.mjs</a>, performs the circuit-specific phase for each circuit as follows: <code>snarkjs groth16 setup</code>, one <code>zkey contribute</code> (contribution name <code>proxeny-dev-c1</code>, with an entropy string that is a constant in the script and that <code>snarkjs</code> mixes with random bytes from the operating system), one <code>zkey beacon</code> with a beacon value that is a constant in the script and <code>2^10</code> hash iterations, <code>zkey verify</code> against the circuit and the powers-of-tau file, and export of the verifying key. The script asserts that the resulting key does not have <code>delta</code> equal to <code>gamma</code>.</p>
+<p class="callout limit"><strong>What the repository establishes.</strong> The Phase 2 keys are the product of a single contribution made by whoever ran the build script, followed by a fixed public beacon that adds no secrecy. The repository contains no multi-party ceremony, no contribution transcript, and no attestation that the contribution's randomness was destroyed. The protocol specification in the repository describes the keys used by the interoperability vectors as single-party development keys and states that a production deployment requires a multi-party Phase 2 ceremony with a published transcript. The verifying keys bundled with the SDK are the keys used by those vectors, the SDK prover accepts only the proving keys listed under <a href="#pinning">Verifying-key pinning</a>, and the client configuration file in the repository (<code>pwa/community.json</code>) pins the same three verifying-key digests. Soundness of <code>join_gate</code>, <code>claim_gate</code> and <code>ban_chunk_gate</code> under these keys therefore rests on trusting one party. What a holder of the Phase 2 secret gains is the ability to forge proofs: enrollments without admission, claims without enrollment, and ban evasion. Knowledge of the secret does not by itself reveal the witness behind a proof that another member made, given that the key passes <code>zkey verify</code>.</p>
+<p>The <code>.zkey</code> proving keys and compiled circuits are build outputs and are not stored in the repository. They are identified by the SHA-256 digests in the table under <a href="#pinning">Verifying-key pinning</a>.</p>
+
+<h3 id="setup-semaphore">Semaphore</h3>
+<p>The Semaphore circuit uses the <code>semaphore-16</code> proving key and witness generator published by the Semaphore project. The build fetches them from the project's artifact host under version 4.13.0 and checks their SHA-256 digests; the JavaScript packages are <code>@semaphore-protocol</code> 4.14.0. The corresponding verifying key is compiled into the Rust core as constants. The repository does not describe how those keys were generated; that is established, or not, by the Semaphore project's own setup.</p>
+</section>
+
+<section id="pinning">
+<h2>Verifying-key pinning and distribution</h2>
+<p>A verifier that accepted whatever verifying key it was handed could be given a key for a trivial circuit. Proxeny pins the three protocol verifying keys by digest in the deployment's genesis document, the founding configuration that every client must obtain from a trusted source. The coordinator always writes the pins into the genesis it stores and serves. In a genesis held by a client the field is optional: if it is absent, the digests of the keys the client was built with take its place, and the result must match what the coordinator serves.</p>
+<div class="code-panel"><div class="code-head"><span>Key digests</span><span>order: join, claim, ban chunk</span></div><pre><code>vk_digest(name)       = SHA-256(canonical(snarkjs verification key JSON object))
+verifying_key_digests = [ hex(vk_digest(join_gate)),
+                          hex(vk_digest(claim_gate)),
+                          hex(vk_digest(ban_chunk_gate)) ]</code></pre></div>
+<p>The digest covers the whole <code>snarkjs</code> JSON object (<code>protocol</code>, <code>curve</code>, <code>nPublic</code>, <code>vk_alpha_1</code>, <code>vk_beta_2</code>, <code>vk_gamma_2</code>, <code>vk_delta_2</code>, <code>vk_alphabeta_12</code>, <code>IC</code>) in canonical JSON, not the file bytes.</p>
+<dl class="defs">
+<div><dt>Coordinator</dt><dd>Loads <code>join_gate_vkey.json</code>, <code>claim_gate_vkey.json</code> and <code>ban_chunk_gate_vkey.json</code> from a configured directory. When a deployment is created it writes the three digests into the stored genesis document as <code>verifying_key_digests</code>, and fails with <code>Circuit keys differ from founding pins</code> if the supplied genesis already names different digests. On every start it compares the loaded keys with the stored pins and fails with <code>Circuit key pin mismatch</code>.</dd></div>
+<div><dt>Client</dt><dd>Builds its state from a trusted genesis document and a set of verifying keys. If the genesis names pins, binding keys whose digests differ fails with <code>Verifying keys differ from genesis pins</code>; if it names none, the first keys bound become the pins. When bootstrapping from a coordinator, the client hashes its trusted genesis together with the digests of its own keys and requires the result to equal the hash of the genesis the coordinator serves (<code>Bootstrap differs from trusted genesis</code>). The SDK ships a default key set as <code>DEFAULT_V2_VERIFYING_KEYS</code>.</dd></div>
+<div><dt>Prover artifacts</dt><dd>The SDK holds a manifest of SHA-256 digests for the witness generator (<code>.wasm</code>) and proving key (<code>.zkey</code>) of all four circuits. An artifact is hashed after download and before use (<code>Artifact digest mismatch</code>). A caller may change where artifacts are fetched from but not their digests (<code>Artifact digest differs from pinned SDK manifest</code>).</dd></div>
+</dl>
+<p>When parsing a verifying key the core requires <code>protocol</code> to be <code>groth16</code> and <code>curve</code> to be <code>bn128</code>, requires <code>nPublic</code>, when present, to equal the number of input commitments (<code>IC</code>) minus one, validates <code>vk_alpha_1</code>, <code>vk_beta_2</code>, <code>vk_gamma_2</code>, <code>vk_delta_2</code> and every <code>IC</code> point as for proofs, and rejects two degenerate keys that would make forgery trivial: <code>delta</code> equal to <code>gamma</code> (<code>Groth16 verifying key has degenerate delta == gamma</code>) and <code>delta</code> equal to the G2 generator (<code>Groth16 verifying key has generator delta</code>).</p>
+<p><code>vk_alphabeta_12</code> is covered by the digest but is not parsed; the verifier recomputes the pairing from <code>vk_alpha_1</code> and <code>vk_beta_2</code>.</p>
+<p>The values below are the ones in the SDK and the interoperability vectors. They identify the single-party keys discussed under <a href="#setup-phase2">Phase 2</a>.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Circuit</th><th>Verifying-key digest</th><th>Proving key (<code>.zkey</code>) SHA-256</th></tr></thead>
+<tbody>
+<tr><th><code>join_gate</code></th><td data-label="Verifying-key digest"><code>ec1e02b38c6a4a3c2f650b6a5faa79d9fd61782307a8086a06b6192b4e2f7665</code></td><td data-label="Proving key (.zkey) SHA-256"><code>0b4ff64e78ff3f257c85dd540d5fd782b56716f755196e21afb701acab61fc6d</code></td></tr>
+<tr><th><code>claim_gate</code></th><td data-label="Verifying-key digest"><code>ada4d66923e78899c05f6fca72d47004edfb8e7e9f8428a62686003dbecb6d07</code></td><td data-label="Proving key (.zkey) SHA-256"><code>7b3918ccb3c1cd900b08222d4a69a5c5da506532bba5baad910c8899efba2500</code></td></tr>
+<tr><th><code>ban_chunk_gate</code></th><td data-label="Verifying-key digest"><code>1853ce47d410de7164c4d131d5a32fa036a51a9b56a19d6def0b339f1327b2c0</code></td><td data-label="Proving key (.zkey) SHA-256"><code>33ba625ddb989250e8dc512cb8794e5f484bbd126ca10455b652a6575ce1ecc0</code></td></tr>
+<tr><th><code>semaphore-16</code></th><td data-label="Verifying-key digest">Not pinned by digest; compiled into the core</td><td data-label="Proving key (.zkey) SHA-256"><code>948763c7315a337b7722c0344a28af4be66fbbc618474d6dbe9036e799d1a3b5</code></td></tr>
+</tbody></table></div>
+<p class="callout limit"><strong>Changing keys.</strong> The implementation has no mechanism for rotating circuit keys within a deployment. The pins are part of genesis, and a client or coordinator holding different keys stops rather than continuing.</p>
+</section>
+
+<section id="limits">
+<h2>Limits</h2>
+<ul>
+<li><strong>Not post-quantum.</strong> Groth16 soundness rests on discrete-logarithm and pairing assumptions over BN254. An attacker who can break them can forge any of the four proofs. See <a href="cryptography.html">Cryptography</a> for which other mechanisms are and are not post-quantum.</li>
+<li><strong>Capacity.</strong> Each tree holds at most 65,536 leaves, which bounds admitted members per epoch and enrolled members per epoch.</li>
+<li><strong>Anonymity sets are the trees.</strong> A join is anonymous among the admission-tree leaves under the root it names; a claim or Semaphore proof is anonymous among the enrollment-tree leaves under the root it names. A small community, or a root sealed when few members had enrolled, gives a small set. For an anonymous content submission the proof is the only statement the request makes about its author, so this set is the whole of the protection the protocol gives the author against the coordinator. The coordinator also sees when each proof arrives and, unless a client hides it, from which network address. See <a href="threat-model.html">Threat model</a>.</li>
+<li><strong>Setup trust.</strong> As stated under <a href="#setup-phase2">Phase 2</a>, the keys pinned in the repository for the three protocol circuits come from a single contribution.</li>
+<li><strong>Ban list growth.</strong> Every join and claim proves against the whole frozen list. The cost per submission is one additional proof for every 32 entries beyond the first 16.</li>
+</ul>
+</section>
+      <nav class="doc-next" aria-label="Previous and next page"><a href="cryptography.html"><small>Previous</small>Cryptography</a><a class="next" href="membership.html"><small>Next</small>Membership and terms</a></nav>
+    </main>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Overview</a></li><li><a href="#building-blocks">Shared building blocks</a></li><li><a href="#join-gate">join_gate</a></li><li><a href="#claim-gate">claim_gate</a></li><li><a href="#ban-list">Ban list and ban_chunk_gate</a></li><li><a href="#semaphore">Semaphore depth-16</a></li><li><a href="#verification">Where proofs are verified</a></li><li><a href="#proof-encoding">Proof encoding</a></li><li><a href="#setup">Proving system and trusted setup</a></li><li><a href="#pinning">Verifying-key pinning and distribution</a></li><li><a href="#limits">Limits</a></li></ul></nav>
+  </div>
+  <footer>
+    <div class="wrap">
+      <span>Proxeny <span class="footer-divider">/</span> protocol profile <code>epoch-derived-v2</code></span>
+      <span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Proxeny reference implementation: components, reproducible builds and pins, interop vectors, test and TLA+ gates, bootstrap, and versioning.">
+  <meta name="color-scheme" content="dark light">
+  <title>Implementations and conformance — Proxeny protocol</title>
+  <link rel="canonical" href="https://proxeny.net/implementations.html">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Proxeny">
+  <meta property="og:title" content="Implementations and conformance — Proxeny protocol">
+  <meta property="og:description" content="Proxeny reference implementation: components, reproducible builds and pins, interop vectors, test and TLA+ gates, bootstrap, and versioning.">
+  <meta property="og:url" content="https://proxeny.net/implementations.html">
+  <meta name="twitter:card" content="summary">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="./" aria-label="Proxeny home">
+        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
+        Proxeny
+      </a>
+      <nav aria-label="Primary"><a href="./">Overview</a><a href="concepts.html">Documentation</a><a href="threat-model.html">Threat model</a><a href="implementations.html" aria-current="page">Implementations</a></nav>
+      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap doc-layout">
+    <nav class="doc-side" aria-label="Documentation"><h2>Start here</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="threat-model.html">Threat model</a></li></ul><h2>Protocol</h2><ul><li><a href="state-log.html">State log</a></li><li><a href="cryptography.html">Cryptography</a></li><li><a href="circuits.html">Zero-knowledge circuits</a></li><li><a href="membership.html">Membership and terms</a></li><li><a href="content.html">Boards and polls</a></li><li><a href="messaging.html">Private messages and contact exchange</a></li><li><a href="governance.html">Governance and moderation</a></li></ul><h2>Interfaces</h2><ul><li><a href="api.html">HTTP API</a></li><li><a href="client.html">Client verification</a></li><li><a href="implementations.html" aria-current="page">Implementations and conformance</a></li></ul></nav>
+    <main id="main" class="doc">
+      <header class="doc-head">
+        <p class="eyebrow">Interfaces / epoch-derived-v2</p>
+        <h1>Implementations and conformance</h1>
+        <p class="lede">The reference implementation, what it pins by hash, the test vectors a second implementation should pass, and which build gate runs each test and model. Also an overview of bringing up a community.</p>
+      </header>
+<section id="overview">
+<h2>Overview</h2>
+<p>Proxeny has one implementation, kept in a single repository at <a href="https://github.com/unmarshal/proxeny">github.com/unmarshal/proxeny</a>. It is the reference for the protocol: where a document and the code disagree, the code defines the behaviour. This page describes the parts of that implementation, what is pinned by hash, the test vectors a second implementation should pass, the assurance layers and which build gate runs each, and how a community is brought up.</p>
+<p>Three terms recur. The <strong>Coordinator</strong> is the single server of a community: it stores the append-only <strong>state log</strong> and encrypted content, and holds no content keys. A <strong>client</strong> is a member's browser application, which replays and verifies the whole log locally. An <strong>epoch</strong> is a numbered membership term with its own content key. See <a href="concepts.html">Concepts</a> for the full vocabulary.</p>
+</section>
+
+<section id="components">
+<h2>Components</h2>
+<p>The protocol rules exist once, in Rust, and are compiled for two targets. The Coordinator links them natively. The client runs the same code as WebAssembly. Neither side has a second copy of the validation logic to drift from the first.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Component</th><th>Path</th><th>Role</th></tr></thead>
+<tbody>
+<tr><th>Protocol core</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-core">crates/proxeny-core</a></td><td data-label="Role">Pure Rust. Canonical encodings, key derivation, signature and proof verification, the Merkle log, the leaf state machine, client sync audit rules, proof-of-work and rate-limit decisions. It performs no I/O and reads no clock: callers pass the time in.</td></tr>
+<tr><th>WebAssembly core</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-core-wasm">crates/proxeny-core-wasm</a></td><td data-label="Role">A <code>wasm-bindgen</code> wrapper over the core built for <code>wasm32-unknown-unknown</code> with default features off. Its dependency graph is checked to contain no random-number, threading, native-code or browser-API crates. The output binary is pinned by SHA-256.</td></tr>
+<tr><th>Coordinator</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-coordinator">crates/proxeny-coordinator</a></td><td data-label="Role">The <code>proxeny-coordinator serve-v2</code> binary: an HTTP shell and a SQLite store around the core. One <code>serve-v2</code> process serves one community.</td></tr>
+<tr><th>JavaScript SDK</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/tree/main/sdk/v2">sdk/v2</a></td><td data-label="Role">The client library: a facade over the WebAssembly core, the HTTP transport, log sync, Groth16 proving, key derivation, and the configuration parser. Verification is delegated to the WebAssembly core. Proving and encryption use JavaScript libraries.</td></tr>
+<tr><th>Static client</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/tree/main/pwa">pwa</a></td><td data-label="Role">A browser application for members and Admins, built as static files. It adds the session state machine, device vault, single-tab fencing, alarms, and the user interface.</td></tr>
+<tr><th>Circuits</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/tree/main/circuits">circuits</a></td><td data-label="Role">Circom sources for <code>join_gate</code>, <code>claim_gate</code> and <code>ban_chunk_gate</code>, and the script that compiles them and generates their keys. The fourth circuit, <code>semaphore-16</code>, is the Semaphore project's circuit at depth 16, used through its published artifacts.</td></tr>
+<tr><th>Vectors and models</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/tree/main/interop/v2">interop/v2</a>, <a href="https://github.com/unmarshal/proxeny/tree/main/specs">specs</a></td><td data-label="Role">Committed test vectors shared by the Rust, WebAssembly and JavaScript code, and TLA+ models of the protocol rules.</td></tr>
+</tbody></table></div>
+<p>The JavaScript SDK also contains independent implementations of the encodings and derivations: canonical JSON, the key hierarchy, checkpoint and tile formats, padded pages. These are not a second verifier. They exist so that the client can build requests, and they are held to the Rust core by the shared vectors.</p>
+<p class="callout"><strong>Toolchain.</strong> Rust 1.91.1 from <code>rust-toolchain.toml</code>, Node.js 24, and a Nix flake that pins every other tool. <code>nix develop</code> provides the full environment, including Circom, TLC, <code>wasm-bindgen</code> and Binaryen.</p>
+</section>
+
+<section id="pins">
+<h2>What is pinned</h2>
+<p>A member's security depends on the verifier their browser runs. Pinning by hash turns the question of which code is running into one that can be checked from outside. The pins form a chain from the source tree to the browser.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Artifact</th><th>Pin</th><th>Checked by</th></tr></thead>
+<tbody>
+<tr><th>WebAssembly core</th><td data-label="Pin">SHA-256 of <code>proxeny_core_wasm_bg.wasm</code> after <code>wasm-opt</code>. <a href="https://github.com/unmarshal/proxeny/blob/main/nix/wasm-core.sha256">nix/wasm-core.sha256</a> is a JSON map from build host platform (<code>aarch64-darwin</code>, <code>x86_64-linux</code>) to digest; a build compares against the entry for the host it runs on and fails on a host with no entry.</td><td data-label="Checked by">The WebAssembly build, the Nix derivation, the client bundler, the SDK's loader under Node.js, the service worker on every load, and the bundle itself before instantiation. The local build script and the Node.js loader skip their comparison when <code>PROXENY_ALLOW_UNPINNED_WASM=1</code> is set; the Nix derivation and the bundler have no such switch. The build script, the loader and the bundler take the expected digest from <code>PROXENY_EXPECTED_WASM_SHA256</code> when it is set, which is how the Nix client build passes in the pin for its platform.</td></tr>
+<tr><th>Circuit artifacts</th><td data-label="Pin">SHA-256 of the witness generator and proving key of each of the four circuits, in <code>DEFAULT_ARTIFACT_MANIFEST</code> in <a href="https://github.com/unmarshal/proxeny/blob/main/sdk/v2/prover.mjs">sdk/v2/prover.mjs</a>.</td><td data-label="Checked by">The client bundler, the service worker, and the prover when it loads them. A <code>community.json</code> that lists different digests is rejected.</td></tr>
+<tr><th>Verifying keys</th><td data-label="Pin">For the three gate circuits, the SHA-256 of each key's canonical JSON, recorded as <code>verifying_key_digests</code> in the community's genesis. The Semaphore verifying key is compiled into the core.</td><td data-label="Checked by">The core, on both sides. Keys whose digests differ from the genesis pins are rejected.</td></tr>
+<tr><th>Client shell</th><td data-label="Pin">SHA-256 and content type of every shell file, generated into the service worker at build time. The cache name is derived from a hash over all shell paths and bytes.</td><td data-label="Checked by">The service worker, on install and on every cache hit. Navigations are answered with the pinned root document. <code>community.json</code> and <code>bootstrap.json</code> are passed to the network. Any other in-scope request that is not pinned is answered with status 503.</td></tr>
+<tr><th>Rust and npm dependencies</th><td data-label="Pin"><code>Cargo.lock</code> and <code>package-lock.json</code>. Builds use <code>--locked</code>. npm install scripts are disabled in the Nix build.</td><td data-label="Checked by">Cargo and npm.</td></tr>
+</tbody></table></div>
+
+<h3 id="reproducible-wasm">Reproducing the WebAssembly core</h3>
+<p>The WebAssembly build is deterministic on a given host platform, but not across platforms: the module built on <code>aarch64-darwin</code> and the one built on <code>x86_64-linux</code> have different digests, and each is pinned separately. A deployed client therefore carries whichever of the pinned digests matches the platform its bundle was built on, and someone checking a deployment needs to rebuild on that same platform. The build compiles with a dedicated release profile (<code>opt-level = "z"</code>, link-time optimisation, one codegen unit, <code>panic = "abort"</code>), remaps every absolute path out of the binary, runs <code>wasm-bindgen --target web</code>, and then <code>wasm-opt -Oz</code> with a fixed feature set. The build fails if the result does not hash to the value pinned for the host platform or if its gzip size exceeds 550 KiB.</p>
+<div class="code-panel"><div class="code-head"><span>Rebuild and compare</span><span>from the repository root</span></div><pre><code>nix develop
+npm ci --ignore-scripts
+
+just wasm-build            <span class="c"># prints rawBytes, gzipBytes and sha256; fails on mismatch</span>
+cat nix/wasm-core.sha256   <span class="c"># pinned digests, one per host platform</span>
+
+nix build .#proxeny-core-wasm   <span class="c"># the same check inside the Nix sandbox</span></code></pre></div>
+<p>To check a deployed client, fetch the file named <code>proxeny-core-wasm-&lt;first 16 hex digits&gt;.wasm</code> from its static host and hash it. A host serving an unmodified build serves a file whose SHA-256 equals one of the pins of the commit it was built from.</p>
+
+<h3 id="reproducible-pwa">The client bundle</h3>
+<p><code>just web-build</code> runs the WebAssembly build and then <a href="https://github.com/unmarshal/proxeny/blob/main/scripts/build.mjs">scripts/build.mjs</a>, which writes the static client to <code>pwa/dist/</code>. <code>nix build .#pwa</code> runs the same bundler in the sandbox with the repository's development <code>community.json</code> and without the gate circuit artifacts; a deployable client is built with <code>mkPwa</code> and explicit <code>communityJson</code> and <code>v2Circuits</code> arguments, as shown under <a href="#theme-options">themes and branding</a>. The bundler copies the verified WebAssembly binary under a content-addressed name, verifies and stages circuit artifacts under <code>artifacts/</code>, bundles the application and the WebAssembly glue code into a single <code>member.js</code>, and renders the service worker with the digest table.</p>
+<p><code>community.json</code> and <code>bootstrap.json</code> are deliberately outside the pinned shell. They are deployment data that changes without a rebuild, and the service worker always passes them to the network.</p>
+
+<h3 id="circuit-artifacts">Circuit artifacts</h3>
+<p>The Semaphore artifacts are fetched from the Semaphore project's artifact host at version 4.13.0 and accepted only if they match the pinned digests. The witness generators and proving keys for the three gate circuits are build outputs and are not stored in the repository. A client build for a real community needs the exact files that match the pinned digests, supplied through <code>PROXENY_V2_CIRCUITS</code> or the <code>v2Circuits</code> argument of the Nix builder. The directory must hold <code>&lt;circuit&gt;.zkey</code> and either <code>&lt;circuit&gt;_js/&lt;circuit&gt;.wasm</code> or <code>&lt;circuit&gt;.wasm</code> for each gate circuit. When a community configuration is given, the build fails if any of them is missing or does not match its digest. The repository does not say where these files are published.</p>
+<p class="callout limit"><strong>Proving keys are not reproducible from source.</strong> The gate circuits' proving keys come from <a href="https://github.com/unmarshal/proxeny/blob/main/circuits/spike_build_and_bench.mjs">circuits/spike_build_and_bench.mjs</a>, which takes the public Perpetual Powers of Tau file sized for 16,384 constraints, adds one phase-2 contribution with locally generated randomness and applies a fixed public beacon value. Running it again yields different keys with different digests, which amounts to a new setup and requires new pins. The trust implications are stated on the <a href="threat-model.html">Threat model</a> page.</p>
+</section>
+
+<section id="interop">
+<h2>Interop vectors</h2>
+<p>Three committed JSON files fix the protocol's observable behaviour. They are the practical definition of conformance: an implementation that reproduces every value and reaches every verdict in them agrees with the reference on encodings, derivations and state rules. All three live in <a href="https://github.com/unmarshal/proxeny/tree/main/interop/v2">interop/v2</a>.</p>
+
+<h3 id="vectors-json">vectors.json: derivations, primitives and leaves</h3>
+<p>Everything in this file is derived from the fixed values under <code>inputs</code> (deployment ID, epoch, 16-byte entropy, board key, seeds and nonces), so an implementation can regenerate each output and compare.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Key</th><th>Contents</th></tr></thead>
+<tbody>
+<tr><th><code>speccheck</code></th><td data-label="Contents">Thirteen Ed25519 edge cases with the expected verdict under the protocol's strict verification rule: small-order and mixed-order points, non-canonical encodings, out-of-range scalars.</td></tr>
+<tr><th><code>keys</code></th><td data-label="Contents">The key hierarchy from one phrase: root secret, directory ID, epoch commitment, KEM and owner seeds, persona seeds and keys, ban tag, link tags, nullifiers, read token and its hash, persona log key, backchain key, the six-digit confirmation code, and the Merkle roots of small example trees.</td></tr>
+<tr><th><code>prev_key_wrap</code>, <code>personaNameAead</code>, <code>invite</code></th><td data-label="Contents">Authenticated-encryption fixtures with their associated data, including ciphertexts that must fail.</td></tr>
+<tr><th><code>bans</code></th><td data-label="Contents">Four frozen ban lists with their digests and chunking.</td></tr>
+<tr><th><code>preimages</code>, <code>m2Preimages</code></th><td data-label="Contents">The exact canonical JSON signed or hashed for the leaf-level statements (admission, claim, name, moderator acceptance, enrollment seal, gateway configuration, poll seal, activation) and for governance, moderation, ban certificate, recovery proposal, wrap batch, wrap deletion, key commitment, audit note and vote statements.</td></tr>
+<tr><th><code>leaves</code>, <code>finalHeads</code></th><td data-label="Contents">One encoded leaf of each of the ten classes with its hash, and the ten per-class chain heads after applying them.</td></tr>
+<tr><th><code>roots</code>, <code>inclusion</code>, <code>consistency</code>, <code>tiles</code>, <code>checkpoint</code></th><td data-label="Contents">Merkle roots for each prefix, inclusion and consistency proofs, tile paths, and a signed checkpoint with a Coordinator signature and two timestamped witness cosignatures.</td></tr>
+<tr><th><code>semaphore</code>, <code>gates</code>, <code>extraProofs</code></th><td data-label="Contents">Real Groth16 proofs for all four circuits. The gate proofs (one <code>join_gate</code>, two <code>claim_gate</code>, one <code>ban_chunk_gate</code>) are given with public signals in both the prover's output form and the compact wire form. <code>extraProofs</code> holds a second claim proof that reuses a nullifier.</td></tr>
+<tr><th><code>vkeys</code>, <code>vkeyDigests</code></th><td data-label="Contents">The three gate verifying keys and their digests.</td></tr>
+<tr><th><code>pow</code></th><td data-label="Contents">Solved proof-of-work submissions for three route scopes.</td></tr>
+<tr><th><code>canonicalObject</code>, <code>canonicalNonBmpObject</code>, <code>handles</code></th><td data-label="Contents">Canonical JSON key-ordering cases, including keys outside the Basic Multilingual Plane, and valid and invalid handle strings.</td></tr>
+<tr><th><code>blobDigests</code></th><td data-label="Contents">Canonical bytes and digests of each companion blob type.</td></tr>
+<tr><th><code>reject</code></th><td data-label="Contents">Malformed leaves and signed notes, degenerate verifying keys and a forged proof, all of which must be refused.</td></tr>
+</tbody></table></div>
+
+<h3 id="wire-vectors-json">wire-vectors.json: bulk formats and a replay</h3>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Key</th><th>Contents</th></tr></thead>
+<tbody>
+<tr><th><code>jsonPages</code>, <code>multiJsonPages</code></th><td data-label="Contents">Padded 512 KiB JSON pages: single page, empty page, a ten-page split, and a boundary case, each with its SHA-256.</td></tr>
+<tr><th><code>wrapPages</code>, <code>bitmaps</code></th><td data-label="Contents">Padded wrap pages and wrap-presence bitmaps.</td></tr>
+<tr><th><code>tiles</code></th><td data-label="Contents">One hash tile and one data tile.</td></tr>
+<tr><th><code>hybridSig</code></th><td data-label="Contents">A hybrid Ed25519 and ML-DSA-65 signature over a canonical value.</td></tr>
+<tr><th><code>operatorControl</code></th><td data-label="Contents">Five signed operator commands (freeze, unfreeze, seal, activate, gateway configuration) with their preimages.</td></tr>
+<tr><th><code>canonicalDepth</code></th><td data-label="Contents">The deepest JSON nesting accepted and the first depth rejected.</td></tr>
+<tr><th><code>reject</code></th><td data-label="Contents">Malformed pages, bitmaps and data tiles.</td></tr>
+<tr><th><code>replay</code></th><td data-label="Contents">A genesis, nineteen valid leaves applied in order, the expected state summary afterwards, and six negative steps. Each negative states whether the verifier must refuse it as an ordinary rejection or raise a named compromise alarm, with a pattern the error message must match.</td></tr>
+</tbody></table></div>
+
+<h3 id="parity-corpus-json">parity-corpus.json: state-machine verdicts</h3>
+<p>The parity corpus tests the leaf state machine directly. It holds a genesis, a pool of companion blobs keyed by digest, nine named prefix states, each built by applying leaves in sequence to the genesis or to an earlier prefix (<code>initial</code>, <code>opened</code>, <code>live</code>, <code>enrolled</code>, <code>claimed</code>, <code>ops</code>, <code>governed</code>, <code>proposal</code>, <code>polled</code>), and 176 cases. Each case names a prefix, supplies one candidate leaf with its blobs and detached evidence, and states the expected outcome.</p>
+<div class="code-panel"><div class="code-head"><span>Parity case</span><span>shape</span></div><pre><code>{
+  <span class="s">"id"</span>:          <span class="c">// case name</span>
+  <span class="s">"leafClass"</span>:   <span class="c">// one of the ten leaf classes</span>
+  <span class="s">"prefix"</span>:      <span class="c">// name of the state to apply the leaf to</span>
+  <span class="s">"leafWireHex"</span>: <span class="c">// the encoded leaf</span>
+  <span class="s">"blobRefs"</span>:    <span class="c">// claimed digest -&gt; key into the blob pool</span>
+  <span class="s">"auxJson"</span>:     <span class="c">// detached evidence, or null</span>
+  <span class="s">"expected"</span>: {
+    <span class="s">"verdict"</span>:   <span class="c">// "ok" | "rejected" | "alarm"</span>
+    <span class="s">"summary"</span>:   <span class="c">// when ok: treeSize, rootHash, liveEpoch, authSeq,</span>
+                 <span class="c">//          banCount, moderationCount, gatewayConfigCount</span>
+    <span class="s">"alarm"</span>:     <span class="c">// when alarm: the alarm kind, e.g. "TypeHeadsStepMismatch"</span>
+  }
+}</code></pre></div>
+<p>Of the 176 cases, 37 expect acceptance with an exact resulting summary, 110 expect an ordinary rejection, and 29 expect a specific compromise alarm. The distinction matters: a rejection means the input is invalid and is dropped, while an alarm means the Coordinator has published something an honest Coordinator never would, and the client halts.</p>
+
+<h3 id="running-checkers">Running the checkers</h3>
+<div class="code-panel"><div class="code-head"><span>Vector checks</span><span>inside nix develop</span></div><pre><code>just wasm-build
+just interop   <span class="c"># JS SDK against vectors.json and wire-vectors.json,</span>
+               <span class="c"># then: cargo test -p proxeny-core --test v2_interop</span>
+
+<span class="c"># WASM core against the wire replay and the parity corpus</span>
+node --test tests/v2/wasm_parity.mjs</code></pre></div>
+<p><code>interop/v2/check.mjs</code> recomputes every value with the JavaScript SDK and compares, then imports <code>check-wire.mjs</code> for the wire file. The Rust test <code>v2_interop</code> does the same with the native core for all three files, including the parity corpus. <code>tests/v2/wasm_parity.mjs</code> runs the wire replay and the parity corpus through the compiled WebAssembly binary. The files are produced by the <code>generate*.mjs</code> scripts in the same directory and are committed, so a change in behaviour shows up as a diff.</p>
+
+<h3 id="second-implementation">What a second implementation should pass</h3>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Derivations and primitives</h3><p>From <code>vectors.json</code> <code>inputs</code>, reproduce every value under <code>keys</code>, every preimage, and every digest. Reach the expected verdict on all thirteen <code>speccheck</code> signatures. Accept the valid handles and refuse the invalid ones.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Encodings</h3><p>Encode each of the ten leaves to the exact bytes given and decode them back. Reproduce roots, proofs, tiles, the checkpoint text, padded pages and bitmaps byte for byte. Refuse everything under both <code>reject</code> keys.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Proof verification</h3><p>Verify the Groth16 proofs against the given verifying keys and public signals. Refuse the degenerate verifying keys and the forged proof under <code>reject.groth16</code>.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Replay</h3><p>Apply the nineteen <code>replay.validSteps</code> to the genesis and arrive at <code>replay.expected</code>. Refuse each of the six negatives with the right class of error.</p></div></li>
+<li><span class="step-num">05</span><div><h3>Parity corpus</h3><p>Build the nine prefixes and reach the stated verdict on all 176 cases, with the exact summary for acceptances and the exact alarm kind for alarms.</p></div></li>
+<li><span class="step-num">06</span><div><h3>Live exchange</h3><p>A client should complete bootstrap, enrollment, claim and content exchange against the reference Coordinator. A server should serve the reference client. One requirement on a server is easy to miss because no vector covers it: every item of a content page should carry <code>submission_route</code>, set to the route that admitted it. The reference client discards an anonymous post, listing, private reply or abuse report whose value is present and is not <code>anonymous</code>, and accepts one whose value is absent or null, so a server that leaves the label out is still readable but gives readers no means of telling an anonymous-form item sent through the attributed route from one sent through the anonymous route. The vectors do not cover HTTP behaviour; see <a href="api.html">HTTP API</a>.</p></div></li>
+</ol>
+<p class="callout limit"><strong>Coverage.</strong> The vectors cover the core: encodings, derivations and the leaf state machine. They do not cover client session behaviour such as pin persistence, tab fencing or the enrollment and claim separation rule, which exist only in the reference client and its tests. They also do not cover content envelope formats, which are defined by the client; see <a href="content.html">Content</a> and <a href="messaging.html">Messaging</a>.</p>
+</section>
+
+<section id="assurance">
+<h2>Tests and assurance layers</h2>
+<p>The repository's rule is that every rejection guard has a test that violates it and asserts the exact error. The layers below are the ones wired into a build gate. The last column says which gate runs each, taken from the <a href="https://github.com/unmarshal/proxeny/blob/main/justfile">justfile</a>, the Nix flake and the CI workflow.</p>
+
+<h3 id="gates">The gates</h3>
+<dl class="defs">
+<div><dt><code>just check</code></dt><dd>The main local gate. Formatting, Clippy with warnings denied for native and <code>wasm32</code>, the Rust workspace tests, the core tests with default features off, the WebAssembly purity check, the pinned WebAssembly build, the interop checkers, the JavaScript unit suites, the three WebAssembly suites, the live Coordinator tests, and script lint.</dd></div>
+<div><dt><code>just mutate</code></dt><dd>The JavaScript mutation gate.</dd></div>
+<div><dt><code>nix flake check</code></dt><dd>Rust formatting, Clippy, the Rust tests, the WebAssembly purity check and pinned build, a client build, the JavaScript interop checker, the JavaScript unit and WebAssembly suites and the live-Coordinator tests, all inside the Nix sandbox, plus the TLC run of the client session model. Tests that need a browser or the gate circuit artifacts are skipped there.</dd></div>
+<div><dt>CI</dt><dd>One job on every push to <code>main</code> and every pull request. It runs <code>just check</code>, then <code>just mutate</code>, then <code>nix flake check</code>.</dd></div>
+<div><dt><code>just e2e</code>, <code>just models</code>, <code>just mutate-rust</code></dt><dd>Run on demand. None of the three is part of <code>just check</code>, the flake checks or CI.</dd></div>
+</dl>
+
+<h3 id="layers">Layers</h3>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Layer</th><th>What it exercises</th><th>Run by</th></tr></thead>
+<tbody>
+<tr><th>Rust core tests</th><td data-label="What it exercises">Unit tests inside the core, and the integration suites <code>v2_protocol</code> (state rules and their rejections) and <code>v2_interop</code> (vectors). Also run with default features off, the configuration compiled to WebAssembly.</td><td data-label="Run by"><code>just check</code>, flake, CI</td></tr>
+<tr><th>Coordinator tests</th><td data-label="What it exercises">Admissions, enrollment, wraps, content guards for attributed and anonymous writes, including the anonymous slot encoding and range, the route label stored with a row, including a row stored without one, contact-exchange escrow, authority, epoch lifecycle, freeze and operator-signed reseed, durability across restarts and restores, rollback refusal, and the command line.</td><td data-label="Run by"><code>just check</code>, flake, CI</td></tr>
+<tr><th>WebAssembly purity</th><td data-label="What it exercises">A dependency-graph check that fails if a random-number, threading, native-code or browser-API crate appears under the WebAssembly core. A test also inspects the compiled module's import section.</td><td data-label="Run by"><code>just check</code>, flake, CI</td></tr>
+<tr><th>Interop vectors</th><td data-label="What it exercises">The JavaScript SDK and the Rust core against the committed vectors.</td><td data-label="Run by"><code>just check</code>, CI. The flake runs the JavaScript half as its own check and the Rust half inside the workspace tests.</td></tr>
+<tr><th>WebAssembly core, parity and scale</th><td data-label="What it exercises">The compiled binary against the vectors and the parity corpus. Recovery after a real WebAssembly trap. Scale cases: a 5,120-leaf replay, a 10,000-leaf root computation, companion blobs above 9 MiB, an enrollment seal at its record limit, and a poll seal at 65,536 ballots.</td><td data-label="Run by"><code>just check</code>, flake, CI</td></tr>
+<tr><th>JavaScript unit suites</th><td data-label="What it exercises">Nineteen suites over the SDK and the client, one of which tests the mutation gate's own machinery: wire formats, replay, sync, configuration parsing, the prover, the service worker, the session state machine, onboarding, board, polls, messages, contact exchange, reports, Admin flows and settings.</td><td data-label="Run by"><code>just check</code>, flake, CI</td></tr>
+<tr><th>Live Coordinator bootstrap</th><td data-label="What it exercises">Starts the real <code>serve-v2</code> binary, creates a community from a genesis, opens and activates the first epoch through the SDK, and checks the resulting log.</td><td data-label="Run by"><code>just check</code>, flake, CI</td></tr>
+<tr><th>Browser tests</th><td data-label="What it exercises">Drives Chromium against the built client and a live Coordinator, and probes the service worker's pinning in a real browser.</td><td data-label="Run by"><code>just check</code> and CI, which require a Chromium binary. The flake check runs the same file but permits the browser steps to be skipped, because the sandbox has no Chromium.</td></tr>
+<tr><th>Mutation gate</th><td data-label="What it exercises">About 320 hand-written mutants, each of which removes or inverts one security check in the service worker, session, runtime, vault, storage, configuration parser, build scripts, SDK facade, or the client's content, messaging, contact-exchange and report modules. Each must be killed by a failing assertion. A mutant that survives, fails to apply, or only crashes fails the gate.</td><td data-label="Run by"><code>just mutate</code>, CI</td></tr>
+<tr><th>SDK end-to-end</th><td data-label="What it exercises">A longer SDK run against the real Coordinator binary, with locally generated proofs. Requires the gate circuit artifacts.</td><td data-label="Run by"><code>just e2e</code> only</td></tr>
+<tr><th>Rust mutation testing</th><td data-label="What it exercises"><code>cargo mutants</code> over the core.</td><td data-label="Run by"><code>just mutate-rust</code> only</td></tr>
+</tbody></table></div>
+<p class="callout limit"><strong>Circuits in CI.</strong> The gate circuit artifacts are not in the repository, so CI sets <code>PROXENY_SKIP_LOCAL_CIRCUITS=1</code>. Under that setting the one unit test that generates gate proofs locally is skipped. Verification of gate proofs is still covered everywhere, using the committed proofs in the vectors. Local proving for the gate circuits is exercised by <code>just e2e</code> and by an unrestricted local <code>just check</code>.</p>
+
+<h3 id="models">TLA+ models</h3>
+<p>Eight TLA+ modules in <a href="https://github.com/unmarshal/proxeny/tree/main/specs">specs</a> model the protocol rules as small state machines and are checked exhaustively by TLC over bounded configurations. They are abstractions written alongside the code. They are not derived from it, and they do not prove the code correct. Their use is to show that the rules, as stated, have the intended consequences against an adversarial Coordinator.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Module</th><th>Properties checked</th><th>Run by</th></tr></thead>
+<tbody>
+<tr><th><code>ClientSession</code></th><td data-label="Properties checked">The client's session state machine with two tabs, lock hand-off, in-flight requests and a Coordinator that can roll back. Only one fenced writer; no effects from a tab that lost the lock; no direct request when policy forbids it; no double persona claim; pins, owner epochs and the minimum protocol version only increase; a halted session stays halted; enrollment and claim never share an app open; the two persona slots are never claimed in the same app open; peer wraps stay under the per-open cap. The model covers the standard rule only: the client's exceptions for the initial epoch and for a zero minimum lead time are not modelled.</td><td data-label="Run by"><code>just models</code>, flake, CI</td></tr>
+<tr><th><code>OperatorBlindKeyWrap</code></th><td data-label="Properties checked">Board-key distribution across epochs, at <code>k</code> of 0 and 1, in six configurations. The Coordinator never holds a board key; a wrap goes only to an admitted, enrolled, claimed and non-banned member; only eligible wrappers wrap; the frozen ban list equals the bans pending at open; the backchain is intact; a superseded epoch is never activated; activation is monotonic. Liveness: every honest member is eventually wrapped, including after a witness outage.</td><td data-label="Run by"><code>just models</code></td></tr>
+<tr><th><code>AuditableCoordinator</code></th><td data-label="Properties checked">Log auditing at <code>k</code> of 0 and 1. Admins detect an invalid seal or a corrupted chain head before signing; client views are always valid chains and only grow; clients agree with the audited log; with a witness, no two clients hold inconsistent views; a move to a new checkpoint key keeps the audited prefix. A reachability run confirms that at <code>k</code> of 0 two clients can hold inconsistent views.</td><td data-label="Run by"><code>just models</code></td></tr>
+<tr><th><code>KeyBoundBanning</code></th><td data-label="Properties checked">A banned secret can never claim again; a ban cannot be redirected to another member; handle and ban state stay consistent; one name per persona; first claim wins; revoking a ban restores only its target.</td><td data-label="Run by"><code>just models</code></td></tr>
+<tr><th><code>ModeratorSlots</code></th><td data-label="Properties checked">Banning an appointed moderator requires quorum and removes them from the roster at once; no moderator action after eviction; a moderator action requires a live primary claim; no claim after the ban epoch.</td><td data-label="Run by"><code>just models</code></td></tr>
+<tr><th><code>Polls</code></th><td data-label="Properties checked">One ballot per member; no ballot from another epoch; a seal contains only ballots that were cast, at most one per voter, and exists only after the epoch closes.</td><td data-label="Run by"><code>just models</code></td></tr>
+<tr><th><code>AuthorityQuorum</code></th><td data-label="Properties checked">In a 2-of-3 set with honest Admins, at most one value is certified. In a 2-of-3 set with one Byzantine Admin, two conflicting certificates imply the Byzantine signer signed both. In a 3-of-4 set with one Byzantine Admin, at most one value is certified.</td><td data-label="Run by"><code>just models</code></td></tr>
+<tr><th><code>RecoveryLock</code></th><td data-label="Properties checked">At most one pending recovery proposal; the Admin set changes only by executing a proposal after its time lock, and then to the proposed set; a proposal is used once. The model takes the clock as given and does not model who controls it.</td><td data-label="Run by"><code>just models</code></td></tr>
+</tbody></table></div>
+<p>Each baseline run pins its exact count of distinct reachable states, so a change to a model that alters its state space fails the run even if no property is violated.</p>
+<p>Two further kinds of run guard against models that pass for the wrong reason. Reachability witnesses assert that an interesting state is never reached and are expected to fail, which shows the state is reachable and the properties are not vacuous. Mutants weaken one rule in a copy of a model and name the property that must then be violated. The seven modules other than <code>ClientSession</code> have 82 such mutants between them, and <code>ClientSession</code> has 16.</p>
+<div class="code-panel"><div class="code-head"><span>Model checking</span><span>inside nix develop</span></div><pre><code>just models   <span class="c"># all modules: specs/check_v2.sh, then specs/check_client_session.py</span>
+
+<span class="c"># check_v2.sh keeps logs and a summary under runs/&lt;timestamp&gt;-v2-*/</span></code></pre></div>
+<p class="callout limit"><strong>What runs automatically.</strong> Only the <code>ClientSession</code> model is checked by <code>nix flake check</code> and therefore by CI. The other seven modules are checked by <code>just models</code>, which is run by hand.</p>
+</section>
+
+<section id="running-a-community">
+<h2>Running a community</h2>
+<p>A community needs two hosts: any static file host for the client, and a machine that runs the Coordinator binary behind TLS. This section is an overview. The scripts named here are the authoritative procedure.</p>
+
+<h3 id="bootstrap">Bootstrap</h3>
+<p>Bootstrap is done with <a href="https://github.com/unmarshal/proxeny/blob/main/scripts/bootstrap-v2.mjs">scripts/bootstrap-v2.mjs</a>, which needs the WebAssembly core built first.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Initialise</h3><p><code>bootstrap-v2.mjs init</code> takes <code>--out</code>, <code>--deployment</code>, <code>--origin</code>, <code>--name</code> and <code>--coordinator-url</code>. It generates the Coordinator's checkpoint seed, a founding Admin phrase (or reads one from <code>--admin-phrase-file</code>), and a genesis naming that Admin as the sole member of a 1-of-1 Admin set. It also writes the three gate verifying keys bundled with the SDK. The generated <code>community.json</code> is validated by the client's own configuration parser before the seed, genesis and configuration are written. An existing <code>genesis.json</code> is not overwritten without <code>--force</code>.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Start the Coordinator</h3><p>Run <code>proxeny-coordinator serve-v2</code> with <code>--genesis-file</code> on first start. It creates the database from the genesis and serves a log in which no epoch has been opened.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Activate the first epoch</h3><p><code>bootstrap-v2.mjs activate --dir &lt;out&gt;</code> reads the seed and the Admin phrase from that directory, syncs the empty log, generates the first board key, submits an <code>OpenEpoch</code> signed by the founding Admin, waits for the lead time, and activates the epoch with a command signed by the checkpoint key. It then writes <code>bootstrap.json</code> containing the current signed checkpoint.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Build and publish the client</h3><p>Build the static client with the generated <code>community.json</code>, add <code>bootstrap.json</code>, and upload the directory to the static host.</p></div></li>
+<li><span class="step-num">05</span><div><h3>Admit members</h3><p>The founding Admin unlocks the client with the Admin phrase and issues invites or performs in-person admissions. See <a href="membership.html">Membership</a>.</p></div></li>
+</ol>
+<div class="code-panel"><div class="code-head"><span>Bootstrap</span><span>overview</span></div><pre><code>just build &amp;&amp; just wasm-build
+
+node scripts/bootstrap-v2.mjs init \
+  --out ./deploy-out \
+  --deployment my-community \
+  --origin community.example/v2 \
+  --name <span class="s">"My Community"</span> \
+  --coordinator-url https://coord.community.example
+
+proxeny-coordinator serve-v2 \
+  --data-dir ./data \
+  --genesis-file ./deploy-out/genesis.json \
+  --origin community.example/v2 \
+  --client-origin https://community.example \
+  --coord-seed-file ./deploy-out/coord.seed \
+  --vkeys-dir ./deploy-out/vkeys \
+  --bind 127.0.0.1:8788
+
+node scripts/bootstrap-v2.mjs activate --dir ./deploy-out
+
+<span class="c"># needs the pinned gate circuit artifacts (PROXENY_V2_CIRCUITS)</span>
+node scripts/build.mjs \
+  --community ./deploy-out/community.json \
+  --out ./site-out
+cp ./deploy-out/bootstrap.json ./site-out/</code></pre></div>
+<p>On later starts, pass <code>--deployment &lt;id&gt;</code> instead of <code>--genesis-file</code>. Here <code>--origin</code> is the log's origin string, which appears in every checkpoint, and <code>--client-origin</code> is the web origin of the static client, the only origin the Coordinator's cross-origin policy admits.</p>
+
+<h3 id="bootstrap-files">Files produced</h3>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>File</th><th>Contents</th><th>Handling</th></tr></thead>
+<tbody>
+<tr><th><code>coord.seed</code></th><td data-label="Contents">Hex of the 32-byte Ed25519 seed that signs checkpoints, seals, activations, operator commands and reseed requests.</td><td data-label="Handling"><strong>Secret.</strong> Written with mode 0600. The Coordinator refuses to start if the file's mode is not 0400 or 0600. Anyone holding it can sign checkpoints for the community.</td></tr>
+<tr><th><code>admin.phrase</code></th><td data-label="Contents">The founding Admin's 12-word phrase.</td><td data-label="Handling"><strong>Secret.</strong> Written with mode 0600, and only when no <code>--admin-phrase-file</code> was given. It derives the Admin's signing and KEM keys and, as for any member, cannot be reset. <code>activate</code> reads it, so move it offline after activation.</td></tr>
+<tr><th><code>genesis.json</code></th><td data-label="Contents">Deployment ID, log origin, checkpoint public key, Admin set and threshold, witness set, transport mode, recovery root, policy, initial epoch, the founding directory, the initial ban list, and the verifying-key digests.</td><td data-label="Handling">Public. Its hash is what clients bind to.</td></tr>
+<tr><th><code>community.json</code></th><td data-label="Contents">The client's configuration: <code>protocolVersion</code>, Coordinator URL, bootstrap URL, the genesis, the trust anchor, and presentation settings.</td><td data-label="Handling">Public. Served by the static host.</td></tr>
+<tr><th><code>vkeys/</code></th><td data-label="Contents"><code>join_gate_vkey.json</code>, <code>claim_gate_vkey.json</code>, <code>ban_chunk_gate_vkey.json</code>.</td><td data-label="Handling">Public. Read by the Coordinator at start.</td></tr>
+<tr><th><code>bootstrap.json</code></th><td data-label="Contents"><code>{"signed_checkpoint": …}</code>, written by <code>activate</code>.</td><td data-label="Handling">Public. Served by the static host and refreshed by the operator.</td></tr>
+</tbody></table></div>
+<p>The generated genesis uses these defaults: one Admin with <code>threshold_m</code> of 1, no witnesses, <code>Direct</code> transport, no recovery root, moderator caps of 5 bans, 20 hides, 10 mutes and 5 badges per epoch, 18 proof-of-work bits, a <code>recovery_lock_secs</code> of 1,209,600 (14 days, which is also the smallest lock the core applies whatever the policy says), and an epoch lead time between 0 and 604,800 seconds (<code>--lead-min</code>, <code>--lead-max</code>). One of these has a consequence that is easy to miss: while the minimum lead time is 0, the reference client lets a member enroll and claim a persona in the same app open, which removes the timing separation described on the <a href="threat-model.html#risk-timing">Threat model</a> page; set <code>--lead-min</code> above 0 to keep it after the initial epoch. <code>activate</code> sets the first epoch's next-open deadline 30 days ahead unless <code>--next-open-days</code> says otherwise. Adding Admins, raising the threshold and appointing moderators are governance actions taken afterwards; see <a href="governance.html">Governance</a>.</p>
+
+<h3 id="topology">Deployment topology</h3>
+<ul>
+<li><strong>Static host.</strong> Any host that serves files over HTTPS with correct content types. It serves the built client, <code>community.json</code> and <code>bootstrap.json</code>. It needs no server-side code.</li>
+<li><strong>Coordinator.</strong> One process per community, listening on plain HTTP at its bind address. Clients accept only an <code>https</code> Coordinator URL, so a TLS-terminating reverse proxy is required in front of it. The process caps itself at 128 concurrent connections and applies per-community rate limits that are adjustable by command-line flags.</li>
+<li><strong>Separate hosts.</strong> The browser client rejects a configuration whose bootstrap URL shares a host with the Coordinator URL. The generated configuration uses the relative path <code>./bootstrap.json</code>, which the client resolves against the origin of the page it was loaded from before comparing, so a client served from the Coordinator's own host name refuses to start. The build and bootstrap scripts parse the configuration without a page origin and do not make this comparison for the relative path. The check compares host names only, or ports when both addresses are loopback. Put the static host and the Coordinator on different host names, and for the bootstrap checkpoint to be an independent check keep them under different control.</li>
+<li><strong>Storage.</strong> The data directory holds one SQLite database per deployment, <code>&lt;deployment&gt;.db</code>, with its write-ahead log, a <code>.db.lock</code> file that prevents two processes from opening it, and a <code>.hwm</code> sidecar recording the highest checkpoint the Coordinator has signed. The directory is set to mode 0700 and the database to 0600.</li>
+<li><strong>Restores.</strong> A Coordinator restored from a backup could sign a second history from an older state. To prevent that, a start after a whole-directory restore or with a missing sidecar must pass either <code>--restored-from-backup</code>, which freezes appends until the log is reseeded from a witnessed checkpoint, or <code>--witness-floor-size</code> and <code>--witness-floor-root</code>, which state the latest externally witnessed checkpoint. The reseed request, <code>POST /v2/state-log/reseed</code>, is accepted only with an <code>X-Proxeny-Operator-Sig</code> header: an Ed25519 signature, made with the seed the Coordinator was started with, over the operator-control statement for the target checkpoint and the operation <code>["reseed"]</code>. See <a href="api.html#reseed">HTTP API</a>.</li>
+<li><strong>Keeping <code>bootstrap.json</code> fresh.</strong> In a community without witnesses, clients compare their view with this file and reject a Coordinator head that is behind it. Publish a new copy from <code>GET /v2/checkpoint/head</code> periodically, and always after opening an epoch.</li>
+</ul>
+
+<h3 id="witness-options">Witness options</h3>
+<p>A witness set is a list of named Ed25519 keys and a threshold <code>k</code>, held in the genesis and repeated in the <code>anchor</code> object of <code>community.json</code>. The bootstrap script generates <code>threshold_k</code> of 0 with <code>trust_mode</code> set to <code>unwitnessed_static</code>. The client refuses a threshold of 0 without that explicit mode, and refuses a threshold of 1 or more unless the mode is <code>witnessed</code>. A running community changes its witness set by Admin quorum with a governance action. The Coordinator has signed operator commands that freeze and unfreeze appends around such a transition.</p>
+<p>A witness delivers a cosignature by posting a C2SP <code>cosignature/v1</code> signature line for a given tree size to <code>POST /v2/state-log/cosign</code>. The Coordinator verifies it against the witness set in force for that checkpoint and attaches it. <code>GET /v2/checkpoint</code> returns the latest checkpoint that meets the threshold.</p>
+<p class="callout limit"><strong>No witness is included.</strong> The repository contains the cosignature format, its verification, and the Coordinator's ingestion endpoint. It does not contain a witness service. A community that wants <code>k</code> of at least 1 must run or arrange a compatible witness that checks consistency before signing. What the threshold buys is described on the <a href="threat-model.html">Threat model</a> page.</p>
+
+<h3 id="theme-options">Themes and branding</h3>
+<p>Visual identity is kept apart from the audited client code. A theme is a directory containing <code>tokens.css</code>, which sets CSS custom properties and font faces, plus optional local fonts and images. The build accepts a theme through <code>--theme</code> or the <code>theme</code> argument of the Nix builder, and enforces three rules: only stylesheet, font, image and plain-text files, by an allow-list of extensions, so no script, markup or WebAssembly; no <code>@import</code>, escape sequences or external URLs in CSS, so that loading the client never contacts a third party; and no paths that leave the theme directory. Theme files are added to the service worker's pinned shell. The community name, tagline, accent colours, favicon and board categories come from <code>community.json</code>. The token list is in <a href="https://github.com/unmarshal/proxeny/blob/main/docs/THEMING.md">docs/THEMING.md</a>.</p>
+<div class="code-panel"><div class="code-head"><span>Nix build with a theme</span><span>flake output lib.&lt;system&gt;.mkPwa</span></div><pre><code>proxeny.lib.${system}.mkPwa {
+  communityJson = ./community.json;
+  theme         = ./theme;
+  v2Circuits    = ./circuits;   <span class="c"># directory holding the pinned gate artifacts</span>
+}</code></pre></div>
+
+<h3 id="local-stack">Local development stack</h3>
+<p><code>just dev</code> builds the Coordinator and the WebAssembly core, starts a Coordinator on <code>127.0.0.1:8787</code>, bootstraps a community with a development Admin, builds and serves the client on <code>127.0.0.1:8788</code>, and prints the Admin phrase. State persists in <code>.demo-data/v2-dev/</code> between runs; <code>just dev-fresh</code> resets it. It needs the gate circuit artifacts in <code>circuits/build/</code>.</p>
+</section>
+
+<section id="versioning">
+<h2>Versioning and the protocol profile</h2>
+<p>The protocol described on this site is the profile named <code>epoch-derived-v2</code>. The name identifies the profile in documentation. It is not sent on the wire. An implementation recognises the profile by the following markers, all of which the reference implementation checks.</p>
+<div class="tbl-wrap"><table class="tbl">
+<thead><tr><th>Marker</th><th>Value</th><th>Enforcement</th></tr></thead>
+<tbody>
+<tr><th>Configuration version</th><td data-label="Value"><code>"protocolVersion": 2</code> in <code>community.json</code></td><td data-label="Enforcement">The client rejects any other value. Once an origin is bound, the client records the minimum version it has seen and refuses a lower one.</td></tr>
+<tr><th>Route prefix</th><td data-label="Value"><code>/v2/</code> on every Coordinator route</td><td data-label="Enforcement">Other paths return 404.</td></tr>
+<tr><th>Domain-separation tags</th><td data-label="Value">Signed and hashed statements begin with a tag such as <code>proxeny-gov-v2</code> or <code>proxeny-content-v2</code></td><td data-label="Enforcement">A statement under a different tag does not verify. Tags are versioned per statement, so a single statement can be revised without renaming the profile.</td></tr>
+<tr><th>Genesis hash</th><td data-label="Value">SHA-256 of the canonical genesis</td><td data-label="Enforcement">A bound client raises an alarm if the genesis changes.</td></tr>
+<tr><th>Verifier hash</th><td data-label="Value">The pinned SHA-256 of the WebAssembly core</td><td data-label="Enforcement">The service worker and the bundle refuse a binary with any other hash.</td></tr>
+</tbody></table></div>
+<p>There is no version negotiation. A client and a Coordinator either implement the same rules or the client's replay fails. That holds for the log. Content is checked item by item outside the replay, so a client and a Coordinator that disagree about a content page field or an envelope format do not fail: the client discards the items it cannot accept. Any change to a leaf encoding, a signed preimage or a validity rule changes the WebAssembly hash and, if it alters behaviour covered by the vectors, the committed vector files. The Rust crates carry the workspace version 0.1.0 and are not published to a registry. The parity corpus carries its own format version, currently 1.</p>
+<p class="callout limit"><strong>Stability.</strong> The repository makes no compatibility promise between commits. An independent implementation should target a specific commit and its vector files, and record the WebAssembly pin of that commit as the reference it was checked against.</p>
+</section>
+
+<section id="licence">
+<h2>Licence</h2>
+<p>The reference implementation, the circuits, the vectors and the models are published under the <a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache License 2.0</a>. The Semaphore circuit artifacts are fetched from the Semaphore project and are subject to that project's terms.</p>
+</section>
+      <nav class="doc-next" aria-label="Previous and next page"><a href="client.html"><small>Previous</small>Client verification</a></nav>
+    </main>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Overview</a></li><li><a href="#components">Components</a></li><li><a href="#pins">What is pinned</a></li><li><a href="#interop">Interop vectors</a></li><li><a href="#assurance">Tests and assurance layers</a></li><li><a href="#running-a-community">Running a community</a></li><li><a href="#versioning">Versioning and the protocol profile</a></li><li><a href="#licence">Licence</a></li></ul></nav>
+  </div>
+  <footer>
+    <div class="wrap">
+      <span>Proxeny <span class="footer-divider">/</span> protocol profile <code>epoch-derived-v2</code></span>
+      <span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span>
+    </div>
+  </footer>
+</body>
+</html>

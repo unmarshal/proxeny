@@ -1,0 +1,523 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Admin quorum, AuthorityGov actions, policy, witness and checkpoint key changes, moderators, moderation actions and bans in Proxeny.">
+  <meta name="color-scheme" content="dark light">
+  <title>Governance and moderation — Proxeny protocol</title>
+  <link rel="canonical" href="https://proxeny.net/governance.html">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Proxeny">
+  <meta property="og:title" content="Governance and moderation — Proxeny protocol">
+  <meta property="og:description" content="Admin quorum, AuthorityGov actions, policy, witness and checkpoint key changes, moderators, moderation actions and bans in Proxeny.">
+  <meta property="og:url" content="https://proxeny.net/governance.html">
+  <meta name="twitter:card" content="summary">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="./" aria-label="Proxeny home">
+        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
+        Proxeny
+      </a>
+      <nav aria-label="Primary"><a href="./">Overview</a><a href="concepts.html" aria-current="page">Documentation</a><a href="threat-model.html">Threat model</a><a href="implementations.html">Implementations</a></nav>
+      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap doc-layout">
+    <nav class="doc-side" aria-label="Documentation"><h2>Start here</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="threat-model.html">Threat model</a></li></ul><h2>Protocol</h2><ul><li><a href="state-log.html">State log</a></li><li><a href="cryptography.html">Cryptography</a></li><li><a href="circuits.html">Zero-knowledge circuits</a></li><li><a href="membership.html">Membership and terms</a></li><li><a href="content.html">Boards and polls</a></li><li><a href="messaging.html">Private messages and contact exchange</a></li><li><a href="governance.html" aria-current="page">Governance and moderation</a></li></ul><h2>Interfaces</h2><ul><li><a href="api.html">HTTP API</a></li><li><a href="client.html">Client verification</a></li><li><a href="implementations.html">Implementations and conformance</a></li></ul></nav>
+    <main id="main" class="doc">
+      <header class="doc-head">
+        <p class="eyebrow">Protocol / epoch-derived-v2</p>
+        <h1>Governance and moderation</h1>
+        <p class="lede">How authority over a community is held and exercised: the admin set and its quorum, the governance and moderation leaves in the state log, policy, moderators and bans. It closes with what a malicious coordinator, a single admin and a rogue moderator can and cannot do.</p>
+      </header>
+<section id="overview">
+<h2>Authority model</h2>
+<p>Proxeny separates the party that stores and orders data from the parties that hold authority over a community. The <strong>coordinator</strong> is the server that appends entries to the <strong>state log</strong> (an append-only Merkle log of fixed-layout leaves, described in <a href="state-log.html">State log</a>) and signs checkpoints over it. It holds no authority key for membership, policy or moderation. Every such change is a log leaf that carries, or points to, signatures from keys the coordinator does not hold, and every client re-verifies those signatures when it replays the log.</p>
+<p>The same deterministic state machine (the <strong>reducer</strong>, <code>V2ProtocolState::apply</code> in the core crate) runs in the coordinator before it appends a leaf and in each client when it replays the log. A rule described on this page as enforced by the reducer is therefore enforced twice: a correct coordinator refuses the leaf, and a correct client refuses a log that contains it. The exception is any rule that compares a value with the current time. Those are applied only by the coordinator when it appends a leaf; a client replaying history has no trusted clock for past leaves and skips them. Each such rule is marked below.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Role</th><th>Key material</th><th>What it authorises</th></tr></thead><tbody>
+<tr><th>Admin quorum</th><td data-label="Key material">At least <code>threshold_m</code> of the hybrid signing keys in the current admin set</td><td data-label="What it authorises">Every <code>AuthorityGov</code> action except the recovery path: admin set, moderator roster, policy, epoch opening, ban and member revocation, transport, witnesses, recovery root, checkpoint key.</td></tr>
+<tr><th>Single admin</th><td data-label="Key material">One hybrid signing key from the admin set</td><td data-label="What it authorises">Moderation actions without rate caps, admission certificates and invites, handoff wraps, admin key-wrap batches, cancelling a pending recovery.</td></tr>
+<tr><th>Moderator</th><td data-label="Key material">A hybrid moderator key bound to a persona by <code>ModAccept</code> and listed in the roster</td><td data-label="What it authorises">Moderation actions within per-epoch caps set by policy.</td></tr>
+<tr><th>Recovery root</th><td data-label="Key material">An optional hybrid key, normally kept offline</td><td data-label="What it authorises">Proposing a replacement admin set, subject to a time lock and a single-admin veto.</td></tr>
+<tr><th>Coordinator operator</th><td data-label="Key material">The Ed25519 checkpoint key</td><td data-label="What it authorises">Signing checkpoints, <code>EpochActivate</code>, <code>EnrollmentSeal</code>, <code>PollSeal</code> and <code>GatewayConfig</code> leaves, and operator control requests. No governance or moderation authority.</td></tr>
+</tbody></table></div>
+<p>An <strong>epoch</strong> (shown to users as a term) is a numbered period with its own board key, enrollment tree and personas. A <strong>persona</strong> is a per-epoch Ed25519 identity that a member claims with a zero-knowledge proof; slot 0 is the primary persona and slot 1 the secondary. These terms are defined in <a href="concepts.html">Concepts</a>.</p>
+</section>
+
+<section id="admin-set">
+<h2>Admin set and quorum</h2>
+<p>The admin set is an ordered list of members and a threshold. Order matters: signatures refer to admins by their zero-based position in the list, so a client can verify a certificate without any out-of-band key directory. The set is fixed at genesis and replaced only by a <code>SetAdminSet</code> action or a completed recovery.</p>
+<div class="code-panel"><div class="code-head"><span>AdminSetConfig</span><span>canonical JSON</span></div><pre><code>{
+  <span class="s">"members"</span>: [
+    {
+      <span class="s">"signing"</span>: {
+        <span class="s">"ed25519"</span>: <span class="s">"&lt;64 hex&gt;"</span>,          <span class="c">// 32-byte Ed25519 public key</span>
+        <span class="s">"mldsa65"</span>: <span class="s">"&lt;hex&gt;"</span>              <span class="c">// ML-DSA-65 public key</span>
+      },
+      <span class="s">"admin_kem_pub"</span>: <span class="s">"&lt;1624 base64 chars&gt;"</span> <span class="c">// 1216-byte X-Wing encapsulation key</span>
+    }
+  ],
+  <span class="s">"threshold_m"</span>: <span class="s">"2"</span>,                    <span class="c">// decimal string, u16</span>
+  <span class="s">"admin_notes_key_version"</span>: <span class="s">"1"</span>,        <span class="c">// decimal string, u64, never zero</span>
+  <span class="s">"admin_notes_key_hash"</span>: <span class="s">"&lt;64 hex&gt;"</span>
+}</code></pre></div>
+<p>Decoding rejects an empty set, more than 65,535 members, a zero threshold, a threshold larger than the set, a zero notes-key version, and any repeated Ed25519 key, ML-DSA key or KEM key across members.</p>
+<p>A set installed at genesis, by <code>SetAdminSet</code> or by <code>RecoveryPropose</code> MUST also satisfy a strict majority: <code>threshold_m &gt; floor(N / 2)</code>, otherwise the reducer rejects it with <code>New admin set requires strict majority</code>. A strict majority guarantees that any two valid certificates over conflicting actions share at least one signer.</p>
+
+<h3 id="hybrid-signatures">Hybrid signatures</h3>
+<p>Admin, moderator and recovery-root signatures are hybrid: one Ed25519 signature and one ML-DSA-65 signature over the same message. Both MUST verify. The purpose is that forging authority requires breaking both a classical and a post-quantum scheme.</p>
+<p class="callout limit"><strong>Limit.</strong> Two admin-side signatures are Ed25519 only. An admission certificate is checked against the Ed25519 key of an admin in the current set, with no ML-DSA-65 half, so the admission of new directory entries rests on the classical scheme alone. The ban certificate inside <code>BanHandleTag</code> is also Ed25519 only, but it always travels with a hybrid moderation signature over the same payload.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Component</th><th>Wire form</th><th>Verification</th><th>Class</th></tr></thead><tbody>
+<tr><th><code>ed25519</code></th><td data-label="Wire form">128 hex characters</td><td data-label="Verification">Strict verification. The public key and the signature's <code>R</code> point must be canonically encoded and must not be small-order points. Failure reports <code>Invalid Ed25519 signature</code>.</td><td data-label="Class"><span class="status status-classical">classical</span></td></tr>
+<tr><th><code>mldsa65</code></th><td data-label="Wire form">Lowercase hex of the full signature</td><td data-label="Verification">ML-DSA-65 with an empty context string. Failure reports <code>Invalid ML-DSA-65 signature</code>.</td><td data-label="Class"><span class="status status-pq">post-quantum</span></td></tr>
+</tbody></table></div>
+<p>The message is always the canonical JSON encoding of a <em>signing value</em>: a JSON array whose first element is a domain-separation tag. Canonical JSON here means object keys sorted by UTF-8 byte order, no insignificant whitespace, integers carried as decimal strings and fixed-size byte fields as lowercase hex.</p>
+
+<h3 id="quorum-certificate">Quorum certificate</h3>
+<p>A quorum certificate is a list of indexed hybrid signatures over one signing value. It is detached: it is not part of the payload whose digest it signs.</p>
+<div class="code-panel"><div class="code-head"><span>AdminQuorumCert</span><span>canonical JSON</span></div><pre><code>{
+  <span class="s">"signatures"</span>: [
+    {
+      <span class="s">"signer_index"</span>: <span class="s">"0"</span>,   <span class="c">// decimal string; position in admin_set.members</span>
+      <span class="s">"signature"</span>: { <span class="s">"ed25519"</span>: <span class="s">"&lt;128 hex&gt;"</span>, <span class="s">"mldsa65"</span>: <span class="s">"&lt;hex&gt;"</span> }
+    }
+  ]
+}</code></pre></div>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Rule</th><th>Error when violated</th></tr></thead><tbody>
+<tr><th>At least <code>threshold_m</code> signatures are present</th><td data-label="Error when violated"><code>Insufficient admin signatures</code></td></tr>
+<tr><th>No more signatures than admins</th><td data-label="Error when violated"><code>Too many admin signatures</code></td></tr>
+<tr><th>Each <code>signer_index</code> appears once</th><td data-label="Error when violated"><code>Duplicate admin signer</code></td></tr>
+<tr><th>Each <code>signer_index</code> is inside the set</th><td data-label="Error when violated"><code>Unknown admin signer</code></td></tr>
+<tr><th>Every listed signature verifies, both halves</th><td data-label="Error when violated"><code>Invalid Ed25519 signature</code> or <code>Invalid ML-DSA-65 signature</code></td></tr>
+</tbody></table></div>
+<p>One invalid signature fails the whole certificate, even when enough valid signatures remain. A submitter should include only signatures it has checked.</p>
+</section>
+
+<section id="authority-gov">
+<h2>AuthorityGov leaves</h2>
+<p>Every governance action is one <code>AuthorityGov</code> leaf in the state log plus a content-addressed companion blob. The leaf is small and fixed in layout; the blob holds the action. A leaf carries <code>auth_seq</code>, <code>kind</code>, <code>payload_digest</code> and a 16-byte <code>nonce</code> after its common header. The byte layout is given in <a href="state-log.html">State log</a>.</p>
+<div class="code-panel"><div class="code-head"><span>AuthorityGovRecord</span><span>companion blob; SHA-256 of its canonical bytes is payload_digest</span></div><pre><code>{
+  <span class="s">"nonce"</span>: <span class="s">"&lt;32 hex&gt;"</span>,              <span class="c">// 16 bytes, equal to the leaf nonce</span>
+  <span class="s">"expected_auth_seq"</span>: <span class="s">"7"</span>,          <span class="c">// decimal; sequence the signers saw</span>
+  <span class="s">"payload"</span>: { <span class="s">"kind"</span>: <span class="s">"SetPolicy"</span>, ... }  <span class="c">// one AuthorityGovPayload variant</span>
+}</code></pre></div>
+
+<h3 id="auth-seq">Authority sequence and replay protection</h3>
+<p><code>auth_seq</code> is a counter in replayed state that starts at 0 and identifies the current authority configuration. Its purpose is to make every admin signature single-use: a signature names the sequence value it was made against, so it cannot be replayed after any other governance action has landed, and two actions signed against the same value cannot both be applied.</p>
+<ul>
+<li>The record's <code>expected_auth_seq</code> MUST equal the current value, otherwise <code>Stale governance action</code>.</li>
+<li>For every kind except <code>RecoveryPropose</code> and <code>RecoveryCancel</code>, the leaf's <code>auth_seq</code> MUST be the current value plus one, and applying the leaf advances the counter. For those two kinds the leaf carries the current value and the counter does not move. A mismatch is <code>Invalid authority sequence</code>.</li>
+<li>The record's <code>nonce</code> MUST equal the leaf's nonce (<code>Governance nonce mismatch</code>) and MUST NOT have appeared in any earlier governance leaf (<code>Repeated governance nonce</code>). The nonce is inside the signed digest, so a coordinator cannot attach a fresh nonce to a recovery action that does not advance the counter.</li>
+<li>The leaf's <code>kind</code> MUST match the payload variant (<code>Governance kind mismatch</code>), and the SHA-256 of the record's canonical bytes MUST equal <code>payload_digest</code> (<code>Governance payload digest mismatch</code>).</li>
+</ul>
+
+<h3 id="gov-signing-value">Signing value</h3>
+<div class="code-panel"><div class="code-head"><span>Governance signing value</span><span>canonical JSON array</span></div><pre><code>[
+  <span class="s">"proxeny-gov-v2"</span>,
+  deployment_id,             <span class="c">// string</span>
+  kind,                      <span class="c">// decimal string of the kind code, e.g. "2"</span>
+  auth_seq,                  <span class="c">// decimal string; value carried by the leaf</span>
+  expected_auth_seq,         <span class="c">// decimal string; value before the leaf</span>
+  payload_digest             <span class="c">// 64 hex; SHA-256 of the canonical AuthorityGovRecord</span>
+]</code></pre></div>
+<p>Three kinds are additionally bound to the exact log position at which they land, so that signers approve one specific log prefix. <code>OpenEpoch.admission_cutoff_seq</code> MUST equal the leaf's own <code>log_seq</code> (<code>Admission cutoff does not match opening leaf</code>). <code>SetWitnesses.freeze_tree_size</code> and <code>SetCheckpointKey.audited_prefix_size</code> MUST equal the leaf's <code>log_seq</code> (<code>Governance prefix size mismatch</code>). If any other leaf is appended between signing and submission, the signatures no longer apply and the admins sign again.</p>
+
+<h3 id="gov-authorization">Authorization forms</h3>
+<p>The authorization travels beside the leaf as detached evidence: a JSON array whose first element is a tag. The coordinator stores it with the leaf and serves it from the evidence route described in <a href="api.html">HTTP API</a>. A payload paired with the wrong form is rejected with <code>Incorrect governance authorization</code>; an undecodable form with <code>Invalid governance authorization</code>.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Form</th><th>Layout</th><th>Accepted for</th></tr></thead><tbody>
+<tr><th>Quorum</th><td data-label="Layout"><code>["quorum", cert]</code></td><td data-label="Accepted for">All kinds except <code>OpenEpoch</code> and the three recovery kinds.</td></tr>
+<tr><th>Open</th><td data-label="Layout"><code>["open", cert, type_heads, r_base_root, next_open_deadline_secs, mode]</code></td><td data-label="Accepted for"><code>OpenEpoch</code> only. The trailing four fields are the epoch audit note whose digest the payload commits to.</td></tr>
+<tr><th>Migration</th><td data-label="Layout"><code>["migration", cert, origin, origin_cert]</code></td><td data-label="Accepted for"><code>SetCheckpointKey</code> when the log origin changes.</td></tr>
+<tr><th>Recovery root</th><td data-label="Layout"><code>["root"]</code></td><td data-label="Accepted for"><code>RecoveryPropose</code>. The root's signature is inside the payload.</td></tr>
+<tr><th>Cancel</th><td data-label="Layout"><code>["cancel", indexed_sig]</code></td><td data-label="Accepted for"><code>RecoveryCancel</code>. One indexed hybrid signature from any current admin.</td></tr>
+<tr><th>Execute</th><td data-label="Layout"><code>["execute"]</code></td><td data-label="Accepted for"><code>RecoveryExecute</code>. No signature; validity comes from the pending proposal and the elapsed lock.</td></tr>
+</tbody></table></div>
+
+<h3 id="gov-kinds">Action kinds</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Kind</th><th>Code</th><th>Payload fields</th><th>Advances <code>auth_seq</code></th></tr></thead><tbody>
+<tr><th><code>SetAdminSet</code></th><td data-label="Code">0</td><td data-label="Payload fields"><code>new_admin_set</code>, <code>open_epoch_key_wraps</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>SetModeratorRoster</code></th><td data-label="Code">1</td><td data-label="Payload fields"><code>moderators</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>SetPolicy</code></th><td data-label="Code">2</td><td data-label="Payload fields">The eight <a href="#policy">policy fields</a>, inline beside <code>kind</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>OpenEpoch</code></th><td data-label="Code">3</td><td data-label="Payload fields"><code>epoch</code>, <code>opens_at_secs</code>, <code>audit_checkpoint_size</code>, <code>audit_checkpoint_root</code>, <code>audit_note_digest</code>, <code>ban_list_digest</code>, <code>ban_entries</code>, <code>read_token_hash</code>, <code>epoch_key_commit</code>, <code>prev_key_wrap</code>, <code>admin_key_wraps</code>, <code>admission_cutoff_seq</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>RevokeBan</code></th><td data-label="Code">4</td><td data-label="Payload fields"><code>target_ban_id</code>, <code>reason</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>RevokeMember</code></th><td data-label="Code">5</td><td data-label="Payload fields"><code>target_directory_id_hash</code>, <code>effective_epoch</code>, <code>reason</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>UnrevokeMember</code></th><td data-label="Code">6</td><td data-label="Payload fields"><code>target_directory_id_hash</code>, <code>effective_epoch</code>, <code>reason</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>SetTransport</code></th><td data-label="Code">7</td><td data-label="Payload fields"><code>mode</code>, <code>ohttp_relay_url</code>, <code>ohttp_gateway_key_digest</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>SetWitnesses</code></th><td data-label="Code">8</td><td data-label="Payload fields"><code>new_witnesses</code>, <code>freeze_tree_size</code>, <code>prev_checkpoint_root</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>SetRecoveryRoot</code></th><td data-label="Code">9</td><td data-label="Payload fields"><code>recovery_root_pk</code> (hybrid key or <code>null</code>)</td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>SetCheckpointKey</code></th><td data-label="Code">10</td><td data-label="Payload fields"><code>new_coord_checkpoint_pk</code>, <code>audited_prefix_size</code>, <code>audited_prefix_root</code>, <code>migration_reason</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+<tr><th><code>RecoveryPropose</code></th><td data-label="Code">11</td><td data-label="Payload fields"><code>proposed_admin_set</code>, <code>proposed_at_secs</code>, <code>recovery_sig</code></td><td data-label="Advances auth_seq">No</td></tr>
+<tr><th><code>RecoveryCancel</code></th><td data-label="Code">12</td><td data-label="Payload fields"><code>proposal_digest</code>, <code>reason</code></td><td data-label="Advances auth_seq">No</td></tr>
+<tr><th><code>RecoveryExecute</code></th><td data-label="Code">13</td><td data-label="Payload fields"><code>proposal_digest</code>, <code>executed_at_secs</code>, <code>checkpoints</code></td><td data-label="Advances auth_seq">Yes</td></tr>
+</tbody></table></div>
+<p>The payload is a JSON object tagged by <code>kind</code> with the variant name, and unknown fields are rejected. Optional fields (<code>ohttp_relay_url</code>, <code>ohttp_gateway_key_digest</code>, <code>recovery_root_pk</code>, <code>checkpoints</code>, <code>prev_key_wrap</code>) MUST be present and set to <code>null</code> when absent. <code>reason</code> and <code>migration_reason</code> are non-blank UTF-8 strings of at most 1,024 bytes; a string made only of whitespace, control characters or invisible formatting characters is rejected as <code>Blank bounded text</code>.</p>
+
+<h3 id="atomic-transitions">Atomic transitions</h3>
+<p>A leaf either applies completely or leaves state untouched. The coordinator decodes the record, runs the reducer on a copy of its state, stores the blob and the leaf, and signs a new checkpoint inside one database transaction; any rejection rolls all of it back. On the client side a rejected leaf stops replay. There is no intermediate state in which, for example, a new admin set is active but the key wraps it requires are missing.</p>
+</section>
+
+<section id="gov-actions">
+<h2>Governance actions in detail</h2>
+
+<h3 id="set-admin-set">SetAdminSet</h3>
+<p>Replaces the whole admin set. The payload carries the absolute new set, not a difference. The certificate is checked against the <em>current</em> set.</p>
+<ul>
+<li>The new set MUST have a strict-majority threshold.</li>
+<li>The admin notes key is a symmetric key shared by admins, committed by <code>admin_notes_key_hash</code>. If the hash is unchanged, the version MUST be unchanged and the set of members, compared by signing keys and KEM key, MUST be identical (<code>Admin notes key version changed without rotation</code>, <code>Admin membership change requires notes key rotation</code>); only the threshold and the order of members may differ. If the hash changes, the version MUST be exactly one higher (<code>Invalid admin notes key rotation version</code>). This forces a key rotation whenever an admin is added, removed or re-keyed, so a removed admin cannot read notes written afterwards.</li>
+<li><code>open_epoch_key_wraps</code> is a list of <code>{ epoch, wrap }</code> entries, where <code>wrap</code> is an admin key wrap (<code>member_index</code>, <code>xwing_ct</code>, <code>aead_nonce</code>, <code>wrapped_board_key</code>). It MUST contain exactly one entry for each pair of (epoch that is not superseded and is not older than the live epoch, member position in the new set whose entry is new or changed). A missing entry is <code>Missing open epoch key wrap</code>, a surplus one <code>Unexpected open epoch key wrap</code>, a repeat <code>Duplicate open epoch key wrap</code>. This gives a newly added admin the board key of every epoch still in use in the same step that grants the authority.</li>
+</ul>
+<p>The reducer checks that the wraps are present, not that they decrypt. The recipient verifies an unwrapped key against the epoch's <code>epoch_key_commit</code> and <code>read_token_hash</code>.</p>
+<p class="callout limit"><strong>Limit.</strong> Removing an admin removes signing authority only. The person keeps their ordinary membership and any board keys they already hold until they are banned or revoked.</p>
+
+<h3 id="set-moderator-roster">SetModeratorRoster</h3>
+<p>Replaces the whole active moderator roster. <code>moderators</code> is a list of moderator Ed25519 signing keys; duplicates are rejected with <code>Duplicate moderator key</code>. Each key MUST already be bound to a persona by an accepted <code>ModAccept</code> leaf (<code>Missing moderator acceptance</code>), and that persona MUST NOT be the target of an unrevoked ban (<code>Banned moderator</code>). An empty list removes all moderators. See <a href="#moderators">Moderators</a>.</p>
+
+<h3 id="set-policy">SetPolicy</h3>
+<p>Replaces the whole policy. All eight fields are required; see <a href="#policy">Policy</a> for their meaning and validity rules.</p>
+
+<h3 id="open-epoch">OpenEpoch</h3>
+<p>Opens the next epoch: commits to its board key, wraps that key to every admin, freezes the ban list that enrollment proofs must satisfy, and records an audit checkpoint that the co-signing admins attest to. The full procedure belongs to <a href="state-log.html">State log</a> and <a href="membership.html">Membership</a>; the rules the reducer enforces are:</p>
+<ul>
+<li><code>epoch</code> MUST be one higher than the highest epoch ever opened, or the genesis <code>initial_epoch</code> (default 1) for the first (<code>Nonsequential OpenEpoch</code>).</li>
+<li><code>admin_key_wraps</code> MUST contain one wrap per current admin, in member order, with <code>member_index</code> equal to its position (<code>Missing admin key wraps</code>, <code>Invalid admin key wrap order</code>, <code>Missing or extra admin key wraps</code>).</li>
+<li><code>ban_entries</code> MUST equal the reducer's current global ban list, entry for entry (<code>Frozen bans do not match log</code>), and <code>ban_list_digest</code> MUST be its digest (<code>Frozen ban digest mismatch</code>).</li>
+<li><code>audit_checkpoint_size</code> MUST be larger than the previous epoch's audit size and no larger than the leaf's position; <code>audit_checkpoint_root</code> MUST be the Merkle root of that prefix; the audit note in the authorization MUST hash to <code>audit_note_digest</code> and its per-class heads MUST match the log at that size.</li>
+<li>The note's <code>r_base_root</code> MUST equal the root of the admission tree built from the directory minus members revoked for this epoch (<code>Admission base root mismatch</code>).</li>
+<li><code>prev_key_wrap</code> MUST be present exactly when an earlier epoch exists.</li>
+<li>When the coordinator appends the leaf, <code>opens_at_secs</code> minus the current time MUST be at least <code>open_epoch_lead_secs_min</code> unless the note's mode is <code>emergency</code>, and at most <code>open_epoch_lead_secs_max</code> (<code>Past epoch opening</code>, <code>Insufficient epoch lead</code>, <code>Excessive epoch lead</code>). The note's <code>next_open_deadline_secs</code> MUST NOT precede <code>opens_at_secs</code>.</li>
+<li>If the highest existing epoch is opened but not yet activated, the new epoch supersedes it and MUST NOT open later than it (<code>Superseding epoch opens too late</code>).</li>
+</ul>
+<p>The lead-time checks use the coordinator's clock at append time. A client replaying history cannot re-check them and does not. The audit checks are compromise alarms, not ordinary rejections: a non-increasing audit size, a wrong prefix root or wrong per-class heads stop a client's replay with an alarm.</p>
+
+<h3 id="revoke-member">RevokeMember and UnrevokeMember</h3>
+<p>These remove or restore a member by directory identifier. A <strong>directory identifier</strong> is the Poseidon hash of the deployment and the member's root secret; it is the leaf a member proves knowledge of when enrolling. A revoked identifier is left out of the admission tree of every epoch from <code>effective_epoch</code> onward, so the member cannot produce an enrollment proof for those epochs.</p>
+<p><code>effective_epoch</code> MUST be later than every epoch already opened, and at least two epochs after the live epoch when one exists (<code>Membership change precedes admission cutoff</code>). A revocation therefore never removes a member from the admission tree of an epoch that is already open, including during its lead window. Later <code>Admission</code> leaves still extend the trees of the current and already-opened epochs. Each identifier has a schedule keyed by epoch; the latest entry at or before a given epoch decides. An <code>Admission</code> leaf for an identifier that is revoked for the current epoch (the live epoch, or the latest opened epoch when none is live) is rejected with <code>Admission revoked</code>.</p>
+<p>The reducer does not check that the identifier is present in the directory.</p>
+
+<h3 id="revoke-ban">RevokeBan</h3>
+<p>Lifts one ban. <code>target_ban_id</code> is the zero-based position of the entry in the global ban list. See <a href="#unban">Revocation</a>.</p>
+
+<h3 id="set-transport">SetTransport</h3>
+<p>Records the transport that clients are required to use. <code>mode</code> is one of <code>"Direct"</code>, <code>"Tor"</code> or <code>"Ohttp"</code>.</p>
+<ul>
+<li>For <code>Direct</code> and <code>Tor</code>, both <code>ohttp_relay_url</code> and <code>ohttp_gateway_key_digest</code> MUST be <code>null</code>.</li>
+<li>For <code>Ohttp</code>, <code>ohttp_relay_url</code> MUST be an <code>https://</code> URL with a DNS host name, an optional port and an optional path without <code>.</code> or <code>..</code> segments, and <code>ohttp_gateway_key_digest</code> MUST be present.</li>
+</ul>
+<p class="callout limit"><strong>Limit.</strong> The reducer accepts all three modes, but the reference coordinator rejects a <code>SetTransport</code> that selects <code>Ohttp</code> with HTTP 501 <code>OHTTP gateway not enabled</code>, and refuses to create or open a deployment whose replayed transport mode is <code>Ohttp</code>. <code>Tor</code> is a recorded policy value with no coordinator-side behaviour. The reference client implements only direct HTTP and reports a transport mismatch, instead of connecting directly, when the log requires another mode.</p>
+
+<h3 id="set-witnesses">SetWitnesses</h3>
+<p>Replaces the witness set. A <strong>witness</strong> is an independent party that cosigns checkpoints so that the coordinator cannot show different logs to different clients without detection. The payload carries the new set, the log size at which the change lands and the root of that prefix.</p>
+<div class="code-panel"><div class="code-head"><span>WitnessSetPayload</span><span>value of new_witnesses</span></div><pre><code>{
+  <span class="s">"witnesses"</span>: [ { <span class="s">"name"</span>: <span class="s">"witness.example"</span>, <span class="s">"pub_key"</span>: <span class="s">"&lt;64 hex&gt;"</span> } ],
+  <span class="s">"threshold_k"</span>: <span class="s">"1"</span>     <span class="c">// decimal string, u8; cosignatures a client requires</span>
+}</code></pre></div>
+<ul>
+<li>A witness set holds at most 64 witnesses; the reducer rejects a larger one with <code>Too many witnesses</code>. A signed checkpoint note carries at most 65 signature lines, the coordinator's and 64 cosignatures, so every permitted set can be cosigned in full. <code>threshold_k</code> MUST NOT exceed the number of witnesses (<code>Unreachable witness threshold</code>). A threshold of 0 with an empty list means no witnessing.</li>
+<li>Names MUST be non-empty and free of whitespace, control characters and <code>+</code>; names and keys MUST each be unique.</li>
+<li><code>freeze_tree_size</code> MUST equal the leaf's own position, and <code>prev_checkpoint_root</code> MUST equal the Merkle root of the log at that size. A wrong root raises an <code>AuditCheckpointMismatch</code> alarm, not an ordinary rejection.</li>
+</ul>
+<p>Because the signed payload names an exact log position, the reference coordinator offers a freeze to hold the log still while admins sign:</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Freeze</h3><p>The operator sends a signed freeze request. The coordinator signs a checkpoint over any unsigned leaves, records the frozen tree size and enters the <code>witness_transition</code> state. Reads and witness cosignature uploads continue; every other write returns HTTP 503.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Cosign the frozen head</h3><p>The outgoing witnesses cosign the frozen checkpoint, so that the last checkpoint under the old set is fully witnessed.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Sign and submit</h3><p>Admins sign <code>SetWitnesses</code> with <code>freeze_tree_size</code> equal to the frozen size and submit it. The coordinator checks that the head has not moved since the freeze (<code>Expected unchanged witness transition head</code>), leaves the frozen state, appends the leaf and signs a checkpoint, which is recorded against the new witness set.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Or abandon</h3><p>The operator can send a signed unfreeze request to return to normal operation without a change.</p></div></li>
+</ol>
+<p>The freeze is an operational aid. The coordinator also accepts a <code>SetWitnesses</code> leaf while not frozen, provided the position and root in the payload are exact.</p>
+
+<h3 id="set-recovery-root">SetRecoveryRoot</h3>
+<p>Sets, replaces or clears (<code>null</code>) the recovery root key. Applying it discards any pending recovery proposal.</p>
+
+<h3 id="set-checkpoint-key">SetCheckpointKey</h3>
+<p>Replaces the coordinator's checkpoint key, and optionally the log origin. The leaf is authorised by the admin quorum alone and carries no signature by the old checkpoint key, so a community can move away from a lost, compromised or uncooperative coordinator, provided someone holds the log and its companion blobs up to the transition point. Clients verify the change from the quorum certificate.</p>
+<ul>
+<li><code>audited_prefix_size</code> MUST equal the leaf's position and <code>audited_prefix_root</code> MUST equal the Merkle root of that prefix (mismatch raises <code>AuditCheckpointMismatch</code>). The admins are attesting to the exact history that the new key inherits.</li>
+<li>With <code>["quorum", cert]</code> the origin is unchanged and the key MUST differ from the current one.</li>
+<li>With <code>["migration", cert, origin, origin_cert]</code> the origin changes as well. The payload has no origin field, so a second certificate, <code>origin_cert</code>, MUST be a valid quorum certificate over <code>["proxeny-checkpoint-origin-v2", governance_signing_value, origin]</code>. The new origin MUST be a valid checkpoint origin line. At least one of key and origin MUST change (<code>Unchanged checkpoint identity</code>).</li>
+<li>The reducer records the previous origin and key at the transition position so that older checkpoints remain verifiable.</li>
+</ul>
+<p>The reference coordinator handles the leaf in one of two ways. If the operator supplied a staged replacement seed at start-up (<code>--staged-coord-seed-file</code>), the coordinator switches to it in the same transaction and signs the next checkpoint with the new key. Otherwise the coordinator appends the leaf and enters the <code>backup_restore</code> frozen state: it cannot sign under the new key, and it retains the authorised leaf in its database. A replacement coordinator started in import mode replays the log up to a checkpoint of the old origin that meets the witness threshold, requires the next leaf to be this <code>SetCheckpointKey</code> leaf, requires that it changes the origin, and then signs its first checkpoint under the new key. See <a href="api.html#reseed">Reseed</a>.</p>
+
+<h3 id="recovery">Recovery path</h3>
+<p>The recovery path restores governance when the admin quorum is lost. It lets a pre-registered recovery root install a new admin set, but only after a public waiting period during which any one current admin can veto.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Propose</h3><p><code>RecoveryPropose</code> carries the absolute replacement set, <code>proposed_at_secs</code> and <code>recovery_sig</code>, a hybrid signature by the recovery root over <code>["proxeny-recovery-propose-v2", deployment_id, auth_seq, nonce, sha256(canonical(proposed_admin_set)), proposed_at_secs]</code>. A recovery root MUST be configured, no proposal may already be pending, the proposed set MUST differ from the active one and have a strict-majority threshold. At append time <code>proposed_at_secs</code> MUST NOT be in the future or more than 300 seconds old.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Wait</h3><p>The lock length is fixed when the proposal lands: <code>max(policy.recovery_lock_secs, 1209600)</code> seconds, so never less than 14 days. The reference bootstrap tool writes a policy with <code>recovery_lock_secs</code> of 1,209,600.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Cancel</h3><p><code>RecoveryCancel</code> names the proposal by <code>proposal_digest</code>, the SHA-256 of the canonical proposal record, and is authorised by one indexed hybrid signature from any current admin over the governance signing value. It clears the pending proposal.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Execute</h3><p><code>RecoveryExecute</code> names the same digest and carries no signature. With a witness threshold of 0, <code>checkpoints</code> is <code>null</code> and elapsed time is <code>executed_at_secs - proposed_at_secs</code>, where <code>executed_at_secs</code> MUST NOT be in the future at append time. With a threshold of 1 or more, <code>checkpoints</code> holds two witnessed checkpoint notes, <code>covering_proposal</code> (tree size greater than the proposal's position, no greater than the execute leaf's position, and later than the most recent witness-set or checkpoint-key change) and <code>before_execution</code> (tree size equal to the execute leaf's position); both MUST verify under the active coordinator key and witness set at the witness threshold, and elapsed time is the earliest witness timestamp on the second minus the latest on the first. If elapsed time is below the lock the leaf is rejected with <code>Recovery time lock has not elapsed</code>. On success the proposed set becomes the admin set, subject to the same notes-key rotation rule as <code>SetAdminSet</code>.</p></div></li>
+</ol>
+<p class="callout limit"><strong>Limit.</strong> With no witnesses, the lock is measured between two timestamps in the payloads, which only the coordinator checks against its own clock at append time; a client replaying the log cannot verify them. A recovery root colluding with the coordinator can therefore bypass the lock when the witness threshold is 0. A single admin can veto recovery indefinitely. A completed recovery installs the new admin set without key wraps, so new admins obtain board keys of epochs already open by other means. These are properties of the design.</p>
+</section>
+
+<section id="policy">
+<h2>Community policy</h2>
+<p>Policy is a set of eight numeric fields held in replayed state. It is set at genesis and replaced as a whole by <code>SetPolicy</code>. All values are decimal strings on the wire.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Field</th><th>Type</th><th>Controls</th></tr></thead><tbody>
+<tr><th><code>mod_ban_cap</code></th><td data-label="Type">u32</td><td data-label="Controls">Maximum <code>BanHandleTag</code> actions one moderator key may issue per epoch.</td></tr>
+<tr><th><code>mod_hide_cap</code></th><td data-label="Type">u32</td><td data-label="Controls">Maximum <code>HideObject</code> plus <code>UnhideObject</code> actions per moderator key per epoch.</td></tr>
+<tr><th><code>mod_mute_cap</code></th><td data-label="Type">u32</td><td data-label="Controls">Maximum <code>MutePersona</code> plus <code>UnmutePersona</code> actions per moderator key per epoch.</td></tr>
+<tr><th><code>mod_badge_cap</code></th><td data-label="Type">u32</td><td data-label="Controls">Maximum <code>SetHandleBadge</code> actions per moderator key per epoch.</td></tr>
+<tr><th><code>pow_bits_default</code></th><td data-label="Type">u8</td><td data-label="Controls">Floor for the proof-of-work difficulty the coordinator requires from callers without a read token. MUST be between 18 and 24.</td></tr>
+<tr><th><code>recovery_lock_secs</code></th><td data-label="Type">u64</td><td data-label="Controls">Requested recovery lock. MUST be non-zero. The effective lock is never below 1,209,600 seconds, which is also the value the reference bootstrap tool writes.</td></tr>
+<tr><th><code>open_epoch_lead_secs_min</code></th><td data-label="Type">u64</td><td data-label="Controls">Minimum notice between appending <code>OpenEpoch</code> and the epoch's opening time, waived in emergency mode. MUST NOT exceed the maximum.</td></tr>
+<tr><th><code>open_epoch_lead_secs_max</code></th><td data-label="Type">u64</td><td data-label="Controls">Maximum notice. MUST be non-zero.</td></tr>
+</tbody></table></div>
+<p>A cap of 0 disables that class of action for moderators. Caps never apply to admins. Counters are kept per pair of moderator Ed25519 key and epoch, and a new epoch starts from zero.</p>
+
+<h3 id="other-settings">Settings that are not in the policy leaf</h3>
+<p>Several things a community configures live elsewhere. An implementer should not look for them in <code>SetPolicy</code>.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Setting</th><th>Where it lives</th><th>Enforced by</th></tr></thead><tbody>
+<tr><th>Transport mode</th><td data-label="Where it lives">Genesis <code>transport_mode</code>, then <code>SetTransport</code> leaves</td><td data-label="Enforced by">Client. The coordinator only refuses <code>Ohttp</code>.</td></tr>
+<tr><th>Witness set and threshold</th><td data-label="Where it lives">Genesis <code>witnesses</code>, then <code>SetWitnesses</code> leaves</td><td data-label="Enforced by">Client checkpoint verification; the coordinator when accepting cosignatures and wrap uploads.</td></tr>
+<tr><th>Posting policy (anonymous posting)</th><td data-label="Where it lives">An encrypted item in the board content feed, signed by one admin</td><td data-label="Enforced by">Clients only: the composer when writing and readers when displaying. The coordinator cannot read the policy and does not apply it.</td></tr>
+<tr><th>Message of the day and member guide</th><td data-label="Where it lives">An encrypted item in the board content feed, signed by one admin; static defaults in the client configuration file</td><td data-label="Enforced by">Client only.</td></tr>
+<tr><th>Links policy</th><td data-label="Where it lives">The <code>links</code> field of the static client configuration file: <code>plain</code> or <code>disallow</code></td><td data-label="Enforced by">Client composer only.</td></tr>
+</tbody></table></div>
+<p>In the reference web client, the posting policy takes one of two values: <code>handle_required</code> (the default) or <code>allow_anonymous</code>, which lets members publish board posts, listings and private replies to listings without attribution to their handle. A settings item is a JSON envelope with <code>v</code> (the number 1), <code>op</code> (<code>set_posting_policy</code> or <code>set_community_copy</code>), <code>fields</code>, <code>updatedAtMs</code>, <code>signerIndex</code> and a hybrid <code>adminSig</code> over <code>["proxeny-settings-sig-v2", deployment_id, epoch, op, object_id, updatedAtMs, signerIndex, fields]</code>. It is encrypted with AES-256-GCM under the epoch's board content key with associated data <code>["proxeny-settings-aead-v2", deployment_id, epoch, object_id]</code>. Readers accept an item only if it decrypts and both signature halves verify against the admin at <code>signerIndex</code> in the replayed admin set, then apply items in order of epoch, <code>updatedAtMs</code> and object identifier. <code>updatedAtMs</code> is inside the admin's signature; the timestamp the coordinator assigns to the item plays no part in the ordering.</p>
+<p>The posting policy is enforced at both ends of the client. The composer offers posting without a handle only under <code>allow_anonymous</code>. The readers check each item they open: under <code>handle_required</code> they discard board posts, listings and private replies to listings that are made without a handle, whichever route delivered them. A reader that is given no policy applies <code>handle_required</code>. Under <code>allow_anonymous</code> a reader applies one further test to the same three kinds of item: when the coordinator returns a <code>submission_route</code> label with the item, the label must be <code>anonymous</code>, and an item labelled otherwise is discarded (<code>anonymous_route_required</code>). An item served without a label, or with a null one, passes the test. The test keeps items that are anonymous in form inside the anonymous route's budget for as long as the coordinator labels every row; it rests on the coordinator's labelling and is not a check on the coordinator. There are two exceptions to the policy. Abuse reports are not subject to the posting policy: the report form offers an anonymous report under either setting, and stewards read it under either, subject to the same route test. And the steward report queue opens the items that reports refer to under <code>allow_anonymous</code> whatever the community's setting, so that a steward can inspect a reported item that other readers discard; the route test still applies there. A post or listing made without a handle is sent through the <a href="api.html#anonymous-content">anonymous content route</a>, which carries a membership proof and no persona claim or persona signature.</p>
+<p class="callout limit"><strong>Limit.</strong> These settings need one admin signature, not a quorum, and they are not log leaves. The coordinator cannot read, forge or reorder them, but it can withhold the items that carry them: a reader that is not served the newest item applies an older policy, or the default. A modified client can ignore them. The coordinator's anonymous content route is open in every community whatever the policy says, because the coordinator cannot read the policy; an item that violates the policy is stored and served, and it is readers that discard it. For an item sent through that route the coordinator does not learn which persona wrote it, and so cannot apply a mute or a current-epoch ban to it (see <a href="#enforcement">enforcement</a>). The content feed is described in <a href="content.html">Content</a>.</p>
+</section>
+
+<section id="moderators">
+<h2>Moderators</h2>
+<p>A moderator is a member who holds a dedicated hybrid signing key that admins have placed on the roster. Becoming a moderator takes two leaves from two different parties, so that neither side can act alone: the member opts in, and the admin quorum appoints.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>ModAccept</h3><p>The member publishes a <code>ModAccept</code> leaf that binds their current primary persona to a moderator key. The leaf carries, in this order, <code>persona_pk_hash</code> (SHA-256 of the persona's Ed25519 public key), <code>mod_signing_pks_digest</code>, <code>persona_sig</code> and <code>mod_sigs_digest</code>. Two companion blobs hold the moderator hybrid public key <code>{ ed25519, mldsa65 }</code> and a hybrid signature made with it. The persona public key travels as detached evidence.</p></div></li>
+<li><span class="step-num">02</span><div><h3>SetModeratorRoster</h3><p>The admin quorum submits a roster that includes the moderator's Ed25519 key. From that leaf on, the key can sign moderation actions.</p></div></li>
+</ol>
+<div class="code-panel"><div class="code-head"><span>ModAccept signing value</span><span>signed by the persona key and by both halves of the moderator key</span></div><pre><code>[
+  <span class="s">"proxeny-mod-accept-v2"</span>,
+  deployment_id,
+  persona_pk_hash,            <span class="c">// 64 hex</span>
+  mod_signing_pks_digest      <span class="c">// 64 hex; SHA-256 of canonical { ed25519, mldsa65 }</span>
+]</code></pre></div>
+<p>The reducer accepts a <code>ModAccept</code> leaf only if all of the following hold:</p>
+<ul>
+<li>The supplied persona key hashes to <code>persona_pk_hash</code> (<code>Moderator persona mismatch</code>), and both blobs match their digests.</li>
+<li>The persona's Ed25519 signature and both halves of the moderator key's signature verify over the value above. This proves possession of all three private keys.</li>
+<li>The persona has a primary (slot 0) claim in the live epoch that is not banned (<code>Moderator lacks live primary claim</code>).</li>
+<li>The persona has not already been bound (<code>Moderator persona already bound</code>), and the moderator Ed25519 key is not bound to another persona (<code>Moderator signing key already bound</code>).</li>
+</ul>
+<p><code>ModAccept</code> alone grants nothing. It does not require admin approval, and any member can publish one.</p>
+
+<h3 id="moderator-validity">When a moderator signature is valid</h3>
+<p>A moderation leaf signed by a moderator key is accepted only if, at the leaf's position:</p>
+<ul>
+<li>the key is on the active roster (<code>Inactive moderator</code>);</li>
+<li>the persona bound to the key has an unbanned primary claim in the live epoch (<code>Missing live moderator claim</code>);</li>
+<li>that persona is not muted (<code>Moderator persona muted</code>);</li>
+<li>the hybrid signature verifies against the bound key.</li>
+</ul>
+<p>The live-claim rule is evaluated against the live epoch. When a new epoch is activated, a moderator's key is not accepted until the bound persona key has a primary claim in that epoch. A member who claims there with the same persona key, as the reference client does by default, keeps the existing binding and roster entry. A member who claims with a different persona key has to publish a new <code>ModAccept</code> for it with a new moderator key and be placed on a new roster. Roster entries whose persona key has no claim in the live epoch remain in state but are inert.</p>
+
+<h3 id="moderator-keys">Moderator keys</h3>
+<p>The reducer treats the moderator key as an opaque hybrid key. The reference client derives it from the seed of the bound persona key with HKDF, using the info values <code>["proxeny-mod-ed25519-v3", deployment_id]</code> and <code>["proxeny-mod-mldsa65-v3", deployment_id]</code> for the two 32-byte seeds. The moderator key therefore follows the persona key. A member who keeps the same persona key across epochs, the reference client's default, keeps the same moderator key. A member who switches to a fresh persona key gets an unrelated moderator key, and the roster does not link it to the earlier one.</p>
+<p class="callout limit"><strong>Limit.</strong> Within one epoch the link between a moderator key and its persona is public: <code>ModAccept</code> states it, and every moderation leaf names the moderator key that signed it. Moderation by a moderator is attributable to that persona by anyone who can read the log.</p>
+
+<h3 id="slots">Persona slots and moderators</h3>
+<p>Only a primary (slot 0) persona can be bound as a moderator. A member's secondary (slot 1) persona in the same epoch is a separate key with a separate claim, and the log does not link the two. This has two consequences that the reducer implements as written:</p>
+<ul>
+<li>Banning or muting the persona that a rostered moderator is bound to requires admin authority (see <a href="#protected-targets">Protected targets</a>).</li>
+<li>Banning a moderator's secondary persona needs only ordinary moderation authority, because nothing identifies it as belonging to a moderator. That ban does not remove the moderator from the roster. It takes effect when the next epoch opens: the member cannot enroll or claim there, so they cannot bind a persona and cannot moderate.</li>
+</ul>
+</section>
+
+<section id="moderation">
+<h2>Moderation actions</h2>
+<p>A moderation action is one <code>Moderation</code> leaf plus a companion blob. The leaf carries <code>epoch</code>, <code>kind</code>, <code>payload_digest</code> and a 16-byte <code>nonce</code> after its header. Moderation leaves do not touch <code>auth_seq</code>.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Kind</th><th>Code</th><th>Payload fields besides <code>kind</code> and <code>epoch</code></th><th>Cap charged to moderators</th></tr></thead><tbody>
+<tr><th><code>BanHandleTag</code></th><td data-label="Code">0</td><td data-label="Payload fields besides kind and epoch"><code>target_claim_log_seq</code>, <code>target_tag</code>, <code>target_persona_pk_hash</code>, <code>ban_cert_sig</code>, <code>reason</code></td><td data-label="Cap charged to moderators"><code>mod_ban_cap</code></td></tr>
+<tr><th><code>HideObject</code></th><td data-label="Code">1</td><td data-label="Payload fields besides kind and epoch"><code>object_kind</code>, <code>object_id</code>, <code>reason</code></td><td data-label="Cap charged to moderators"><code>mod_hide_cap</code></td></tr>
+<tr><th><code>UnhideObject</code></th><td data-label="Code">2</td><td data-label="Payload fields besides kind and epoch"><code>object_kind</code>, <code>object_id</code>, <code>reason</code></td><td data-label="Cap charged to moderators"><code>mod_hide_cap</code></td></tr>
+<tr><th><code>MutePersona</code></th><td data-label="Code">3</td><td data-label="Payload fields besides kind and epoch"><code>target_persona_pk</code>, <code>target_claim_log_seq</code>, <code>reason</code></td><td data-label="Cap charged to moderators"><code>mod_mute_cap</code></td></tr>
+<tr><th><code>UnmutePersona</code></th><td data-label="Code">4</td><td data-label="Payload fields besides kind and epoch"><code>target_persona_pk</code>, <code>target_claim_log_seq</code>, <code>reason</code></td><td data-label="Cap charged to moderators"><code>mod_mute_cap</code></td></tr>
+<tr><th><code>SetHandleBadge</code></th><td data-label="Code">5</td><td data-label="Payload fields besides kind and epoch"><code>target_claim_log_seq</code>, <code>badge_label</code></td><td data-label="Cap charged to moderators"><code>mod_badge_cap</code></td></tr>
+</tbody></table></div>
+<p><code>object_kind</code> is <code>"Post"</code>, <code>"Comment"</code> or <code>"Poll"</code>; items in the responses and mailbox feeds have no object kind and cannot be hidden. <code>object_id</code> is the 32-byte content object identifier in hex. <code>badge_label</code> is either <code>{"Set": "&lt;label&gt;"}</code> with a non-blank label of at most 64 bytes, or <code>"Clear"</code>. <code>reason</code> is a non-blank string of at most 1,024 bytes.</p>
+<p class="callout limit"><strong>Not hidden.</strong> Moderation payloads, including <code>reason</code> and badge labels, are stored as plaintext blobs. The coordinator and anyone able to fetch blobs can read them. They should not contain private information.</p>
+
+<h3 id="moderation-signing">Signing value and authorization</h3>
+<div class="code-panel"><div class="code-head"><span>Moderation signing value</span><span>canonical JSON array</span></div><pre><code>[
+  <span class="s">"proxeny-moderation-v2"</span>,
+  deployment_id,
+  epoch,                  <span class="c">// decimal string</span>
+  kind,                   <span class="c">// decimal string of the kind code</span>
+  role,                   <span class="c">// "admin" or "bound_moderator"</span>
+  payload_digest,         <span class="c">// 64 hex; SHA-256 of the canonical ModerationPayload</span>
+  nonce                   <span class="c">// 32 hex</span>
+]</code></pre></div>
+<p>The role is inside the signed value, so a signature made in one capacity cannot be presented in the other. The authorization is detached evidence in one of three forms:</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Form</th><th>Layout</th><th>Actor, role</th></tr></thead><tbody>
+<tr><th>Moderator</th><td data-label="Layout"><code>["moderator", mod_ed25519_pk, hybrid_sig]</code></td><td data-label="Actor, role">The moderator key; <code>bound_moderator</code>. Subject to caps.</td></tr>
+<tr><th>Admin</th><td data-label="Layout"><code>["admin", indexed_sig]</code></td><td data-label="Actor, role">The admin at <code>signer_index</code>; <code>admin</code>. No caps.</td></tr>
+<tr><th>Quorum</th><td data-label="Layout"><code>["quorum", actor_index, cert]</code></td><td data-label="Actor, role">A quorum certificate; <code>admin</code>. <code>actor_index</code> is a JSON number naming one admin who MUST be among the certificate's signers (<code>Ban actor outside signing quorum</code>). No caps.</td></tr>
+</tbody></table></div>
+
+<h3 id="moderation-rules">Rules common to all actions</h3>
+<ul>
+<li>There MUST be a live epoch (<code>No live epoch</code>), and both the leaf's <code>epoch</code> and the payload's <code>epoch</code> MUST equal it (<code>Moderation epoch mismatch</code>). An action cannot be signed in advance for a future epoch or replayed into a later one.</li>
+<li>The leaf's <code>kind</code> MUST match the payload, and the payload's canonical digest MUST equal <code>payload_digest</code>.</li>
+<li>The nonce MUST NOT have appeared in an earlier moderation leaf (<code>Repeated moderation nonce</code>).</li>
+<li>For a moderator, the relevant counter MUST be below its cap (<code>Moderation cap exceeded</code>). The counter is incremented only if the leaf is accepted. Reversals (unhide, unmute) are charged to the same counter as the action they reverse.</li>
+</ul>
+
+<h3 id="per-action-rules">Rules per action</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Action</th><th>Target rules</th><th>Effect in replayed state</th></tr></thead><tbody>
+<tr><th><code>HideObject</code>, <code>UnhideObject</code></th><td data-label="Target rules">None. The reducer does not know which content objects exist.</td><td data-label="Effect in replayed state">Recorded in the moderation log. An object is hidden if its latest hide or unhide action for the same epoch and kind is a hide.</td></tr>
+<tr><th><code>MutePersona</code>, <code>UnmutePersona</code></th><td data-label="Target rules"><code>target_claim_log_seq</code> MUST name an accepted persona claim (<code>Unknown mute target</code>) whose key equals <code>target_persona_pk</code> (<code>Mute target mismatch</code>).</td><td data-label="Effect in replayed state">A persona is muted if the latest mute or unmute naming its key is a mute.</td></tr>
+<tr><th><code>SetHandleBadge</code></th><td data-label="Target rules"><code>target_claim_log_seq</code> MUST name an accepted persona claim (<code>Unknown badge target</code>).</td><td data-label="Effect in replayed state">Recorded in the moderation log only.</td></tr>
+<tr><th><code>BanHandleTag</code></th><td data-label="Target rules">See <a href="#bans">Bans</a>.</td><td data-label="Effect in replayed state">Appends the target's ban entry to the global ban list.</td></tr>
+</tbody></table></div>
+
+<h3 id="protected-targets">Protected targets</h3>
+<p>If the target of a ban or a mute (or unmute) is the persona bound to a moderator on the active roster, a moderator's signature is not enough. The action MUST carry the quorum form, or the single-admin form when <code>threshold_m</code> is 1; otherwise it is rejected with <code>Bound moderator ban requires quorum</code> or <code>Bound moderator mute requires quorum</code>. This stops one moderator from removing another and stops a single admin from overriding the quorum's choice of moderators. A persona that has only published <code>ModAccept</code>, without being on the roster, gets no such protection.</p>
+<p>Admins have no equivalent protection as members. An admin's persona is an ordinary persona, and the log does not link it to an admin key. Banning it removes the person's membership in later epochs but leaves their admin signing key in the admin set until a <code>SetAdminSet</code> removes it. Until then they keep signing as an admin and keep receiving every new board key, because <code>OpenEpoch</code> wraps it to each admin's KEM key.</p>
+
+<h3 id="enforcement">Where each action is enforced</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Action</th><th>Reducer</th><th>Coordinator</th><th>Client</th></tr></thead><tbody>
+<tr><th>Hide</th><td data-label="Reducer">Authorisation and caps only.</td><td data-label="Coordinator">Labels the item <code>"visibility": "hidden"</code> in content pages. It still serves the ciphertext.</td><td data-label="Client">The reference client derives the hidden state of every post, listing, comment and poll from the <code>HideObject</code> and <code>UnhideObject</code> leaves in its own verified log, taking the latest one for the same epoch, object kind and identifier, and does not read the coordinator's label. The interface then suppresses hidden items.</td></tr>
+<tr><th>Mute</th><td data-label="Reducer">Authorisation, caps, protected targets. A muted moderator's signatures are rejected.</td><td data-label="Coordinator">On writes that name a persona: rejects named content submissions, contact-exchange deposits and accepts from the muted persona with <code>Persona muted by moderation</code>. Not applied to the anonymous content route or to poll votes, which name no persona.</td><td data-label="Client">The reference web client derives the muted set from its own replayed log and discards a muted author's attributed posts, comments, listings, polls, private replies and direct messages, independently of the coordinator's write check. An item that is anonymous in form has no author key to test. The client discards such a post, listing, private reply or abuse report when the coordinator labels it as received through the named route, and accepts it when the label is <code>anonymous</code> or absent.</td></tr>
+<tr><th>Ban, current epoch</th><td data-label="Reducer">Marks the target persona suspended. Removes a banned moderator from the roster. Rejects <code>ModAccept</code> and roster entries for it.</td><td data-label="Coordinator">On writes that name a persona: rejects named content submissions, contact-exchange deposits and accepts from the suspended persona with <code>Inactive author claim</code>. Rejects a key-wrap batch, from an admin or a member, that names a claim of the suspended persona as a recipient, with <code>Wrap recipient is suspended</code>; a wrap stored before the ban is still served. Not applied to the anonymous content route or to poll votes.</td><td data-label="Client">The reference web client recomputes suspension from the replayed ban list and claims, discards a suspended author's attributed content in the same way as a muted author's, and leaves suspended claims out when it chooses peers to wrap the board key to.</td></tr>
+<tr><th>Ban, later epochs</th><td data-label="Reducer">Verifies that every enrollment and claim proof satisfies the epoch's frozen ban list.</td><td data-label="Coordinator">Runs the same verification before queuing an enrollment or appending a claim.</td><td data-label="Client">A banned member's prover cannot produce a valid proof.</td></tr>
+<tr><th>Badge</th><td data-label="Reducer">Authorisation and caps only.</td><td data-label="Coordinator">None.</td><td data-label="Client">None in the reference web client. The action is recorded in the replayed moderation log only.</td></tr>
+</tbody></table></div>
+<p>Mutes have no expiry field. A mute names a persona key and stays in force for that key, in whatever epoch the key is used, until an unmute names the same key. It does not follow the member to a different persona key: a member who claims with a new key in a later epoch is not muted there.</p>
+<p>Mute and suspension attach to a persona key, so they bind only where a request or an item names one. Requests authorised by a membership proof alone do not: poll votes, member key-wrap batches, and everything sent through the <a href="api.html#anonymous-content">anonymous content route</a>, which in the reference client means posts and listings without a handle, edits and deletions of those, anonymous private replies and anonymous abuse reports. The coordinator cannot apply a mute or a suspension to these, and a reader has no author key to check. A member banned during an epoch keeps this access for as long as they hold an enrollment in an epoch whose frozen ban list lacks the entry: until the current epoch ends, or the following one if it was already opened when the ban landed. They are excluded from the first epoch whose frozen ban list contains the entry. A muted member is not excluded from later epochs by the mute.</p>
+<p class="callout limit"><strong>Limit.</strong> Hide and mute are not confidentiality controls. Any member holding the epoch's board key can still fetch and decrypt a hidden item with a modified client. A mute blocks the persona's named submissions at the coordinator; it does not remove what the persona already published, and it does not stop the member from writing through the anonymous content route. Items in the responses feed, which carries private replies and abuse reports, have no object kind and cannot be hidden. Anonymous submissions are bounded per member by a slot budget, not by moderation: each member can send at most 64 items per epoch to the board feed through the anonymous content route and 64 to the responses feed, and a mute or a current-epoch ban does not reduce that budget. Named submissions have no per-member count, with one exception: a persona can define at most eight polls per epoch. The coordinator does not limit how many posts, listings, comments, private replies or direct messages a persona sends, so a mute or a ban is what stops a member who floods a feed through the named route, and it does not remove what was already stored. Nothing bounds a feed as a whole, and the reference client reads at most 64 pages of a feed per epoch, oldest first, so one member can push newer items out of what readers see (see <a href="threat-model.html#risk-content">Threat model</a>).</p>
+
+<h3 id="abuse-reports">Abuse reports</h3>
+<p>Reports are not log leaves. In the reference client a report is an encrypted content item in the responses feed, addressed to all admins (by their <code>admin_kem_pub</code>) and to the active moderators of the epoch. A moderator who is the subject of the report gets no key slot; a placeholder slot of the same size and construction, which nobody can open, takes its place. A report has at most 9 slots, placeholder included, and the reference client refuses to seal a report or a resolution for a larger steward set. A report filed with attribution is a named submission; an anonymous one goes through the anonymous content route. A steward's client applies the route test to reports: a report marked anonymous is discarded (<code>anonymous_route_required</code>) when the coordinator labels it with a route other than <code>anonymous</code>, and is read when the label is <code>anonymous</code> or absent. Like the test on posts, this rests on the coordinator's labelling. Stewards publish resolutions as named submissions. Acting on a report means issuing one of the moderation leaves above. The coordinator sees ciphertext and timing, and the persona of a named submitter. It can also tell that an item is a report or a resolution and not a private reply, because every such item carries the same per-epoch <code>target_hash</code>, which is computed from the deployment identifier and the epoch alone. Every slot, real or placeholder, begins with 16 random bytes and holds an X-Wing ciphertext and a wrapped key, and the slots are shuffled; a steward finds their own slot by trying to open each one with their key. A holder of the board key who is not a recipient therefore cannot tell which slot belongs to whom, which slot is the placeholder, or whether there is one. The excluded moderator is the exception: a moderator who finds no slot that opens in a report sealed while they were on the roster can conclude that the report concerns them, though not what it says. The format is specified in <a href="messaging.html#abuse-reports">Messaging</a>.</p>
+</section>
+
+<section id="bans">
+<h2>Bans</h2>
+<p>A ban must exclude a person from future epochs even though the protocol never learns which directory entry a persona belongs to. Proxeny achieves this with a <strong>handle tag</strong>: a value that every persona claim publishes, that is derived from the member's long-term root secret, and against which every later enrollment and claim must prove a non-match in zero knowledge. Banning a persona therefore bans the secret behind it, without revealing which member that is.</p>
+
+<h3 id="handle-tag">Handle tag</h3>
+<p>Each persona claim publishes a random non-zero <code>tag_nonce</code> and <code>persona_tag = Poseidon(3, D_hash, s, tag_nonce)</code>, where 3 is the ban-tag domain constant, <code>D_hash</code> is the deployment hash and <code>s</code> is the member's root secret. The claim circuit proves the tag was computed from the same <code>s</code> that is enrolled in the epoch. The pair <code>(tag_nonce, persona_tag)</code> is the claim's <strong>ban entry</strong>. Because the nonce is fresh per claim, the tags of one member's personas are unlinkable to each other by anyone who does not know <code>s</code>.</p>
+
+<h3 id="ban-issue">Issuing a ban</h3>
+<p><code>BanHandleTag</code> points at one persona claim by log position and repeats the values it bans, so that a coordinator cannot redirect a signed ban at a different persona.</p>
+<ul>
+<li><code>target_claim_log_seq</code> MUST name a persona claim that the reducer accepted, in any epoch and either slot (<code>Unknown ban target</code>). Only claims whose proof and persona signature verified are eligible.</li>
+<li><code>target_tag</code> MUST equal the claim's <code>persona_tag</code> (<code>Ban claim tag mismatch</code>) and <code>target_persona_pk_hash</code> MUST be the SHA-256 of its persona key (<code>Ban claim key mismatch</code>).</li>
+<li><code>ban_cert_sig</code> MUST be a valid Ed25519 signature by the actor (the moderator's Ed25519 key, or the Ed25519 key of the acting admin) over the ban certificate value below.</li>
+<li>The target MUST NOT already be suspended (<code>Target already banned</code>).</li>
+<li>The <a href="#protected-targets">protected-target</a> rule applies.</li>
+</ul>
+<div class="code-panel"><div class="code-head"><span>Ban certificate value</span><span>Ed25519, signed by the actor</span></div><pre><code>[
+  <span class="s">"proxeny-ban-v2"</span>,
+  deployment_id,
+  epoch,                    <span class="c">// decimal string; the live epoch</span>
+  target_claim_log_seq,     <span class="c">// decimal string</span>
+  target_tag,               <span class="c">// decimal string, BN254 scalar</span>
+  target_persona_pk_hash,   <span class="c">// 64 hex</span>
+  ban_slot                  <span class="c">// decimal string; current length of the global ban list</span>
+]</code></pre></div>
+<p><code>ban_slot</code> binds the certificate to the position the entry will occupy. If another ban lands first, the slot changes and the actor signs again. On acceptance the reducer appends the claim's ban entry to the global ban list, records the persona key against that slot, and removes the persona's moderator key from the active roster if it had one.</p>
+<p>Any single admin can issue a ban, with no cap. A moderator can issue up to <code>mod_ban_cap</code> per epoch.</p>
+
+<h3 id="ban-freeze">Freezing into the next epoch</h3>
+<p>The global ban list is append-only by position. Each <code>OpenEpoch</code> copies it in full into <code>ban_entries</code> and commits to it with <code>ban_list_digest</code>; the reducer rejects the leaf unless the copy equals its own list. That copy is the epoch's <strong>frozen ban list</strong>, and it never changes afterwards.</p>
+<div class="code-panel"><div class="code-head"><span>ban_list_digest</span><span>SHA-256 over canonical JSON</span></div><pre><code>sha256(canonical([
+  [ tag_nonce_0, banned_tag_0 ],    <span class="c">// each a decimal-string BN254 scalar</span>
+  [ tag_nonce_1, banned_tag_1 ],
+  ...                               <span class="c">// every slot in order, tombstones included</span>
+]))</code></pre></div>
+
+<h3 id="ban-chunks">Proving against the frozen list</h3>
+<p>Both the enrollment circuit (<code>join_gate</code>) and the claim circuit (<code>claim_gate</code>) take ban entries as public inputs and prove, for every entry, that <code>Poseidon(3, D_hash, s, tag_nonce_i) != banned_tag_i</code> for the prover's own <code>s</code>. A member whose secret produced a banned tag cannot satisfy the inequality for that entry.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Part</th><th>Entries</th><th>Proved by</th></tr></thead><tbody>
+<tr><th>Head</th><td data-label="Entries">Slots 0 to 15 of the frozen list, padded with tombstones to 16</td><td data-label="Proved by">The primary <code>join_gate</code> or <code>claim_gate</code> proof, as its <code>packed_tag_nonce[16]</code> and <code>banned_tag[16]</code> public inputs.</td></tr>
+<tr><th>Overflow chunk <em>n</em> (n &ge; 1)</th><td data-label="Entries">The next 32 slots, the last chunk padded with tombstones</td><td data-label="Proved by">One <code>ban_chunk_gate</code> proof per chunk, carried in <code>ban_chunks</code> as <code>{ chunk_index, entries, proof }</code>.</td></tr>
+</tbody></table></div>
+<p>The verifier rebuilds the head and every chunk from its own frozen list and never trusts entries supplied by the prover. It rejects a submission whose chunk count differs from what the list requires (<code>Missing or extra overflow ban chunk</code>), whose chunks are out of order (<code>Out-of-order ban chunk</code>) or whose entries differ (<code>Ban chunk entries mismatch</code>). Every chunk proof shares the primary proof's link tag <code>L</code> as a public input, and each circuit recomputes <code>L</code> from <code>s</code>, which ties all the proofs to one secret. An enrollment record also states the <code>ban_list_digest</code> it was proved against, and a mismatch is <code>Join ban list digest mismatch</code>. Circuit details are in <a href="circuits.html">Circuits</a>.</p>
+<p>The cost of a ban list grows linearly: one extra proof for every 32 bans beyond the first 16, on every enrollment and every claim.</p>
+
+<h3 id="ban-effects">Why a banned member is locked out</h3>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Immediately</h3><p>The banned persona is suspended. The coordinator rejects its named content submissions and its contact-exchange deposits and accepts, and rejects key-wrap batches addressed to its claims. The reference web client discards the persona's attributed content and does not wrap keys to it.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Next OpenEpoch</h3><p>The entry is frozen into the new epoch's ban list.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Enrollment</h3><p>The member cannot produce a <code>join_gate</code> proof for that epoch, so their commitment never enters the epoch's enrollment tree.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Claim</h3><p>Without an enrolled commitment, and independently because <code>claim_gate</code> repeats the ban check, the member cannot claim a persona in either slot.</p></div></li>
+<li><span class="step-num">05</span><div><h3>Key wrap</h3><p>A board-key wrap is addressed to a primary persona claim of the same epoch: the coordinator rejects a wrap whose recipient is not such a claim. With no claim there is no recipient, so no member or admin can upload a wrap for the banned member through the wrap routes. A claim that does exist under the banned persona key is refused as a recipient while the ban stands (<code>Wrap recipient is suspended</code>).</p></div></li>
+</ol>
+<p>The same holds for every later epoch while the entry stays in the list, because each <code>OpenEpoch</code> freezes the list again.</p>
+<p class="callout limit"><strong>Limits.</strong> A ban binds one root secret. It does not stop an admin from admitting the same person again under a new directory identifier or handing them a board key directly, and it does not remove an admin's own access to board keys. A ban is not retroactive. The member keeps the board keys they already hold and can decrypt content from the epoch they were banned in and from earlier epochs. The ban suspends one persona key: actions in the current epoch that are authorised only by an anonymous membership proof (poll votes, member key-wrap batches, and anonymous posts, listings, private replies and abuse reports, the last four within the budget of 64 anonymous items per feed) and the member's other persona slot are not blocked until the epoch ends. If the next epoch was already opened when the ban landed, its frozen list does not contain the entry, and the member can enroll and claim there unless the admins supersede that epoch with a new <code>OpenEpoch</code> before it activates. A claim there under the banned persona key is still suspended; a claim under a different persona key is not. The coordinator's read token check accepts tokens from the last four live epochs, so a banned member can keep downloading ciphertext for a while without being able to decrypt it.</p>
+
+<h3 id="unban">Revocation</h3>
+<p><code>RevokeBan</code> is a quorum action. <code>target_ban_id</code> MUST be an existing slot (<code>Unknown ban index</code>) that is not already revoked (<code>Ban already revoked</code>). The reducer overwrites the slot with a <strong>tombstone</strong>, an entry with <code>tag_nonce</code> equal to 0 and <code>banned_tag</code> equal to a fixed sentinel (SHA-512 of the canonical JSON <code>["proxeny-empty-ban-slot-v2"]</code>, reduced into the BN254 scalar field), and forgets the persona key recorded for the slot.</p>
+<ul>
+<li>Slots are never removed or reordered, so positions in already-signed ban certificates and in older frozen lists stay meaningful. The same tombstone value pads partial chunks.</li>
+<li>A real entry can never have a zero <code>tag_nonce</code>: the claim circuit forces it non-zero, and the reducer rejects any list entry with a zero nonce that is not exactly the tombstone.</li>
+<li>The persona stops being suspended at once. Enrollment is restored from the next <code>OpenEpoch</code> onward; frozen lists of epochs that are already open are unchanged.</li>
+</ul>
+<p>A moderator cannot revoke a ban, and neither can a single admin when the threshold is above 1.</p>
+</section>
+
+<section id="gateway-config">
+<h2>GatewayConfig leaves</h2>
+<p><code>GatewayConfig</code> is the leaf class reserved for publishing the HPKE key configuration of an Oblivious HTTP gateway, so that clients could authenticate the gateway key from the log. The leaf carries <code>key_id</code> (8 bytes), <code>hpke_config_digest</code>, <code>valid_from_seq</code> and <code>coord_sig</code>. Its companion blob is:</p>
+<div class="code-panel"><div class="code-head"><span>GatewayConfigPayload</span><span>canonical JSON</span></div><pre><code>{
+  <span class="s">"key_id"</span>: <span class="s">"&lt;16 hex&gt;"</span>,
+  <span class="s">"hpke_config"</span>: <span class="s">"&lt;base64&gt;"</span>,     <span class="c">// non-empty</span>
+  <span class="s">"valid_from_seq"</span>: <span class="s">"1234"</span>       <span class="c">// decimal string; log position</span>
+}</code></pre></div>
+<p>The reducer accepts the leaf if the blob matches the digest, <code>key_id</code> and <code>valid_from_seq</code> match the leaf, <code>valid_from_seq</code> is not earlier than the leaf's own position (<code>Retroactive gateway config</code>), and <code>coord_sig</code> is a valid signature by the coordinator checkpoint key over <code>["proxeny-gateway-config-v2", deployment_id, log_seq, key_id, hpke_config_digest, valid_from_seq]</code>. This leaf is signed by the coordinator, not by admins; the admin-controlled half of the binding is the <code>ohttp_gateway_key_digest</code> field of <code>SetTransport</code>.</p>
+<p class="callout limit"><strong>Unimplemented.</strong> The reference coordinator never appends a <code>GatewayConfig</code> leaf. Its gateway rotation operation returns HTTP 501 <code>OHTTP gateway not enabled</code>, and no gateway or relay component exists in the repository. The leaf format and reducer rule are implemented; the transport is not.</p>
+</section>
+
+<section id="capabilities">
+<h2>What each party can and cannot do</h2>
+<p>These lists follow from the rules above and from what the reference coordinator checks. They assume the cryptographic primitives hold and that clients run an unmodified verifier.</p>
+
+<h3 id="malicious-coordinator">A malicious coordinator</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Can</th><th>Cannot</th></tr></thead><tbody>
+<tr><th>Refuse, delay or drop any submission, including governance and moderation leaves, and refuse to serve data.</th><td data-label="Cannot">Create or alter a governance or moderation leaf. It holds none of the signing keys, and clients verify every signature on replay.</td></tr>
+<tr><th>Choose the order in which valid submissions land, and so invalidate signatures that were bound to a log position or to <code>auth_seq</code>.</th><td data-label="Cannot">Replay an old governance signature, or re-target a ban: signatures bind the authority sequence, nonce, payload digest, target claim and ban slot.</td></tr>
+<tr><th>Decline to activate an opened epoch or to seal pending enrollments.</th><td data-label="Cannot">Admit a member, since admission certificates need an admin's Ed25519 signature; or enroll a banned member, since clients re-verify every enrollment proof against the frozen list.</td></tr>
+<tr><th>Read all log leaves and companion blobs: admin and moderator public keys, persona public keys, ban entries, moderation targets and reasons.</th><td data-label="Cannot">Read board keys, handles, or content. Forge or read community settings items.</td></tr>
+<tr><th>Mislabel item visibility in content pages, or omit and reorder content items. Mislabel the submission route of an item, which a correct client has no means to check: an anonymous post, listing, private reply or abuse report labelled <code>named</code> is discarded, and one sent as a named submission and labelled <code>anonymous</code>, or served without a label, is shown. Withhold a settings item, so that a reader applies an older posting policy.</th><td data-label="Cannot">Make a correct client show a hidden item as visible, because the client derives visibility from the log. Reorder settings items, which are ordered by a signed timestamp.</td></tr>
+<tr><th>Accept named writes from a muted or suspended persona, or key wraps addressed to one, by skipping its own checks.</th><td data-label="Cannot">Make a correct client display a muted or suspended author's attributed content, because the client applies the same checks from the log.</td></tr>
+<tr><th>With a witness threshold of 0, show different log histories to different clients. Control the only clock for lead windows and, without witnesses, for the recovery lock.</th><td data-label="Cannot">Replace its own checkpoint key or the witness set. It also cannot stop an admin quorum from moving the log: <code>SetCheckpointKey</code> needs only admin signatures, and a replacement coordinator that holds the log can append the leaf itself.</td></tr>
+</tbody></table></div>
+
+<h3 id="single-admin">A single admin below quorum</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Can</th><th>Cannot</th></tr></thead><tbody>
+<tr><th>Issue any moderation action without caps: hide, mute, badge, and ban any persona that is not bound to a rostered moderator.</th><td data-label="Cannot">Ban or mute a rostered moderator's bound persona when <code>threshold_m</code> is above 1.</td></tr>
+<tr><th>Sign admission certificates and invites, admitting new members, and sign handoff wraps that give a board key to an addressee of the admin's choosing.</th><td data-label="Cannot">Revoke or restore a member, or revoke a ban.</td></tr>
+<tr><th>Upload admin key-wrap batches, which may overwrite a wrap that a member uploaded for the same recipient. A batch that names a suspended persona's claim is rejected.</th><td data-label="Cannot">Change the admin set, moderator roster, policy, transport, witnesses, recovery root or checkpoint key, or open an epoch.</td></tr>
+<tr><th>Cancel a pending recovery proposal, indefinitely.</th><td data-label="Cannot">Execute or shorten a recovery.</td></tr>
+<tr><th>Publish community settings items (posting policy, message of the day, guide).</th><td data-label="Cannot">Sign for another admin: each signature is checked against the key at its stated index.</td></tr>
+<tr><th>Read every epoch's board key, since <code>OpenEpoch</code> wraps it to each admin.</th><td data-label="Cannot">Learn which directory entry a persona belongs to.</td></tr>
+</tbody></table></div>
+
+<h3 id="rogue-moderator">A rogue moderator</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Can</th><th>Cannot</th></tr></thead><tbody>
+<tr><th>Ban, hide or unhide, mute or unmute, and badge, each up to its policy cap per epoch.</th><td data-label="Cannot">Exceed a cap, or act at all in a class whose cap is 0.</td></tr>
+<tr><th>Target any persona that is not a rostered moderator's bound persona, including an admin's persona and another moderator's secondary persona.</th><td data-label="Cannot">Ban or mute a rostered moderator's bound persona.</td></tr>
+<tr><th>Reverse another moderator's or an admin's hide or mute, within the same caps.</th><td data-label="Cannot">Reverse a ban, change the roster or policy, admit or revoke members, or perform any governance action.</td></tr>
+<tr><th>Read abuse reports addressed to stewards, except reports about themselves.</th><td data-label="Cannot">Act anonymously: every action names their moderator key, which <code>ModAccept</code> ties to their persona.</td></tr>
+<tr><th>Keep acting until removed.</th><td data-label="Cannot">Act after the admin quorum issues a roster without them, after their bound persona is banned or muted by admin authority, or in a later epoch in which the bound persona key has no primary claim.</td></tr>
+</tbody></table></div>
+<p>The damage a rogue moderator can do in one epoch is bounded by the four caps. A wrongful ban that is revoked before the next <code>OpenEpoch</code> never reaches a frozen list and so never blocks an enrollment. Wrongful hides and mutes are reversed by any admin.</p>
+<p>The reducer and its tests are in <a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/v2/state.rs">crates/proxeny-core/src/v2/state.rs</a>, and the payload definitions in <a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/v2/payloads.rs">crates/proxeny-core/src/v2/payloads.rs</a>. Threat analysis across the whole system is in <a href="threat-model.html">Threat model</a>.</p>
+</section>
+      <nav class="doc-next" aria-label="Previous and next page"><a href="messaging.html"><small>Previous</small>Private messages and contact exchange</a><a class="next" href="api.html"><small>Next</small>HTTP API</a></nav>
+    </main>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Authority model</a></li><li><a href="#admin-set">Admin set and quorum</a></li><li><a href="#authority-gov">AuthorityGov leaves</a></li><li><a href="#gov-actions">Governance actions in detail</a></li><li><a href="#policy">Community policy</a></li><li><a href="#moderators">Moderators</a></li><li><a href="#moderation">Moderation actions</a></li><li><a href="#bans">Bans</a></li><li><a href="#gateway-config">GatewayConfig leaves</a></li><li><a href="#capabilities">What each party can and cannot do</a></li></ul></nav>
+  </div>
+  <footer>
+    <div class="wrap">
+      <span>Proxeny <span class="footer-divider">/</span> protocol profile <code>epoch-derived-v2</code></span>
+      <span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span>
+    </div>
+  </footer>
+</body>
+</html>

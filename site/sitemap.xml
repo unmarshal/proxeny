@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://proxeny.net/</loc></url>
+  <url><loc>https://proxeny.net/concepts.html</loc></url>
+  <url><loc>https://proxeny.net/threat-model.html</loc></url>
+  <url><loc>https://proxeny.net/state-log.html</loc></url>
+  <url><loc>https://proxeny.net/cryptography.html</loc></url>
+  <url><loc>https://proxeny.net/circuits.html</loc></url>
+  <url><loc>https://proxeny.net/membership.html</loc></url>
+  <url><loc>https://proxeny.net/content.html</loc></url>
+  <url><loc>https://proxeny.net/messaging.html</loc></url>
+  <url><loc>https://proxeny.net/governance.html</loc></url>
+  <url><loc>https://proxeny.net/api.html</loc></url>
+  <url><loc>https://proxeny.net/client.html</loc></url>
+  <url><loc>https://proxeny.net/implementations.html</loc></url>
+</urlset>

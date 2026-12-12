@@ -1,0 +1,486 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Reference for the Proxeny coordinator HTTP API: conventions, pre-gates, every route by area, operator controls and transport modes.">
+  <meta name="color-scheme" content="dark light">
+  <title>HTTP API — Proxeny protocol</title>
+  <link rel="canonical" href="https://proxeny.net/api.html">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Proxeny">
+  <meta property="og:title" content="HTTP API — Proxeny protocol">
+  <meta property="og:description" content="Reference for the Proxeny coordinator HTTP API: conventions, pre-gates, every route by area, operator controls and transport modes.">
+  <meta property="og:url" content="https://proxeny.net/api.html">
+  <meta name="twitter:card" content="summary">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="./" aria-label="Proxeny home">
+        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
+        Proxeny
+      </a>
+      <nav aria-label="Primary"><a href="./">Overview</a><a href="concepts.html" aria-current="page">Documentation</a><a href="threat-model.html">Threat model</a><a href="implementations.html">Implementations</a></nav>
+      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap doc-layout">
+    <nav class="doc-side" aria-label="Documentation"><h2>Start here</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="threat-model.html">Threat model</a></li></ul><h2>Protocol</h2><ul><li><a href="state-log.html">State log</a></li><li><a href="cryptography.html">Cryptography</a></li><li><a href="circuits.html">Zero-knowledge circuits</a></li><li><a href="membership.html">Membership and terms</a></li><li><a href="content.html">Boards and polls</a></li><li><a href="messaging.html">Private messages and contact exchange</a></li><li><a href="governance.html">Governance and moderation</a></li></ul><h2>Interfaces</h2><ul><li><a href="api.html" aria-current="page">HTTP API</a></li><li><a href="client.html">Client verification</a></li><li><a href="implementations.html">Implementations and conformance</a></li></ul></nav>
+    <main id="main" class="doc">
+      <header class="doc-head">
+        <p class="eyebrow">Interfaces / epoch-derived-v2</p>
+        <h1>HTTP API</h1>
+        <p class="lede">Every HTTP route the reference coordinator serves, with request and response shapes and the main rejections. It also covers encoding conventions, proof-of-work and read-token gates, rate limits and transport modes.</p>
+      </header>
+<section id="overview">
+<h2>Scope</h2>
+<p>This page lists every HTTP route served by the reference coordinator for protocol profile <code>epoch-derived-v2</code>, with the request and response shapes and the main rejections of each. The <strong>coordinator</strong> is the server that stores a community's append-only <strong>state log</strong> and encrypted content. It is untrusted for confidentiality and for authority: clients verify everything it returns against signed checkpoints and against signatures made with keys it does not hold. The data model behind these routes is described in <a href="state-log.html">State log</a>, <a href="membership.html">Membership</a>, <a href="content.html">Content</a> and <a href="messaging.html">Messaging</a>.</p>
+<p>A few terms recur. A <strong>deployment</strong> is one community's log, identified by a <code>deployment_id</code> string. An <strong>epoch</strong> is a numbered period with its own board key and member personas; the <strong>live epoch</strong> is the one most recently activated. A <strong>persona</strong> is a per-epoch Ed25519 identity that a member claims with a zero-knowledge proof. A <strong>leaf</strong> is one entry of the state log, and <code>log_seq</code> is its zero-based position.</p>
+<p>The router is defined in <a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-coordinator/src/v2/http.rs">crates/proxeny-coordinator/src/v2/http.rs</a> and the modules beside it.</p>
+</section>
+
+<section id="conventions">
+<h2>Conventions</h2>
+
+<h3 id="base-path">Base path and deployment selection</h3>
+<p>All routes live under <code>/v2</code>. The coordinator binary serves one deployment per process. A client may send the header <code>X-Proxeny-Deployment</code> with the deployment identifier; if it names a different deployment the response is 404 <code>Unknown deployment</code>. The reference client always sends it, so a request that reaches the wrong coordinator fails instead of being answered from another community's log.</p>
+<p>Each route accepts exactly one method, <code>GET</code> for reads and <code>POST</code> for writes. Any other method returns 405 <code>Method is not allowed</code>, and an unknown path returns 404 <code>Unknown route</code>. Path parameters that are numbers MUST be canonical decimals without sign or leading zeros (<code>Noncanonical decimal</code>); an epoch MUST be between 1 and 9,007,199,254,740,991 (<code>Invalid epoch</code>).</p>
+
+<h3 id="encoding">Encoding and canonical JSON</h3>
+<p>Request and response bodies are JSON unless a route states otherwise. Protocol records use one canonical JSON form so that a record has exactly one byte encoding, which is what gets hashed and signed.</p>
+<dl class="defs">
+<div><dt>Key order</dt><dd>Object keys are sorted by UTF-8 byte order. Arrays keep their order. No insignificant whitespace.</dd></div>
+<div><dt>Integers</dt><dd>Protocol integers and field elements are decimal strings, for example <code>"epoch": "7"</code>. This includes <code>epoch</code>, <code>log_seq</code>, <code>claim_seq</code> and <code>auth_seq</code> wherever they appear. A few request and response fields are JSON numbers and are marked as such below: <code>valid_epochs</code> on <code>/invites</code>, <code>issued_at</code> on <code>/migration-wraps</code>, <code>tree_size</code> on <code>/state-log/cosign</code>, <code>timestamp</code> on <code>/intros/list</code>, <code>pow_bits</code>, <code>created_at</code> in content pages, and <code>actor_index</code> in a moderation quorum authorization.</dd></div>
+<div><dt>Fixed-size bytes</dt><dd>Lowercase hex: 64 characters for a SHA-256 digest or Ed25519 public key, 128 for an Ed25519 signature, 32 for a 16-byte nonce.</dd></div>
+<div><dt>X-Wing values</dt><dd>Padded RFC 4648 base64: 1,624 characters for a 1,216-byte encapsulation key, 1,496 characters for a 1,120-byte ciphertext.</dd></div>
+<div><dt>Unknown fields</dt><dd>Rejected inside every typed protocol record (certificates, governance records, moderation actions, proof records, wrap batches, signatures). At the top level of a request body they are rejected only on <code>/governance</code>, <code>/state-log/reseed</code>, <code>/epochs/{epoch}/claim</code> and <code>/epochs/{epoch}/claim/ack</code> (<code>Unknown request field</code>); other routes ignore them.</dd></div>
+<div><dt>Canonical bodies</dt><dd>The persona claim, wrap batch and wrap deletion routes reject a body that is not byte-for-byte the canonical encoding of the record it decodes to (<code>Noncanonical JSON payload</code>). Records nested in other requests, such as <code>cert</code>, <code>record</code> and <code>action</code>, are re-encoded canonically by the coordinator before hashing.</dd></div>
+</dl>
+
+<h3 id="content-types">Content types and body limits</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Item</th><th>Rule</th><th>Rejection</th></tr></thead><tbody>
+<tr><th>Request content type</th><td data-label="Rule">Every <code>POST</code> MUST send <code>Content-Type: application/json</code> (parameters such as a charset are ignored). The only exception is an empty-command route called with an empty body.</td><td data-label="Rejection">415 <code>Expected application/json</code></td></tr>
+<tr><th>Standard body limit</th><td data-label="Rule">32,768 bytes.</td><td data-label="Rejection">413 <code>Body too large</code></td></tr>
+<tr><th>Large body limit</th><td data-label="Rule">1,048,576 bytes, for <code>/governance</code>, <code>/state-log/reseed</code>, <code>/epochs/{epoch}/wraps</code> and <code>/epochs/{epoch}/migration-wraps</code>.</td><td data-label="Rejection">413 <code>Body too large</code></td></tr>
+<tr><th>Body read timeout</th><td data-label="Rule">15 seconds.</td><td data-label="Rejection">408 <code>Body timed out</code></td></tr>
+<tr><th>Empty commands</th><td data-label="Rule"><code>/epochs/{epoch}/seal</code> and <code>/epochs/{epoch}/activate</code> take no fields and accept an empty body or <code>{}</code>.</td><td data-label="Rejection">400 <code>Expected an empty command</code></td></tr>
+<tr><th>Repeated headers</th><td data-label="Rule">A protocol header MUST appear at most once.</td><td data-label="Rejection">400 <code>Duplicate header</code></td></tr>
+</tbody></table></div>
+<p>JSON responses are <code>application/json; charset=utf-8</code>. Checkpoints are signed notes served as <code>text/plain</code>. Tiles, blobs and handoff wraps are <code>application/octet-stream</code>. Two success shapes recur: <code>{"ok":true}</code>, and <code>{"log_seq":"N"}</code> for writes that append a leaf.</p>
+
+<h3 id="errors">Errors and status codes</h3>
+<p>An error response is a JSON object with a human-readable <code>error</code> string and, for a few conditions a client is expected to branch on, a stable <code>code</code>.</p>
+<div class="code-panel"><div class="code-head"><span>Error body</span><span>application/json</span></div><pre><code>{ <span class="s">"error"</span>: <span class="s">"Stale governance action"</span> }
+{ <span class="s">"error"</span>: <span class="s">"Rate limited"</span>, <span class="s">"code"</span>: <span class="s">"rate_limited"</span> }</code></pre></div>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Status</th><th>Meaning</th><th>Typical <code>error</code></th></tr></thead><tbody>
+<tr><th>400</th><td data-label="Meaning">Malformed request, or a protocol rule rejected the record. This is the default for reducer rejections.</td><td data-label="Typical error"><code>Invalid JSON record</code>, or the rule's own message</td></tr>
+<tr><th>403</th><td data-label="Meaning">Missing or invalid credential, signature or origin.</td><td data-label="Typical error"><code>Expected one read token or work token</code>, <code>Operator signature required</code>, <code>Invalid operator authorization</code>, <code>Origin is not allowed</code></td></tr>
+<tr><th>404</th><td data-label="Meaning">Unknown route, deployment, epoch or record.</td><td data-label="Typical error"><code>Record not found</code></td></tr>
+<tr><th>405, 408, 413, 415</th><td data-label="Meaning">Method, body timeout, body size and content type, as above.</td><td data-label="Typical error">As above</td></tr>
+<tr><th>409</th><td data-label="Meaning">Conflict with stored state: a spent single-use value or an ordering precondition.</td><td data-label="Typical error"><code>Database constraint conflict</code>, <code>Work token already consumed</code>, <code>Invite already claimed</code></td></tr>
+<tr><th>410</th><td data-label="Meaning">A handoff value has expired or was acknowledged and erased.</td><td data-label="Typical error"><code>Invite wrap expired or acknowledged</code></td></tr>
+<tr><th>425</th><td data-label="Meaning">An epoch's opening time has not arrived.</td><td data-label="Typical error"><code>Premature activation</code></td></tr>
+<tr><th>429</th><td data-label="Meaning">Rate limited; carries a <code>Retry-After</code> header in seconds. Also used, without that header and without a <code>code</code>, for the per-persona poll quota.</td><td data-label="Typical error"><code>Rate limited</code>, <code>Poll cap exceeded</code></td></tr>
+<tr><th>500</th><td data-label="Meaning">Internal failure. No detail is returned.</td><td data-label="Typical error"><code>Internal service error</code></td></tr>
+<tr><th>501</th><td data-label="Meaning">A defined operation whose transport is not implemented.</td><td data-label="Typical error"><code>OHTTP gateway not enabled</code></td></tr>
+<tr><th>503</th><td data-label="Meaning">Appends are frozen, or the coordinator detected an audit inconsistency and stopped.</td><td data-label="Typical error"><code>backup_restore</code>, <code>witness_transition</code>, <code>Audit alarm</code></td></tr>
+</tbody></table></div>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th><code>code</code></th><th>Status</th><th>Condition</th></tr></thead><tbody>
+<tr><th><code>rate_limited</code></th><td data-label="Status">429</td><td data-label="Condition">The request or egress budget of the caller's lane is exhausted.</td></tr>
+<tr><th><code>work_token_consumed</code></th><td data-label="Status">409</td><td data-label="Condition">The proof-of-work solution was already used.</td></tr>
+<tr><th><code>constraint_conflict</code></th><td data-label="Status">409</td><td data-label="Condition">A uniqueness constraint failed, for example a reused nullifier or object identifier.</td></tr>
+<tr><th><code>join_link_tag_replayed</code></th><td data-label="Status">400</td><td data-label="Condition">The enrollment link tag was already used in this epoch.</td></tr>
+<tr><th><code>claim_link_tag_replayed</code></th><td data-label="Status">400</td><td data-label="Condition">The claim link tag was already used.</td></tr>
+<tr><th><code>claim_nullifier_spent</code></th><td data-label="Status">400</td><td data-label="Condition">The persona slot was already claimed by this member.</td></tr>
+</tbody></table></div>
+
+<h3 id="freeze-states">Freeze states</h3>
+<p>The coordinator has three append states. In <code>active</code> all routes work. In <code>witness_transition</code>, entered by an operator freeze, reads and witness cosignature uploads continue, a <code>SetWitnesses</code> governance record and the operator unfreeze are the only requests accepted that change the log or the append state, and other writes return 503. In <code>backup_restore</code>, entered when the coordinator starts from a restored backup or has appended a checkpoint key change it cannot sign for, reads and cosignature uploads return 503 as well, until the log is reseeded. Requests that only erase data the coordinator holds are accepted in every state: the invite acknowledgment <code>POST /epochs/{epoch}/claim/ack</code>, which erases a stored wrap, and the contact-exchange <code>ack</code> and <code>cancel</code> requests, which erase stored packages. <code>GET /epochs/{epoch}/pow-params</code> does not consult the state either. <code>GET /health</code> returns 503 in both frozen states.</p>
+
+<h3 id="cors">Browser origin and response headers</h3>
+<p>The coordinator is started with one permitted browser origin. If a request carries an <code>Origin</code> header, it MUST equal that origin, otherwise 403 <code>Origin is not allowed</code>. Requests without <code>Origin</code> are not restricted by this check.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Header</th><th>Value</th></tr></thead><tbody>
+<tr><th><code>Access-Control-Allow-Origin</code></th><td data-label="Value">The configured client origin. Sent only when the request carried <code>Origin</code>.</td></tr>
+<tr><th><code>Access-Control-Expose-Headers</code></th><td data-label="Value"><code>Retry-After, X-Proxeny-PoW-Bits, X-Proxeny-Control-Seq, X-Proxeny-Total-Pages</code>. Sent only when the request carried <code>Origin</code>.</td></tr>
+<tr><th><code>Vary</code></th><td data-label="Value"><code>Origin, X-Proxeny-Deployment</code></td></tr>
+<tr><th><code>Cache-Control</code></th><td data-label="Value"><code>no-store</code>, except full log tiles, which are immutable.</td></tr>
+<tr><th><code>Referrer-Policy</code></th><td data-label="Value"><code>no-referrer</code></td></tr>
+<tr><th><code>X-Content-Type-Options</code></th><td data-label="Value"><code>nosniff</code></td></tr>
+</tbody></table></div>
+<p>An <code>OPTIONS</code> preflight MUST carry <code>Origin</code> and an <code>Access-Control-Request-Method</code> equal to the route's method (403 <code>Invalid preflight</code>). Requested headers outside the following list are refused with 403 <code>Unsupported request header</code>: <code>Content-Type</code>, <code>X-Proxeny-Read-Token</code>, <code>X-Proxeny-PoW</code>, <code>X-Proxeny-Deployment</code>, <code>X-Proxeny-Persona-Slot</code>, <code>X-Proxeny-Persona-Key</code>, <code>X-Proxeny-Persona-Sig</code>, <code>X-Proxeny-Operator-Sig</code>, <code>X-Proxeny-Checkpoint</code>. A successful preflight returns 204 with <code>Access-Control-Allow-Headers</code> set to that list and <code>Access-Control-Allow-Methods</code> set to the route's method.</p>
+</section>
+
+<section id="pre-gates">
+<h2>Pre-gates</h2>
+<p>The coordinator has no accounts and no sessions. Routes that cost it real work (proof verification, storage, large reads) sit behind a <strong>pre-gate</strong> that runs before any expensive processing. A gated request MUST carry exactly one of two credentials, otherwise 403 <code>Expected one read token or work token</code>.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Credential</th><th>Header</th><th>Who has it</th></tr></thead><tbody>
+<tr><th>Read token</th><td data-label="Header"><code>X-Proxeny-Read-Token</code>: 64 hex characters</td><td data-label="Who has it">Anyone holding the board key of a recent epoch, that is, current members.</td></tr>
+<tr><th>Work token</th><td data-label="Header"><code>X-Proxeny-PoW</code>: a JSON proof-of-work submission</td><td data-label="Who has it">Anyone. Used by people who are not yet members, such as a newcomer enrolling.</td></tr>
+</tbody></table></div>
+
+<h3 id="read-token">Read tokens</h3>
+<p>A read token shows the coordinator that the caller holds an epoch's board key without identifying the caller: every member of the epoch derives the same value. Each <code>OpenEpoch</code> leaf commits to <code>read_token_hash</code>, the SHA-256 of the token, so the coordinator can check a token without ever holding the board key.</p>
+<div class="code-panel"><div class="code-head"><span>Read token</span><span>32 bytes, sent as hex</span></div><pre><code>read_token = HMAC-SHA256(
+  key = board_key_e,
+  msg = canonical([ <span class="s">"proxeny-read-token-v2"</span>, deployment_id, epoch ])
+)                                     <span class="c">// epoch as a decimal string</span>
+read_token_hash = SHA-256(read_token)   <span class="c">// committed in OpenEpoch</span></code></pre></div>
+<p>The gate accepts a token whose hash matches exactly one of the four most recent epochs that have been live (<code>Expected one matching read token</code> otherwise). The token is not tied to the epoch in the request path.</p>
+<p class="callout limit"><strong>Limit.</strong> A read token is a shared bearer value. It does not distinguish members from one another, and a person who left or was banned keeps a working token until four newer epochs have gone live. It gates the coordinator's resources, not confidentiality, which rests on the board key.</p>
+
+<h3 id="pow">Proof of work</h3>
+<p>A work token is a hash puzzle solution bound to the deployment, an epoch, a purpose and a short time window. It makes anonymous requests cost the sender computation and makes each solution single-use.</p>
+<div class="code-panel"><div class="code-head"><span>X-Proxeny-PoW header value</span><span>canonical JSON</span></div><pre><code>{
+  <span class="s">"deployment_id"</span>: <span class="s">"example"</span>,
+  <span class="s">"epoch"</span>: <span class="s">"7"</span>,
+  <span class="s">"scope"</span>: <span class="s">"proof-submit"</span>,
+  <span class="s">"target"</span>: { <span class="s">"hour_bucket"</span>: <span class="s">"495833"</span>, <span class="s">"link_tag_l"</span>: <span class="s">"&lt;decimal field element&gt;"</span> },
+  <span class="s">"bits"</span>: <span class="s">"18"</span>,
+  <span class="s">"solution_nonce"</span>: <span class="s">"123456"</span>
+}
+<span class="c">// for every other scope:</span>
+  <span class="s">"target"</span>: { <span class="s">"minute_bucket"</span>: <span class="s">"29749980"</span>, <span class="s">"client_nonce"</span>: <span class="s">"&lt;32 hex&gt;"</span> }</code></pre></div>
+<div class="code-panel"><div class="code-head"><span>Work hash</span><span>SHA-256; needs at least `bits` leading zero bits</span></div><pre><code>SHA-256(canonical([
+  <span class="s">"proxeny-pow-v2"</span>, deployment_id, epoch, scope,
+  bucket,           <span class="c">// hour_bucket or minute_bucket</span>
+  binding,          <span class="c">// link_tag_l or client_nonce</span>
+  bits, solution_nonce
+]))                 <span class="c">// every element is a string</span></code></pre></div>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Scope</th><th>Target</th><th>Validity window</th></tr></thead><tbody>
+<tr><th><code>proof-submit</code></th><td data-label="Target"><code>hour_bucket</code> (Unix time divided by 3,600) and the proof's link tag</td><td data-label="Validity window">The current and previous hour bucket.</td></tr>
+<tr><th><code>blob-upload</code>, <code>blob-fetch</code>, <code>read-fetch</code>, <code>wraps-fetch</code>, <code>migration-wraps-fetch</code></th><td data-label="Target"><code>minute_bucket</code> (Unix time divided by 60) and a random 16-byte <code>client_nonce</code></td><td data-label="Validity window">The current and four previous minute buckets.</td></tr>
+</tbody></table></div>
+<p>The submission's <code>deployment_id</code>, <code>epoch</code> and <code>scope</code> MUST match what the route expects, and for <code>proof-submit</code> the bound link tag MUST be the one in the submitted proof (<code>Work token binds a different link tag</code>). Binding the puzzle to the link tag means one solution cannot be reused for another member's proof; that check runs after the proof record is decoded and returns 400. A header that does not parse returns 403 <code>Invalid work token</code> or <code>Invalid read token</code>. Other failures return 403 with <code>PoW deployment mismatch</code>, <code>PoW epoch mismatch</code>, <code>PoW scope mismatch</code>, <code>PoW target mismatch</code>, <code>Future PoW bucket</code>, <code>Expired PoW bucket</code>, <code>PoW difficulty below required minimum</code> or <code>Insufficient PoW</code>.</p>
+<p><strong>Difficulty.</strong> The minimum is 18 bits and the maximum 24. The required value is the larger of the community policy field <code>pow_bits_default</code> and a load-adjusted value: 18 plus one bit per <code>--pow-escalation-threshold</code> (default 8) units of recent work-token load, capped at 6 extra bits. Load rises by one for each work-token request that passes the puzzle check and reaches the budget check, including requests that are then rate limited, is capped at six times the threshold, and halves at each minute boundary. The load counter is shared by all work-token callers of the deployment. A client reads the current requirement from <code>GET /v2/epochs/{epoch}/pow-params</code>.</p>
+<p><strong>Single use.</strong> The coordinator stores an identifier for each accepted solution, the SHA-256 of canonical <code>["proxeny-pow-id-v2", deployment_id, epoch, scope, bucket, binding, solution_nonce]</code>, until its window closes. A second use returns 409 with code <code>work_token_consumed</code>. A solution is spent once the budget check admits the request, even if a write is then rejected for another reason or a read finds no record (404). It is not spent when the request is rate limited.</p>
+
+<h3 id="rate-limits">Rate limiting</h3>
+<p>Admission is controlled by token buckets kept per deployment, with separate buckets for the read-token lane and the work-token lane so that anonymous traffic cannot starve members. Each lane has a request bucket and an egress-byte bucket.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Bucket</th><th>Read-token lane (default)</th><th>Work-token lane (default)</th></tr></thead><tbody>
+<tr><th>Requests</th><td data-label="Read-token lane (default)">Capacity 32, refill 4 per second</td><td data-label="Work-token lane (default)">Capacity 8, refill 1 per second</td></tr>
+<tr><th>Egress bytes</th><td data-label="Read-token lane (default)">Capacity 32 MiB, refill 8 MiB per second</td><td data-label="Work-token lane (default)">Capacity 8 MiB, refill 1 MiB per second</td></tr>
+</tbody></table></div>
+<p>A gated write costs one unit from its lane's request bucket. A gated read is charged to the egress bucket only, by response size: 524,288 bytes for a content page or a handoff wrap page, the page length for a wrap page, the padded size for the wrap bitmap, the blob's length for a blob, and the JSON length for <code>intros/list</code>. A single charge is capped at the capacity of the lane's egress bucket: a blob larger than the bucket is admitted only when the bucket is full, and it then empties the bucket. A read that finds nothing is charged zero bytes. When a bucket is short the response is 429 with <code>Retry-After</code>. All limits are operator-configurable flags.</p>
+<p class="callout limit"><strong>Limit.</strong> The buckets and the difficulty load counter are shared by all callers of a deployment. The coordinator does not key limits by client address or identity, so one heavy caller in a lane slows every caller in that lane and raises the work-token difficulty for everyone. Routes that are not gated, including the governance, moderation, admission and persona-name routes, are not rate limited by the coordinator at all; they verify signatures on every request. Per-client limiting, if wanted, belongs in a reverse proxy in front of the coordinator.</p>
+
+<h3 id="other-auth">Other request authentication</h3>
+<p>Beyond the pre-gate, individual routes authenticate the specific action. The forms are listed with each route and specified on the linked pages.</p>
+<dl class="defs">
+<div><dt>Persona signature</dt><dd>An Ed25519 signature by a claimed persona key over a canonical signing value. Used for persona claims, content, persona names, moderator acceptance and contact exchange.</dd></div>
+<div><dt>Wrap owner signature</dt><dd>An Ed25519 signature by the per-epoch wrap owner key published in a primary persona claim. Used for wrap deletion.</dd></div>
+<div><dt>Membership proof</dt><dd>A Semaphore proof against a sealed enrollment root of the epoch, with a scope that makes the nullifier single-use for that action.</dd></div>
+<div><dt>Admin signature</dt><dd>A hybrid Ed25519 and ML-DSA-65 signature by one admin, or a quorum certificate of several. See <a href="governance.html">Governance and moderation</a>.</dd></div>
+<div><dt>Operator signature</dt><dd>An Ed25519 signature by the coordinator's own checkpoint key, for <a href="#operator-control">operator controls</a>.</dd></div>
+</dl>
+</section>
+
+<section id="routes-log">
+<h2>Routes: discovery and state log</h2>
+<p>These routes let a client bootstrap trust and replay the log. None of them is gated except blob fetch. All paths below are relative to <code>/v2</code>.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Route</th><th>Request</th><th>Response</th><th>Main rejections</th></tr></thead><tbody>
+<tr><th><code>GET /health</code></th><td data-label="Request">None.</td><td data-label="Response"><code>{ ok, service: "coordinator", deployment, auth_seq }</code></td><td data-label="Main rejections">503 with the freeze state name while frozen.</td></tr>
+<tr><th><code>GET /bootstrap.json</code>, <code>GET /bootstrap</code></th><td data-label="Request">None. Both paths serve the same document.</td><td data-label="Response"><code>{ genesis, signed_checkpoint, active_gateway, governance }</code>, described below.</td><td data-label="Main rejections">404 when no checkpoint has reached its witness threshold; 503 in <code>backup_restore</code>.</td></tr>
+<tr><th><code>GET /checkpoint</code></th><td data-label="Request">None.</td><td data-label="Response">The newest checkpoint that has reached the witness threshold stored with it, as signed note text including cosignature lines. A note carries at most 65 signature lines: the coordinator's and up to 64 cosignatures.</td><td data-label="Main rejections">404 when none exists; 503 in <code>backup_restore</code>.</td></tr>
+<tr><th><code>GET /checkpoint/head</code></th><td data-label="Request">None.</td><td data-label="Response">The newest coordinator-signed note, whether or not witnessed, and the header <code>X-Proxeny-Control-Seq</code>.</td><td data-label="Main rejections">503 in <code>backup_restore</code>.</td></tr>
+<tr><th><code>GET /checkpoints/{tree_size}</code></th><td data-label="Request">Path: canonical decimal tree size.</td><td data-label="Response">The signed note stored for that size.</td><td data-label="Main rejections">404 <code>Record not found</code>; 503 in <code>backup_restore</code>.</td></tr>
+<tr><th><code>GET /tile/{path}</code></th><td data-label="Request">Path: a tile path in the C2SP tlog-tiles layout, <code>&lt;level&gt;/&lt;index&gt;</code> for hash tiles or <code>data/&lt;index&gt;</code> for leaf bundles, with <code>xNNN</code> directory segments and an optional <code>.p/&lt;width&gt;</code> suffix of 1 to 255.</td><td data-label="Response">Tile bytes; 256 entries per full tile. Full tiles carry <code>Cache-Control: public, max-age=31536000, immutable</code>.</td><td data-label="Main rejections">400 <code>Invalid tile path</code>, <code>Noncanonical tile path</code>; 404 <code>Tile outside snapshot</code>.</td></tr>
+<tr><th><code>GET /blobs/{digest}</code></th><td data-label="Request">Path: SHA-256 hex. Gated, scope <code>blob-fetch</code>.</td><td data-label="Response">The companion blob whose SHA-256 is the digest.</td><td data-label="Main rejections">404 <code>Record not found</code>; pre-gate errors; 503 in <code>backup_restore</code>.</td></tr>
+<tr><th><code>GET /state-log/evidence/{seq}</code></th><td data-label="Request">Path: leaf position.</td><td data-label="Response">The detached authorization JSON stored with an <code>AuthorityGov</code>, <code>Moderation</code> or <code>ModAccept</code> leaf.</td><td data-label="Main rejections">404 <code>Missing leaf evidence</code> for other leaf classes and for unknown positions; 503 in <code>backup_restore</code>.</td></tr>
+<tr><th><code>POST /state-log/cosign</code></th><td data-label="Request"><code>{ tree_size, line }</code>. <code>tree_size</code> is a JSON number naming a stored checkpoint; <code>line</code> is one witness signature line of a C2SP <code>cosignature/v1</code> over it. The witness is looked up by name in the witness set recorded with that checkpoint.</td><td data-label="Response"><code>{"ok":true}</code></td><td data-label="Main rejections">404 <code>Record not found</code> for an unknown size; <code>Unknown witness</code>, <code>Invalid cosignature</code>, <code>Duplicate witness</code>; 503 in <code>backup_restore</code>.</td></tr>
+</tbody></table></div>
+<p>For a work-token blob fetch, the submission's <code>epoch</code> MUST be the coordinator's live epoch, or the highest opened epoch when none is live, or the genesis initial epoch when none has been opened. <code>GET /checkpoint</code>, <code>GET /checkpoint/head</code> and <code>GET /bootstrap</code> first sign a checkpoint over any leaves that have been waiting for the checkpoint interval.</p>
+
+<h3 id="bootstrap-document">Bootstrap document</h3>
+<p>The bootstrap document gives a new client everything needed to verify the log's current authority without replaying every leaf first: the genesis record, the latest witnessed checkpoint, and the governance records below that checkpoint, each with its payload and detached authorization.</p>
+<div class="code-panel"><div class="code-head"><span>GET /v2/bootstrap.json</span><span>response</span></div><pre><code>{
+  <span class="s">"genesis"</span>: {
+    <span class="s">"deployment_id"</span>, <span class="s">"origin"</span>, <span class="s">"coord_checkpoint_pk"</span>, <span class="s">"admin_set"</span>, <span class="s">"policy"</span>,
+    <span class="s">"witnesses"</span>, <span class="s">"transport_mode"</span>, <span class="s">"recovery_root_pk"</span>, <span class="s">"initial_epoch"</span>,
+    <span class="s">"directory"</span>, <span class="s">"bans"</span>,
+    <span class="s">"verifying_key_digests"</span>           <span class="c">// SHA-256 of the three circuit verifying keys</span>
+  },
+  <span class="s">"signed_checkpoint"</span>: <span class="s">"&lt;signed note text&gt;"</span>,
+  <span class="s">"active_gateway"</span>: null,             <span class="c">// or a record, same shape as below</span>
+  <span class="s">"governance"</span>: [
+    {                                 <span class="c">// aux_json: the detached authorization</span>
+      <span class="s">"leaf"</span>: { <span class="s">"raw_leaf"</span>: <span class="s">"&lt;hex&gt;"</span>, <span class="s">"aux_json"</span>: [ <span class="s">"quorum"</span>, { ... } ] },
+      <span class="s">"payload"</span>: <span class="s">"&lt;hex of the companion blob&gt;"</span>
+    }
+  ]
+}</code></pre></div>
+<p><code>signed_checkpoint</code> is the same note that <code>GET /checkpoint</code> returns. <code>active_gateway</code> is the latest <code>GatewayConfig</code> record whose <code>valid_from_seq</code> is below the checkpoint's tree size; the reference coordinator never appends one, so it is always <code>null</code>. <code>governance</code> contains, in log order and only for leaves below the checkpoint's tree size, every <code>AuthorityGov</code> record except those of kind <code>RecoveryPropose</code> and <code>RecoveryCancel</code>: that is, every record that advances <code>auth_seq</code>. Each entry carries the raw leaf, the detached authorization stored with it (<code>aux_json</code>, in the form for its kind, for example <code>["open", ...]</code> for <code>OpenEpoch</code>) and the companion blob. The list includes one <code>OpenEpoch</code> record per epoch, each with its frozen ban list and admin key wraps, so the document grows with every epoch opened. The document is a convenience and is not self-authenticating: a client MUST compare the genesis against a pin obtained out of band and verify each record's inclusion and signatures. See <a href="client.html">Client</a>.</p>
+</section>
+
+<section id="routes-admission">
+<h2>Routes: admission</h2>
+<p><strong>Admission</strong> adds a person's directory identifier to the community's directory, which makes them eligible to enroll in later epochs. An admin authorises it by signing an <strong>admission certificate</strong>. Because a newly admitted person cannot yet prove membership, they also need the current board key handed to them once; these routes carry that key as an opaque <strong>handoff wrap</strong> that only the newcomer can open. The flows are specified in <a href="membership.html">Membership</a>. None of these routes is gated except the bulk wrap page fetch.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Route</th><th>Request</th><th>Response</th><th>Main rejections</th></tr></thead><tbody>
+<tr><th><code>POST /invites</code></th><td data-label="Request"><code>{ code_hash, e_mint, valid_epochs, wrapped_board_key, signature }</code>. <code>valid_epochs</code> is a JSON number here and a decimal string inside the signed value; <code>wrapped_board_key</code> is hex. <code>signature</code> is one admin's indexed hybrid signature over <code>["proxeny-invite-v2", deployment_id, e_mint, code_hash, valid_epochs, sha256(wrapped_board_key)]</code>.</td><td data-label="Response"><code>{"ok":true}</code></td><td data-label="Main rejections"><code>Empty invite validity window</code>, <code>Invite mint epoch differs from live epoch</code>, <code>Unknown admin signer</code>; 409 for a repeated <code>code_hash</code>.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/claim</code></th><td data-label="Request"><code>{ code_hash, cert }</code>. <code>cert</code> is an admission certificate for the invite.</td><td data-label="Response"><code>{ wrapped_board_key, e_mint }</code>, the wrap in hex. The first claim appends an <code>Admission</code> leaf.</td><td data-label="Main rejections"><code>Wrong admission epoch</code>, <code>Invite code mismatch</code>, <code>Admission validity differs from invite</code>; 404 for an unknown invite; 409 <code>Invite already claimed</code>; 410 <code>Invite wrap expired or acknowledged</code>.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/claim/ack</code></th><td data-label="Request"><code>{ code_hash, directory_id_hash, cert_digest }</code></td><td data-label="Response"><code>{"ok":true}</code>. The coordinator erases the stored wrap.</td><td data-label="Main rejections"><code>Invite acknowledgment mismatch</code>.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/direct-admit</code></th><td data-label="Request"><code>{ cert, handoff_key_hash, wrapped_board_key, signature }</code>. One admin signs <code>["proxeny-direct-handoff-v2", deployment_id, cert_digest, handoff_key_hash, sha256(wrapped_board_key)]</code>.</td><td data-label="Response"><code>{"log_seq":"N"}</code>. Appends an <code>Admission</code> leaf.</td><td data-label="Main rejections"><code>Expected a direct admission</code>, <code>Wrong admission epoch</code>, <code>Unknown admin signer</code>.</td></tr>
+<tr><th><code>GET /epochs/{epoch}/direct-admit/{hash}</code></th><td data-label="Request">Path: <code>handoff_key_hash</code> in hex.</td><td data-label="Response">The wrap bytes.</td><td data-label="Main rejections">404 <code>Record not found</code>.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/migration-wraps</code></th><td data-label="Request"><code>{ wraps: [{ handoff_key_hash, wrapped_board_key }], issued_at, signature }</code>. <code>issued_at</code> is a JSON number of Unix seconds, carried as a decimal string inside the signed value. Large body limit. One admin signs <code>["proxeny-migration-wraps-v2", deployment_id, epoch, issued_at, [[handoff_key_hash, sha256(wrap)], ...]]</code>.</td><td data-label="Response"><code>{"ok":true}</code></td><td data-label="Main rejections"><code>Invalid migration issue time</code>, <code>Empty migration wrap batch</code>, <code>Unknown admin signer</code>; 409 for a repeated <code>handoff_key_hash</code> in the epoch.</td></tr>
+<tr><th><code>GET /epochs/{epoch}/migration-wraps/{page}</code></th><td data-label="Request">Path: page index. Gated, scope <code>migration-wraps-fetch</code>.</td><td data-label="Response">A 524,288-byte padded page in the <a href="#routes-content">content page</a> layout, whose <code>items</code> are <code>{ handoff_key_hash, wrapped_board_key }</code> records in hex, ordered by hash. Page 0 of an empty collection is an empty page.</td><td data-label="Main rejections">404 <code>Missing page</code>; pre-gate errors.</td></tr>
+</tbody></table></div>
+<p>Notes on behaviour:</p>
+<ul>
+<li>An invite claim is valid on the route of the live epoch, or of the certificate's <code>e_mint</code> when no epoch is live yet. A direct admission uses the route of the certificate's <code>e_mint</code>. The same claimant may repeat an identical claim and receive the same wrap until the handoff expires; a different claimant gets 409.</li>
+<li>An invite can be created only with <code>e_mint</code> equal to the live epoch, when one exists. An unclaimed invite is erased once the live epoch is <code>valid_epochs</code> or more past <code>e_mint</code>.</li>
+<li>Invite and direct handoff wraps are kept for 15 minutes after the claim or admission, rounded up to a whole minute, and are erased on acknowledgment or expiry.</li>
+<li>The <code>migration-wraps</code> routes carry admin-signed batches of handoff wraps that are not tied to an invite or to an <code>Admission</code> leaf. Each entry is addressed by a <code>handoff_key_hash</code> that the coordinator does not interpret, and a recipient looks for its own entry in the padded pages. <code>issued_at</code> MUST NOT be in the future, and a batch expires 30 days after it.</li>
+</ul>
+</section>
+
+<section id="routes-enrollment">
+<h2>Routes: enrollment and personas</h2>
+<p>In each epoch a member <strong>enrolls</strong> by submitting a zero-knowledge proof that they are in the admission tree and not banned, together with a fresh anonymous commitment. The coordinator periodically <strong>seals</strong> the accepted commitments into an enrollment tree. A member then <strong>claims</strong> up to two personas with a second proof. The proofs and their public inputs are specified in <a href="circuits.html">Circuits</a> and <a href="membership.html">Membership</a>.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Route</th><th>Request</th><th>Response</th><th>Main rejections</th></tr></thead><tbody>
+<tr><th><code>GET /epochs/{epoch}/pow-params</code></th><td data-label="Request">None. Not gated.</td><td data-label="Response"><code>{ epoch, pow_bits }</code>, with <code>pow_bits</code> a JSON number, and the header <code>X-Proxeny-PoW-Bits</code>.</td><td data-label="Main rejections">None specific. The epoch is not checked for existence.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/join</code></th><td data-label="Request">A canonical enrollment record: <code>{ commitment_c, r_root, link_tag_l, ban_list_digest, proof, ban_chunks }</code>. Gated, scope <code>proof-submit</code>, bound to <code>link_tag_l</code>.</td><td data-label="Response"><code>{"ok":true}</code>. The enrollment is queued for the next seal.</td><td data-label="Main rejections">409 when the same link tag or commitment is already queued; <code>Unknown epoch</code>, <code>Inactive epoch</code>, <code>Unknown admission prefix</code>, <code>Repeated enrollment link tag</code>, <code>Join ban list digest mismatch</code>, <code>Missing or extra overflow ban chunk</code>, <code>Invalid join proof</code>.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/seal</code></th><td data-label="Request">Empty command with an operator signature for action <code>["seal", epoch]</code>.</td><td data-label="Response"><code>{"log_seq":"N"}</code>, the position of the last <code>EnrollmentSeal</code> leaf appended. A seal holds at most 1,024 enrollments; a longer queue is split across consecutive leaves.</td><td data-label="Main rejections"><code>No pending enrollments</code>; operator signature errors.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/activate</code></th><td data-label="Request">Empty command with an operator signature for action <code>["activate", epoch]</code>.</td><td data-label="Response"><code>{"log_seq":"N"}</code>. Appends an <code>EpochActivate</code> leaf; the epoch becomes live. The same transaction appends a <code>PollSeal</code> leaf for every unsealed poll of the epoch that was live before.</td><td data-label="Main rejections">404 <code>Epoch never opened</code>; 425 <code>Premature activation</code>; 409 <code>Epoch unavailable for activation</code>.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/persona-claims</code></th><td data-label="Request">A canonical claim record: <code>{ claim_gate_inputs, kem_pub_e, wrap_owner_pk_e, proof, ban_chunks }</code>, plus the headers <code>X-Proxeny-Persona-Slot</code> (<code>0</code> or <code>1</code>), <code>X-Proxeny-Persona-Key</code> (64 hex) and <code>X-Proxeny-Persona-Sig</code> (128 hex). Gated, scope <code>proof-submit</code>, bound to the claim's link tag.</td><td data-label="Response"><code>{"log_seq":"N"}</code>. Appends a <code>PersonaClaim</code> leaf.</td><td data-label="Main rejections"><code>Missing persona claim header</code>, <code>Invalid persona slot</code>, <code>Claim outside seal window</code>, <code>Repeated claim link tag</code>, <code>Repeated claim nullifier</code>, <code>Claim public inputs mismatch</code>, <code>Invalid persona claim proof</code>.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/persona-names</code></th><td data-label="Request"><code>{ claim_seq, persona_pk, ciphertext, persona_sig }</code>. <code>ciphertext</code> is 28 to 256 bytes of hex: the encrypted handle. Not gated.</td><td data-label="Response"><code>{"log_seq":"N"}</code>. Appends a <code>PersonaName</code> leaf.</td><td data-label="Main rejections"><code>Persona name outside live epoch</code>, <code>Persona already named</code>, <code>Persona name claim mismatch</code>.</td></tr>
+</tbody></table></div>
+<p><code>claim_gate_inputs</code> holds the claim circuit's public inputs: <code>d_hash</code>, <code>epoch</code>, <code>slot</code>, <code>merkle_root_e</code>, <code>tag_nonce</code>, <code>persona_tag</code>, <code>persona_pk_field</code>, <code>kem_pub_field</code>, <code>nullifier</code>, <code>link_tag_l</code>, and the 16-entry arrays <code>packed_tag_nonce</code> and <code>banned_tag</code>. Each element of <code>ban_chunks</code> is <code>{ chunk_index, entries, proof }</code> with 32 entries.</p>
+<p>The coordinator runs seal and activation itself on a timer: it checks every 3 seconds, activates the most recently opened epoch once its opening time arrives, and seals pending enrollments when at least 300 seconds have passed since the last seal. On every check the timer also erases expired handoff wraps and expired contact exchanges. While appends are frozen it still performs that erasure, but it does not activate, seal or sign checkpoints. The two operator routes exist so that an operator can trigger the same steps on demand.</p>
+</section>
+
+<section id="routes-wraps">
+<h2>Routes: board key wraps</h2>
+<p>A <strong>wrap</strong> is an epoch's board key encrypted to one member's per-epoch KEM key. Admins and existing members upload wraps for personas that have claimed in the new epoch; each member downloads fixed-size pages and looks for their own. The scheme is specified in <a href="cryptography.html">Cryptography</a> and <a href="membership.html">Membership</a>. All routes here are gated.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Route</th><th>Request</th><th>Response</th><th>Main rejections</th></tr></thead><tbody>
+<tr><th><code>POST /epochs/{epoch}/wraps</code></th><td data-label="Request">A canonical batch <code>{ epoch, records, auth }</code>, described below. Scope <code>blob-upload</code>. Optional header <code>X-Proxeny-Checkpoint</code>: base64 of a signed checkpoint note the uploader verified.</td><td data-label="Response"><code>{ outcomes: [...] }</code>, one per record: <code>inserted</code>, <code>admin_overwrote_member</code>, <code>admin_updated</code> or <code>skipped_existing_for_member</code>.</td><td data-label="Main rejections"><code>Wrong wrap epoch</code>, <code>Unknown wrap recipient</code>, <code>Wrap recipient is not a primary claim</code>, <code>Invalid wrap recipient binding</code>, <code>Wrap recipient is suspended</code>, <code>Stale admin wrap authority sequence</code>, <code>Repeated admin wrap batch nonce</code>, <code>Repeated wrap batch nullifier</code>.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/wraps/delete</code></th><td data-label="Request"><code>{ epoch, claim_seq, kem_pub_field, wrap_digest, owner_sig }</code>, signed by the recipient's wrap owner key. Scope <code>blob-upload</code>.</td><td data-label="Response"><code>{"ok":true}</code></td><td data-label="Main rejections"><code>Wrong wrap epoch</code>; 404 <code>Missing wrap</code>; <code>Wrap deletion digest mismatch</code>; <code>Invalid Ed25519 signature</code>.</td></tr>
+<tr><th><code>GET /epochs/{epoch}/wraps/{page}</code></th><td data-label="Request">Path: page index. Scope <code>wraps-fetch</code>.</td><td data-label="Response">A 524,288-byte page: canonical JSON <code>{ epoch, page_index, total_pages, records }</code>, right-padded with spaces, with records ordered by <code>claim_seq</code>.</td><td data-label="Main rejections">404 <code>Unknown epoch</code>, <code>Missing wrap page</code>.</td></tr>
+<tr><th><code>GET /epochs/{epoch}/wrap-bitmap</code></th><td data-label="Request">None. Scope <code>wraps-fetch</code>.</td><td data-label="Response"><code>{ epoch, slot_count, bitmap_hex }</code> padded to 2,048, 8,192 or 32,768 bytes, and the header <code>X-Proxeny-Total-Pages</code>.</td><td data-label="Main rejections">404 <code>Unknown epoch</code>.</td></tr>
+</tbody></table></div>
+<div class="code-panel"><div class="code-head"><span>Wrap batch</span><span>POST /v2/epochs/{epoch}/wraps</span></div><pre><code>{
+  <span class="s">"epoch"</span>: <span class="s">"7"</span>,
+  <span class="s">"records"</span>: [
+    {
+      <span class="s">"epoch"</span>: <span class="s">"7"</span>,
+      <span class="s">"claim_seq"</span>: <span class="s">"412"</span>,               <span class="c">// recipient's primary PersonaClaim</span>
+      <span class="s">"kem_pub_field"</span>: <span class="s">"&lt;decimal&gt;"</span>,     <span class="c">// field hash of the recipient's KEM key</span>
+      <span class="s">"wrapper_role"</span>: <span class="s">"member"</span>,         <span class="c">// "admin" or "member"</span>
+      <span class="s">"xwing_ct"</span>: <span class="s">"&lt;1496 base64 chars&gt;"</span>,
+      <span class="s">"aead_nonce"</span>: <span class="s">"&lt;24 hex&gt;"</span>,
+      <span class="s">"wrapped_board_key"</span>: <span class="s">"&lt;96 hex&gt;"</span>   <span class="c">// 32-byte key plus 16-byte tag</span>
+    }
+  ],
+  <span class="s">"auth"</span>: { <span class="s">"mode"</span>: <span class="s">"Member"</span>, <span class="s">"batch_slot"</span>, <span class="s">"merkle_root_e"</span>, <span class="s">"nullifier"</span>,
+            <span class="s">"semaphore_proof"</span> }
+  <span class="c">// or: { "mode": "Admin", "auth_seq", "batch_nonce", "signer" }</span>
+}</code></pre></div>
+<p>A member batch is authorised by an anonymous membership proof, holds at most 3 records, and uses one of 16 <code>batch_slot</code> values, which bounds how many batches one member can upload per epoch. An admin batch is signed by one admin, names the current authority sequence and a fresh 16-byte <code>batch_nonce</code>, and may overwrite a wrap that a member uploaded. A member batch whose recipient already has a wrap leaves that wrap in place and reports <code>skipped_existing_for_member</code>. In either mode, a batch that names a recipient whose persona is suspended by an unrevoked ban is rejected as a whole with <code>Wrap recipient is suspended</code>; a wrap stored before the ban stays in the pages. The coordinator checks that the checkpoint supplied in <code>X-Proxeny-Checkpoint</code>, or else the latest witnessed checkpoint, verifies under the current checkpoint key and witness threshold, matches its own log, and already covers the epoch's opening and each recipient's claim (<code>Wrap checkpoint omits epoch opening</code>, <code>Wrap checkpoint omits recipient claim</code>).</p>
+<p class="callout limit"><strong>Limit.</strong> The coordinator cannot check that a wrap decrypts to the right key. A recipient verifies an unwrapped key against the epoch's key commitment in the log and may delete a bad wrap so that another can be uploaded.</p>
+</section>
+
+<section id="routes-content">
+<h2>Routes: content and polls</h2>
+<p>Content is ciphertext under keys derived from the epoch's board key. The coordinator stores it in five feeds and serves each feed as fixed-size pages so that response size does not reveal how much a page holds. Formats are specified in <a href="content.html">Content</a>. All routes here are gated.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Route</th><th>Request</th><th>Response</th><th>Main rejections</th></tr></thead><tbody>
+<tr><th><code>POST /content/{kind}</code></th><td data-label="Request"><code>kind</code> is <code>board</code>, <code>comments</code>, <code>responses</code>, <code>mailbox</code> or <code>polls</code>. Body below. Scope <code>blob-upload</code> at the live epoch.</td><td data-label="Response"><code>{"ok":true}</code></td><td data-label="Main rejections">404 <code>Unknown content kind</code>; 403 <code>No live epoch</code>; others below.</td></tr>
+<tr><th><code>POST /content/{kind}/anonymous</code></th><td data-label="Request"><code>kind</code> is <code>board</code> or <code>responses</code>. Body <a href="#anonymous-content">below</a>; it MUST NOT contain <code>claim_seq</code> or <code>persona_sig</code>. Scope <code>blob-upload</code> at the live epoch.</td><td data-label="Response"><code>{"ok":true}</code></td><td data-label="Main rejections">404 <code>Unknown content kind</code>; 403 <code>No live epoch</code>; 400 <code>Anonymous content not supported for this kind</code>, <code>Anonymous content must not include author claim or signature</code>; others below.</td></tr>
+<tr><th><code>GET /epochs/{epoch}/content/{kind}?page=N</code></th><td data-label="Request">Query: exactly <code>page=N</code>, or none for page 0. Scope <code>read-fetch</code>.</td><td data-label="Response">A 524,288-byte page, below. Items are ordered by <code>created_at</code>, then <code>object_id</code>. Page 0 of an empty feed, or of an epoch the coordinator does not know, is an empty page.</td><td data-label="Main rejections">400 <code>Expected page query</code>; 404 <code>Unknown content kind</code>, <code>Missing page</code>.</td></tr>
+<tr><th><code>POST /content/polls/vote</code></th><td data-label="Request"><code>{ poll_id, epoch, merkle_root_e_p, nullifier, encrypted_choice, semaphore_proof }</code>. <code>encrypted_choice</code> is base64 of 1 to 256 bytes. Scope <code>blob-upload</code> at the live epoch.</td><td data-label="Response"><code>{"ok":true}</code></td><td data-label="Main rejections"><code>Invalid vote epoch or ciphertext</code>; 409 for a repeated nullifier.</td></tr>
+</tbody></table></div>
+<div class="code-panel"><div class="code-head"><span>Content submission</span><span>POST /v2/content/{kind}</span></div><pre><code>{
+  <span class="s">"epoch"</span>: <span class="s">"7"</span>,
+  <span class="s">"object_id"</span>: <span class="s">"&lt;64 hex&gt;"</span>,
+  <span class="s">"target_hash"</span>: <span class="s">"&lt;64 hex&gt;"</span>,     <span class="c">// comments, responses, mailbox: required</span>
+                                 <span class="c">// board, polls: null</span>
+  <span class="s">"ciphertext"</span>: <span class="s">"&lt;hex&gt;"</span>,
+  <span class="s">"claim_seq"</span>: <span class="s">"412"</span>,            <span class="c">// author's primary PersonaClaim</span>
+  <span class="s">"persona_sig"</span>: <span class="s">"&lt;128 hex&gt;"</span>,
+  <span class="s">"merkle_root"</span>: <span class="s">"&lt;decimal&gt;"</span>,    <span class="c">// a recent sealed enrollment root</span>
+  <span class="s">"nullifier"</span>: <span class="s">"&lt;decimal&gt;"</span>,
+  <span class="s">"proof"</span>: <span class="s">"&lt;512 hex&gt;"</span>          <span class="c">// Semaphore Groth16 proof, 256 bytes</span>
+}
+
+<span class="c">// persona_sig is Ed25519 over canonical:</span>
+[ <span class="s">"proxeny-content-v2"</span>, deployment_id, epoch, tag, object_id, target_hash,
+  sha256(ciphertext), claim_seq, merkle_root, nullifier ]
+<span class="c">// tag: "post" | "comment" | "response" | "mailbox" | "poll"</span>
+<span class="c">// Semaphore scope:</span>
+[ <span class="s">"proxeny-content-scope-v2"</span>, deployment_id, epoch, tag, object_id ]</code></pre></div>
+<p>A submission to <code>POST /content/{kind}</code> is accepted only from a primary persona claimed in the live epoch that is neither banned nor muted, and it also carries an anonymous membership proof against one of the three most recent enrollment seal roots. The request names the author's persona claim, so the coordinator sees which persona wrote each item sent this way; the <code>comments</code>, <code>mailbox</code> and <code>polls</code> feeds accept no other route. The main rejections are <code>Wrong content epoch</code>, <code>Unknown author claim</code>, <code>Content requires primary persona claim</code>, <code>Inactive author claim</code>, <code>Persona muted by moderation</code>, <code>Empty content ciphertext</code>, <code>Missing content target</code>, <code>Unexpected content target</code>, <code>Invalid content signature</code>, <code>Proof outside live enrollment seal window</code> and <code>Invalid Semaphore membership proof</code>. A comment's <code>target_hash</code> must name an existing board post of the same epoch (404). The route has no per-persona count for the <code>board</code>, <code>comments</code>, <code>responses</code> and <code>mailbox</code> feeds: a persona in good standing may store any number of items, each under a fresh object identifier, subject only to the lane's shared request budget and the body limit. The coordinator stores no author with those items and no count of them. A persona may create at most 8 polls per epoch (429 <code>Poll cap exceeded</code>), the one per-persona quota on this route. A poll identifier that was already sealed is refused with <code>Poll ID already sealed</code>. Reusing an object identifier or nullifier returns 409 with code <code>constraint_conflict</code>.</p>
+<h3 id="anonymous-content">Anonymous submission</h3>
+<p><code>POST /content/{kind}/anonymous</code> stores an item on the authority of a membership proof alone. The request names no persona claim and carries no persona signature, so the coordinator learns that some member enrolled in the live epoch wrote the item, not which persona did. As with any request, it sees the arrival time and the network address the request came from. The route accepts the <code>board</code> and <code>responses</code> feeds only. The stored item and its page entry have the same shape as for a named submission, and the page entry of an item stored through this route carries <code>"submission_route": "anonymous"</code>. Each member can use it at most 64 times per epoch in each of the two feeds: the request names one of 64 numbered slots, and the proof's nullifier is fixed by the member's enrollment secret, the epoch, the feed and the slot. The reference client uses this route for posts and listings published without a handle, for edits and deletions of those, for anonymous private replies and for anonymous abuse reports; see <a href="content.html">Content</a> and <a href="messaging.html">Messaging</a>.</p>
+<div class="code-panel"><div class="code-head"><span>Anonymous content submission</span><span>POST /v2/content/{kind}/anonymous</span></div><pre><code>{
+  <span class="s">"epoch"</span>: <span class="s">"7"</span>,
+  <span class="s">"object_id"</span>: <span class="s">"&lt;64 hex&gt;"</span>,
+  <span class="s">"target_hash"</span>: <span class="s">"&lt;64 hex&gt;"</span>,     <span class="c">// required for responses; null for board</span>
+  <span class="s">"ciphertext"</span>: <span class="s">"&lt;hex&gt;"</span>,
+  <span class="s">"anon_slot"</span>: <span class="s">"17"</span>,              <span class="c">// decimal string, "0" to "63"</span>
+  <span class="s">"merkle_root"</span>: <span class="s">"&lt;decimal&gt;"</span>,    <span class="c">// a recent sealed enrollment root</span>
+  <span class="s">"nullifier"</span>: <span class="s">"&lt;decimal&gt;"</span>,
+  <span class="s">"proof"</span>: <span class="s">"&lt;512 hex&gt;"</span>          <span class="c">// Semaphore Groth16 proof, 256 bytes</span>
+}
+
+<span class="c">// Semaphore message:</span>
+[ <span class="s">"proxeny-anon-content-v2"</span>, deployment_id, epoch, tag, object_id, target_hash,
+  sha256(ciphertext), anon_slot, merkle_root, nullifier ]
+<span class="c">// tag: "post" for board, "response" for responses</span>
+<span class="c">// Semaphore scope:</span>
+[ <span class="s">"proxeny-anon-content-slot-v2"</span>, deployment_id, epoch, tag, anon_slot ]</code></pre></div>
+<p>The message and scope are reduced to proof signals in the same way as for a named submission, and <code>anon_slot</code> appears in both as the same decimal string that the body carries. Their domain tags differ from those of the named route, so a proof made for one route does not verify on the other. The scope does not contain the <code>object_id</code>: a member has exactly one nullifier for each combination of epoch, feed and slot, whatever the item. The request passes the pre-gate first, and a work token is spent even if the body is then rejected. The body checks, in the order the coordinator applies them, and their rejections are:</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Check</th><th>Rejection</th></tr></thead><tbody>
+<tr><th>The body has no <code>claim_seq</code> key and no <code>persona_sig</code> key. A key whose value is <code>null</code> still counts as present.</th><td data-label="Rejection">400 <code>Anonymous content must not include author claim or signature</code></td></tr>
+<tr><th><code>anon_slot</code> is a JSON string holding a canonical decimal integer: no sign, no leading zeros, and within 16 bits.</th><td data-label="Rejection">400 <code>Invalid anonymous slot</code></td></tr>
+<tr><th><code>epoch</code> is the live epoch.</th><td data-label="Rejection">400 <code>Wrong content epoch</code></td></tr>
+<tr><th>The path <code>kind</code> is <code>board</code> or <code>responses</code>.</th><td data-label="Rejection">400 <code>Anonymous content not supported for this kind</code></td></tr>
+<tr><th><code>anon_slot</code> is below 64.</th><td data-label="Rejection">400 <code>Anonymous slot out of range</code></td></tr>
+<tr><th>The ciphertext is not empty.</th><td data-label="Rejection">400 <code>Empty content ciphertext</code></td></tr>
+<tr><th>A <code>responses</code> item has a <code>target_hash</code>, and a <code>board</code> item has none.</th><td data-label="Rejection">400 <code>Missing content target</code>, <code>Unexpected content target</code></td></tr>
+<tr><th><code>merkle_root</code> is one of the three most recent enrollment seal roots of the live epoch.</th><td data-label="Rejection">400 <code>Proof outside live enrollment seal window</code></td></tr>
+<tr><th>The Semaphore proof verifies for the root, nullifier, message and scope.</th><td data-label="Rejection">400 <code>Invalid Semaphore membership proof</code></td></tr>
+<tr><th>The nullifier has not been stored for this scope in this epoch, that is, the member has not already used this slot in this feed; and <code>object_id</code> is not already stored in the feed for this epoch.</th><td data-label="Rejection">409 <code>Database constraint conflict</code>, code <code>constraint_conflict</code></td></tr>
+</tbody></table></div>
+<p>The proof is verified before the nullifier is recorded, so a request that fails any earlier check does not consume a slot. The 409 response is the same for a used slot and for a repeated <code>object_id</code>. The slots of the two feeds are counted separately, and every item sent through this route consumes one: in <code>board</code>, a post or listing and each edit or deletion of it; in <code>responses</code>, a private reply or an abuse report. A member who has used all 64 slots of a feed cannot write to it through this route again until the next epoch is live.</p>
+<p>The reference client library builds one proof and sends one request per call. The caller supplies either one fixed slot or the set of slots already used, and without a fixed slot the library draws uniformly among the slots outside that set; when none is left it fails with <code>Anonymous write limit reached for this term</code> before proving. It does not try another slot on a 409 or on any other failure: the error is passed to the caller with the attempted slot attached. A client MUST NOT resubmit the same <code>object_id</code> and ciphertext under another slot. The reference client draws the slot itself, records it in the member's device vault, and only then calls the library with that fixed slot, so a slot that was saved stays recorded whether the request is accepted, refused, fails or goes unanswered. The record is best-effort: if no vault is unlocked or the save does not succeed, the request is sent all the same. On a 409 the client reports the conflict and leaves resubmission to the user; a resubmitted item is sealed again with a fresh <code>object_id</code> and a newly drawn slot outside the record. See <a href="content.html#anon-budget">Content</a>.</p>
+<p class="callout limit"><strong>Limit.</strong> This route checks membership and the slot budget, and nothing else. There is no persona claim to test, so a mute or a current-epoch ban of the writer's persona does not block it, and it does not require the writer to have claimed a persona at all: a commitment under a recent enrollment seal root is enough. A muted or banned member therefore keeps the full budget of 64 items per feed for the epoch. Two requests that present the same nullifier come from the same member, and the coordinator sees both, including a request it answers with 409. A client that draws a slot it has already used, for example on a second device that does not hold the first device's slot record or after a slot went unrecorded, therefore shows the coordinator that the stored item and the refused one have one author. This does not identify the persona. The coordinator does not apply the community's posting policy, which it cannot read, and it cannot see whether the ciphertext sent to either content route is anonymous or attributed in form. Those rules are applied by readers; see <a href="governance.html#enforcement">where moderation is enforced</a>.</p>
+<div class="code-panel"><div class="code-head"><span>Content page</span><span>canonical JSON, right-padded with spaces to 524,288 bytes</span></div><pre><code>{
+  <span class="s">"page_index"</span>: <span class="s">"0"</span>,
+  <span class="s">"total_pages"</span>: <span class="s">"3"</span>,
+  <span class="s">"items"</span>: [
+    {
+      <span class="s">"object_id"</span>: <span class="s">"&lt;64 hex&gt;"</span>,
+      <span class="s">"target_hash"</span>: <span class="s">"&lt;64 hex&gt;"</span>,        <span class="c">// or null</span>
+      <span class="s">"created_at"</span>: 1790000040,       <span class="c">// JSON number; Unix seconds, 60 s granularity</span>
+      <span class="s">"visibility"</span>: <span class="s">"visible"</span>,        <span class="c">// or "hidden"</span>
+      <span class="s">"submission_route"</span>: <span class="s">"named"</span>,    <span class="c">// or "anonymous", or null</span>
+      <span class="s">"ciphertext"</span>: <span class="s">"&lt;hex&gt;"</span>
+    }
+  ]
+}</code></pre></div>
+<p><code>visibility</code> reflects hide and unhide moderation actions as the coordinator sees them; it is always <code>visible</code> in the responses and mailbox feeds, which moderation cannot address. It is advisory: hidden items are still served with their ciphertext, and the reference client recomputes visibility from the moderation leaves it has verified. <code>submission_route</code> names the route that stored the item: in the <code>board</code> and <code>responses</code> feeds it is <code>named</code> or <code>anonymous</code>, or JSON <code>null</code> for an item that was stored without a label, and in the other three feeds it is always <code>named</code>. The coordinator assigns it and nothing authenticates it. The reference client rejects a post, listing or listing reply in the anonymous envelope form, and an abuse report marked anonymous, when the entry carries a label other than <code>anonymous</code>; an entry whose label is <code>null</code> or absent is unlabelled and is accepted. The check holds members to the slot budget when the coordinator labels entries truthfully and is no check on the coordinator; see <a href="content.html#route-label">Content</a>. A poll vote is authorised only by an anonymous membership proof, over the message <code>["proxeny-vote-msg-v2", deployment_id, epoch, poll_id, encrypted_choice]</code> with scope <code>["proxeny-poll-v2", deployment_id, epoch, poll_id]</code>, so each member has one nullifier per poll.</p>
+</section>
+
+<section id="routes-intros">
+<h2>Routes: contact exchange</h2>
+<p>A <strong>contact exchange</strong> (an introduction) lets two personas swap encrypted contact packages so that neither receives the other's before both have committed. The coordinator acts as an escrow that releases both packages together. The protocol is specified in <a href="messaging.html">Messaging</a>. All five routes are under <code>/v2/epochs/{epoch}/intros/</code> and all are gated: <code>read-fetch</code> for <code>list</code>, <code>blob-upload</code> for the rest.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Route</th><th>Request</th><th>Main rejections</th></tr></thead><tbody>
+<tr><th><code>POST .../intros/deposit</code></th><td data-label="Request"><code>{ hid, role, req_pk, resp_pk, ciphertext, claim_seq, persona_sig, merkle_root, nullifier, proof }</code>. <code>role</code> is <code>requester</code> or <code>responder</code>; <code>ciphertext</code> is 29 to 8,192 bytes of hex.</td><td data-label="Main rejections"><code>Epoch is not live</code>, <code>Introduction handshake ID mismatch</code>, <code>Introduction ciphertext too short</code>, <code>Introduction ciphertext too large</code>, <code>Introduction requires primary persona claim</code>, <code>Inactive author claim</code>, <code>Persona muted by moderation</code>, <code>Unknown peer claim</code>; 409 <code>Introduction already committed</code>, <code>A package was already deposited for this role</code>.</td></tr>
+<tr><th><code>POST .../intros/accept</code></th><td data-label="Request"><code>{ hid, role, key_wrap, signature }</code>. <code>key_wrap</code> is exactly 1,180 bytes of hex.</td><td data-label="Main rejections"><code>Epoch is not live</code>, <code>Inactive author claim</code>, <code>Persona muted by moderation</code>; 409 <code>Both parties must deposit first</code>, <code>Introduction already accepted with a different key wrap</code>; 403 <code>Invalid introduction signature</code>.</td></tr>
+<tr><th><code>POST .../intros/ack</code></th><td data-label="Request"><code>{ hid, role, signature }</code></td><td data-label="Main rejections">409 <code>Both parties must accept first</code>, also when no such introduction exists; 403 <code>Invalid introduction signature</code>.</td></tr>
+<tr><th><code>POST .../intros/cancel</code></th><td data-label="Request"><code>{ hid, role, signature }</code></td><td data-label="Main rejections">409 <code>Cannot cancel a committed introduction</code>; 404 <code>Introduction not found</code>; 403 <code>Invalid introduction signature</code>.</td></tr>
+<tr><th><code>POST .../intros/list</code></th><td data-label="Request"><code>{ persona_pk, timestamp, signature }</code>. <code>timestamp</code> is a JSON number of Unix seconds within 300 seconds of the coordinator's clock. The persona signs <code>["proxeny-intro-list-v3", deployment_id, epoch, persona_pk, timestamp]</code>.</td><td data-label="Main rejections"><code>Expired introduction list timestamp</code>; 403 <code>Invalid introduction list signature</code>.</td></tr>
+</tbody></table></div>
+<p><code>hid</code> identifies the pair: the SHA-256 of canonical <code>["proxeny-intro-hid-v2", deployment_id, epoch, key_a, key_b]</code>, with the two persona keys in ascending byte order; the requester is the party with the lower key. Deposit, accept, ack and cancel return the status object of the introduction after the request (with <code>exists</code> false once it has been erased). <code>list</code> returns <code>{ epoch, intros }</code>, newest first, where each entry is a status object:</p>
+<div class="code-panel"><div class="code-head"><span>Introduction status</span><span>element of intros</span></div><pre><code>{
+  <span class="s">"exists"</span>, <span class="s">"hid"</span>, <span class="s">"epoch"</span>, <span class="s">"req_pk"</span>, <span class="s">"resp_pk"</span>,
+  <span class="s">"has_req_deposit"</span>, <span class="s">"has_resp_deposit"</span>,
+  <span class="s">"req_pkg_hash"</span>, <span class="s">"resp_pkg_hash"</span>,
+  <span class="s">"req_accepted"</span>, <span class="s">"resp_accepted"</span>, <span class="s">"committed"</span>,
+  <span class="s">"req_acked"</span>, <span class="s">"resp_acked"</span>,
+  <span class="s">"req_ciphertext"</span>, <span class="s">"resp_ciphertext"</span>,     <span class="c">// hex; null until committed</span>
+  <span class="s">"req_key_wrap"</span>, <span class="s">"resp_key_wrap"</span>          <span class="c">// hex; null until committed</span>
+}</code></pre></div>
+<p>The exchange commits when both parties have accepted. Before that the coordinator returns only package hashes, never the packages or key wraps. An acknowledgment erases the other party's stored package and key wrap, and the record is deleted once both have acknowledged; a cancel deletes the record. Deposit and accept require the route epoch to be live. A deposit is accepted only if the other party's key is the key of a primary persona claim in that epoch (<code>Unknown peer claim</code>). Acknowledge and cancel only erase stored data: they are also accepted for an epoch that is no longer live and while appends are frozen. The coordinator deletes an exchange on its own once its epoch is more than three behind the live epoch, or 30 days after its first deposit, whichever comes first.</p>
+<p>The <code>signature</code> on accept, ack and cancel is an Ed25519 signature by the persona key stored for the caller's <code>role</code>. Each signed value names both package hashes, so a signature made for one exchange cannot be replayed against a later exchange between the same pair in the same epoch.</p>
+<div class="code-panel"><div class="code-head"><span>Accept, ack and cancel signing values</span><span>canonical JSON arrays</span></div><pre><code>[ <span class="s">"proxeny-intro-accept-v3"</span>, deployment_id, epoch, hid, role,
+  req_pkg_hash, resp_pkg_hash, sha256(key_wrap) ]
+[ <span class="s">"proxeny-intro-ack-v3"</span>,    deployment_id, epoch, hid, role,
+  req_pkg_hash, resp_pkg_hash ]
+[ <span class="s">"proxeny-intro-cancel-v3"</span>, deployment_id, epoch, hid, role,
+  req_pkg_hash, resp_pkg_hash ]
+<span class="c">// hashes are 64 hex; in a cancel, a package not yet deposited is ""</span></code></pre></div>
+</section>
+
+<section id="routes-governance">
+<h2>Routes: governance and moderation</h2>
+<p>These routes append the leaves that change who holds authority and what moderators have done. The coordinator verifies each submission with the same rules clients apply on replay, so it will not append a leaf that clients would reject. Record formats, signing values and every validity rule are in <a href="governance.html">Governance and moderation</a>. None of these routes is gated; they are protected by signature verification.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Route</th><th>Request</th><th>Response</th><th>Main rejections</th></tr></thead><tbody>
+<tr><th><code>POST /governance</code></th><td data-label="Request"><code>{ record, authorization }</code>. <code>record</code> is an <code>AuthorityGovRecord</code> <code>{ nonce, expected_auth_seq, payload }</code>; <code>authorization</code> is the detached form for its kind, for example <code>["quorum", cert]</code>. Large body limit.</td><td data-label="Response"><code>{"log_seq":"N"}</code>. The coordinator signs a checkpoint in the same transaction.</td><td data-label="Main rejections"><code>Stale governance action</code>, <code>Repeated governance nonce</code>, <code>Insufficient admin signatures</code>, <code>Incorrect governance authorization</code>; 501 <code>OHTTP gateway not enabled</code>; 503 while frozen.</td></tr>
+<tr><th><code>POST /moderation</code></th><td data-label="Request"><code>{ action, nonce, authorization }</code>. <code>action</code> is a moderation payload tagged by <code>kind</code>; <code>nonce</code> is 32 hex characters; <code>authorization</code> is <code>["moderator", ...]</code>, <code>["admin", ...]</code> or <code>["quorum", ...]</code>.</td><td data-label="Response"><code>{"log_seq":"N"}</code>. The checkpoint that covers the leaf may follow up to 15 seconds later.</td><td data-label="Main rejections"><code>Invalid moderation nonce</code>, <code>Moderation epoch mismatch</code>, <code>Inactive moderator</code>, <code>Moderation cap exceeded</code>, <code>Repeated moderation nonce</code>.</td></tr>
+<tr><th><code>POST /mod-accept</code></th><td data-label="Request"><code>{ persona_pk, keys, signatures, persona_sig }</code>. <code>keys</code> is the moderator hybrid public key <code>{ ed25519, mldsa65 }</code>; <code>signatures</code> is a hybrid signature made with it.</td><td data-label="Response"><code>{"log_seq":"N"}</code></td><td data-label="Main rejections"><code>Moderator lacks live primary claim</code>, <code>Moderator persona already bound</code>, <code>Moderator signing key already bound</code>.</td></tr>
+<tr><th><code>POST /gateway-config</code></th><td data-label="Request">A gateway configuration <code>{ key_id, hpke_config, valid_from_seq }</code> with an operator signature for action <code>["gateway-config", config]</code>.</td><td data-label="Response">None. Always fails.</td><td data-label="Main rejections">400 for a malformed configuration; 503 while frozen; 403 for a missing or bad operator signature; otherwise 501 <code>OHTTP gateway not enabled</code>.</td></tr>
+</tbody></table></div>
+<p>A governance signature names an exact authority sequence, and some name an exact log position. If another leaf lands first, the submission fails with <code>Stale governance action</code> or a prefix mismatch and the admins sign again; there is no server-side queue of partially signed actions.</p>
+</section>
+
+<section id="operator-control">
+<h2>Routes: operator control and restore</h2>
+<p>A small set of routes is reserved for the person who runs the coordinator. They are authenticated with the coordinator's own checkpoint key, so that they can be exposed on the same listener without a separate credential store. They grant no authority over the community: the operations they trigger are ones the coordinator could perform on its own.</p>
+<div class="code-panel"><div class="code-head"><span>X-Proxeny-Operator-Sig</span><span>128 hex; Ed25519 by the checkpoint key</span></div><pre><code>sign(canonical([
+  <span class="s">"proxeny-operator-control-v2"</span>,
+  deployment_id,
+  tree_size,        <span class="c">// decimal string; current published head</span>
+  root_hash,        <span class="c">// 64 hex; current published head</span>
+  action            <span class="c">// array, see table</span>
+]))</code></pre></div>
+<p>The head is the stored checkpoint with the largest tree size, the one <code>GET /checkpoint/head</code> returns. Binding the signature to it makes each request single-purpose: once a newer checkpoint is signed, the signature no longer verifies. <a href="#reseed">Reseed</a> is the one exception: its signature names the checkpoint being loaded instead of the head. A missing header returns 403 <code>Operator signature required</code>, a header that is not 128 hex characters returns 403 <code>Invalid operator signature</code>, and a signature that does not verify returns 403 <code>Invalid operator authorization</code>.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Route</th><th>Action value</th><th>Effect</th></tr></thead><tbody>
+<tr><th><code>POST /state-log/freeze</code></th><td data-label="Action value"><code>["freeze", "witness_transition", control_seq]</code>. Body MUST be <code>{"reason":"witness_transition"}</code>, otherwise 400 <code>Expected witness transition</code>.</td><td data-label="Effect">Signs a checkpoint over pending leaves and enters <code>witness_transition</code>, holding the head still while admins sign a witness change.</td></tr>
+<tr><th><code>POST /state-log/unfreeze</code></th><td data-label="Action value"><code>["unfreeze", "witness_transition", control_seq]</code>. The body is ignored but <code>Content-Type: application/json</code> is required; the reference client sends <code>{}</code>.</td><td data-label="Effect">Returns to <code>active</code> without a change. Requires the frozen head to be unchanged (<code>Expected unchanged witness transition head</code>).</td></tr>
+<tr><th><code>POST /epochs/{epoch}/seal</code></th><td data-label="Action value"><code>["seal", epoch]</code></td><td data-label="Effect">Seals pending enrollments now.</td></tr>
+<tr><th><code>POST /epochs/{epoch}/activate</code></th><td data-label="Action value"><code>["activate", epoch]</code></td><td data-label="Effect">Activates an opened epoch whose opening time has passed.</td></tr>
+<tr><th><code>POST /gateway-config</code></th><td data-label="Action value"><code>["gateway-config", config]</code></td><td data-label="Effect">None; returns 501.</td></tr>
+<tr><th><code>POST /state-log/reseed</code></th><td data-label="Action value"><code>["reseed"]</code>, with the <code>tree_size</code> and <code>root_hash</code> of the checkpoint supplied in the body.</td><td data-label="Effect">Loads a log into a coordinator in <code>backup_restore</code>. See <a href="#reseed">Reseed</a>.</td></tr>
+</tbody></table></div>
+<p><code>control_seq</code> is a counter that increases on every freeze-state change, carried as a decimal string. The operator reads it from the <code>X-Proxeny-Control-Seq</code> header of <code>GET /checkpoint/head</code>, in the same response as the head being signed, which prevents an old freeze or unfreeze signature from being replayed at the same head.</p>
+
+<h3 id="reseed">Reseed</h3>
+<p><code>POST /state-log/reseed</code> loads a log into a coordinator that is in <code>backup_restore</code>. It is how an operator recovers from a backup that is behind the published log, and how a replacement coordinator takes over a log after a checkpoint key change. A correctly signed request to a coordinator in <code>active</code> returns 400 <code>Reseed requires backup restore</code>, and to one in <code>witness_transition</code> 503.</p>
+<div class="code-panel"><div class="code-head"><span>POST /v2/state-log/reseed</span><span>large body limit; X-Proxeny-Operator-Sig required</span></div><pre><code>{
+  <span class="s">"leaves"</span>: [ { <span class="s">"raw_leaf"</span>: <span class="s">"&lt;hex&gt;"</span>, <span class="s">"aux_json"</span>: ... } ],   <span class="c">// contiguous</span>
+  <span class="s">"blobs"</span>:  [ { <span class="s">"digest"</span>: <span class="s">"&lt;64 hex&gt;"</span>, <span class="s">"payload"</span>: <span class="s">"&lt;hex&gt;"</span> } ],
+  <span class="s">"signed_checkpoint"</span>: <span class="s">"&lt;signed note text&gt;"</span>
+}</code></pre></div>
+<p>The request MUST carry <code>X-Proxeny-Operator-Sig</code>: a strict Ed25519 signature over the operator control statement above, with <code>tree_size</code> and <code>root_hash</code> taken from the checkpoint supplied in <code>signed_checkpoint</code> and the action <code>["reseed"]</code>. The coordinator verifies it against the public key of the signing seed it was started with. For a restore that is the log's checkpoint key; for a migration import it is the replacement key that the imported <code>SetCheckpointKey</code> leaf installs. A missing header returns 403 <code>Operator signature required</code>, a header that is not 128 hex characters 403 <code>Invalid operator signature</code>, and a signature that does not verify 403 <code>Invalid operator authorization</code>. The signature is checked before the append state. It covers the target checkpoint only, not the leaves or blobs, and it has no <code>control_seq</code>.</p>
+<p>The body is authenticated by its content: the leaves MUST be contiguous (<code>Noncontiguous reseed</code>), a leaf the coordinator already holds MUST be identical to its stored copy (<code>Reseed prefix mismatch</code>), every new leaf is re-applied through the reducer with its blobs and detached evidence, the resulting root MUST match the supplied checkpoint, and that checkpoint MUST verify under the coordinator key and carry witness cosignatures at the current threshold. The result MUST NOT fall below the highest tree size the coordinator has signed or the witnessed floor the operator configured at start-up, and MUST NOT conflict with the coordinator's persisted high-water mark (<code>Reseed below required checkpoint</code>, <code>Reseed conflicts with high-water mark</code>). On success the coordinator returns to <code>active</code>.</p>
+<p>A coordinator created with the <code>--migration-import</code> start-up flag uses a second mode for taking over a log from another coordinator. The supplied checkpoint is then the previous coordinator's, covering every leaf except the last. The last leaf MUST be a <code>SetCheckpointKey</code> governance leaf at exactly that tree size (<code>Expected checkpoint key transition at witnessed head</code>), it MUST change the log origin (<code>Migration requires a new origin</code>), and the key it installs MUST be the one this coordinator holds. The coordinator then signs its first checkpoint under the new key and origin.</p>
+</section>
+
+<section id="transport">
+<h2>Transport modes</h2>
+<p>The state log records a required transport mode, set at genesis and changed by the <code>SetTransport</code> governance action. Its purpose is to let a community require that clients hide their network address from the coordinator. Three values are defined on the wire.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Mode</th><th>Meaning</th><th>Status in the reference implementation</th></tr></thead><tbody>
+<tr><th><code>Direct</code></th><td data-label="Meaning">The client connects to the coordinator over HTTPS. The coordinator, and any proxy in front of it, sees the client's address.</td><td data-label="Status in the reference implementation">Implemented. This is the only transport the reference client and coordinator provide.</td></tr>
+<tr><th><code>Ohttp</code></th><td data-label="Meaning">Requests are encapsulated to a gateway key and forwarded by an independent relay, so that the relay sees addresses but not requests and the coordinator sees requests but not addresses.</td><td data-label="Status in the reference implementation">Not implemented. There is no gateway or relay. The coordinator answers a <code>SetTransport</code> to this mode and <code>POST /gateway-config</code> with 501, and refuses to open a deployment whose log selects it.</td></tr>
+<tr><th><code>Tor</code></th><td data-label="Meaning">The client is expected to reach the coordinator through Tor.</td><td data-label="Status in the reference implementation">A recorded value only. Nothing in the coordinator or the reference client provides or checks it.</td></tr>
+</tbody></table></div>
+<p>The reference web client checks the required mode before it contacts the coordinator, using its static configuration, the genesis record and the last mode it persisted, and checks the replayed mode again after each sync. When a mode other than <code>Direct</code> is required, it reports a transport mismatch and halts the session instead of continuing over a direct connection. A change to another mode that the client has not yet replayed is discovered only by fetching the log directly. Its direct transport sends <code>X-Proxeny-Deployment</code> on every request, omits cookies and other ambient credentials, and treats any redirect as an error.</p>
+<p class="callout limit"><strong>Limit.</strong> With direct transport the coordinator can correlate requests by network address and timing. Padding, shared read tokens and anonymous proofs hide which member is acting at the protocol layer, not at the network layer. A user who needs network-level privacy has to supply it, for example with a VPN or Tor at the operating-system level. See <a href="threat-model.html">Threat model</a>.</p>
+</section>
+
+<section id="server-limits">
+<h2>Server limits</h2>
+<p>The reference coordinator is a single process that serves one deployment over plain HTTP. It contains no TLS listener, so TLS has to be terminated in front of it, and it listens on <code>127.0.0.1:8788</code> by default.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Limit</th><th>Value</th></tr></thead><tbody>
+<tr><th>HTTP version</th><td data-label="Value">HTTP/1.1 only.</td></tr>
+<tr><th>Concurrent connections</th><td data-label="Value">128. Connections beyond that are dropped.</td></tr>
+<tr><th>Header read timeout</th><td data-label="Value">5 seconds.</td></tr>
+<tr><th>Connection lifetime</th><td data-label="Value">25 seconds in total, after which the connection is closed.</td></tr>
+<tr><th>Body read timeout</th><td data-label="Value">15 seconds.</td></tr>
+<tr><th>Body size</th><td data-label="Value">32,768 bytes; 1,048,576 bytes on the four large-body routes.</td></tr>
+<tr><th>Page size</th><td data-label="Value">524,288 bytes, fixed, for content, wrap and handoff wrap pages.</td></tr>
+<tr><th>Work-token replay window</th><td data-label="Value">2 hour buckets for <code>proof-submit</code>; 5 minute buckets for other scopes.</td></tr>
+<tr><th>Checkpoint cadence</th><td data-label="Value">Immediately after governance, enrollment seal and epoch activation leaves; within 15 seconds for other leaves.</td></tr>
+<tr><th>Enrollment seal cadence</th><td data-label="Value">At most once per 300 seconds while enrollments are pending; up to 1,024 enrollments per seal leaf.</td></tr>
+<tr><th>Anonymous content submissions</th><td data-label="Value">64 per member, per epoch, in each of the <code>board</code> and <code>responses</code> feeds.</td></tr>
+<tr><th>Named content submissions</th><td data-label="Value">No per-persona count in the <code>board</code>, <code>comments</code>, <code>responses</code> and <code>mailbox</code> feeds; 8 polls per persona per epoch.</td></tr>
+<tr><th>Checkpoint note size</th><td data-label="Value">At most 65 signature lines: the coordinator's and up to 64 witness cosignatures.</td></tr>
+<tr><th>Contact exchange lifetime</th><td data-label="Value">Erased once its epoch is more than three behind the live epoch, or 30 days after its first deposit.</td></tr>
+<tr><th>Handoff wrap lifetime</th><td data-label="Value">15 minutes for invite and direct handoffs; 30 days for bulk handoff batches.</td></tr>
+</tbody></table></div>
+<p>Start-up flags and their defaults are defined in <a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-coordinator/src/serve_v2.rs">crates/proxeny-coordinator/src/serve_v2.rs</a>. Other implementations are listed in <a href="implementations.html">Implementations</a>.</p>
+</section>
+      <nav class="doc-next" aria-label="Previous and next page"><a href="governance.html"><small>Previous</small>Governance and moderation</a><a class="next" href="client.html"><small>Next</small>Client verification</a></nav>
+    </main>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Scope</a></li><li><a href="#conventions">Conventions</a></li><li><a href="#pre-gates">Pre-gates</a></li><li><a href="#routes-log">Routes: discovery and state log</a></li><li><a href="#routes-admission">Routes: admission</a></li><li><a href="#routes-enrollment">Routes: enrollment and personas</a></li><li><a href="#routes-wraps">Routes: board key wraps</a></li><li><a href="#routes-content">Routes: content and polls</a></li><li><a href="#routes-intros">Routes: contact exchange</a></li><li><a href="#routes-governance">Routes: governance and moderation</a></li><li><a href="#operator-control">Routes: operator control and restore</a></li><li><a href="#transport">Transport modes</a></li><li><a href="#server-limits">Server limits</a></li></ul></nav>
+  </div>
+  <footer>
+    <div class="wrap">
+      <span>Proxeny <span class="footer-divider">/</span> protocol profile <code>epoch-derived-v2</code></span>
+      <span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span>
+    </div>
+  </footer>
+</body>
+</html>

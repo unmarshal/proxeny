@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="What a Proxeny client must verify: trust anchors, cold boot, sync and replay, pins and rollback detection, alarms, shell pinning and key custody.">
+  <meta name="color-scheme" content="dark light">
+  <title>Client verification — Proxeny protocol</title>
+  <link rel="canonical" href="https://proxeny.net/client.html">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Proxeny">
+  <meta property="og:title" content="Client verification — Proxeny protocol">
+  <meta property="og:description" content="What a Proxeny client must verify: trust anchors, cold boot, sync and replay, pins and rollback detection, alarms, shell pinning and key custody.">
+  <meta property="og:url" content="https://proxeny.net/client.html">
+  <meta name="twitter:card" content="summary">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="./" aria-label="Proxeny home">
+        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
+        Proxeny
+      </a>
+      <nav aria-label="Primary"><a href="./">Overview</a><a href="concepts.html" aria-current="page">Documentation</a><a href="threat-model.html">Threat model</a><a href="implementations.html">Implementations</a></nav>
+      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap doc-layout">
+    <nav class="doc-side" aria-label="Documentation"><h2>Start here</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="threat-model.html">Threat model</a></li></ul><h2>Protocol</h2><ul><li><a href="state-log.html">State log</a></li><li><a href="cryptography.html">Cryptography</a></li><li><a href="circuits.html">Zero-knowledge circuits</a></li><li><a href="membership.html">Membership and terms</a></li><li><a href="content.html">Boards and polls</a></li><li><a href="messaging.html">Private messages and contact exchange</a></li><li><a href="governance.html">Governance and moderation</a></li></ul><h2>Interfaces</h2><ul><li><a href="api.html">HTTP API</a></li><li><a href="client.html" aria-current="page">Client verification</a></li><li><a href="implementations.html">Implementations and conformance</a></li></ul></nav>
+    <main id="main" class="doc">
+      <header class="doc-head">
+        <p class="eyebrow">Interfaces / epoch-derived-v2</p>
+        <h1>Client verification</h1>
+        <p class="lede">What a conforming client must do to trust nothing the coordinator says: its trust anchors, the boot and sync sequences, pins and rollback detection, and alarm handling. It also covers shell pinning and local key custody.</p>
+      </header>
+<section id="overview">
+<h2>Overview</h2>
+<p>A Proxeny client does not trust the coordinator, the server that sequences a community's state, to tell it who is a member, which keys are current or which epoch is live. It derives all of that itself by replaying the <strong>state log</strong>, an append-only Merkle log of fixed-width leaves, through a deterministic reducer, and by checking the result against a signed <strong>checkpoint</strong> (a signed statement of the log's size and root). The log format is specified on <a href="state-log.html">State log</a>. This page specifies what a client does with it.</p>
+<p>The description follows the reference client: the JavaScript SDK in <a href="https://github.com/unmarshal/proxeny/tree/main/sdk/v2">sdk/v2</a>, the browser application in <a href="https://github.com/unmarshal/proxeny/tree/main/pwa">pwa</a>, and the Rust verifier compiled to WebAssembly from <a href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-core-wasm">crates/proxeny-core-wasm</a>. Rules marked MUST are ones that code enforces.</p>
+<p>In summary, a conforming client:</p>
+<ul>
+<li>MUST start from a genesis document and trust anchor it obtained independently of the coordinator, and MUST refuse a coordinator bundle whose genesis differs.</li>
+<li>MUST run verification in a verifier whose bytes match a pinned SHA-256 digest.</li>
+<li>MUST verify every checkpoint signature, and the configured number of witness cosignatures, before using a checkpoint.</li>
+<li>MUST check every companion blob against the digest in its leaf, and replay every leaf through the reducer.</li>
+<li>MUST persist a pin of the last verified checkpoint and MUST treat any later view that does not extend the pin as an alarm.</li>
+<li>MUST halt on an alarm. For every alarm kind except <code>StaleOpenEpochDeadline</code> it MUST also persist the alarm and stay halted across restarts.</li>
+<li>MUST take moderation state, such as whether an object is hidden, from the replayed log and not from fields the coordinator attaches to its responses.</li>
+</ul>
+</section>
+
+<section id="trust-anchors">
+<h2>Trust anchors</h2>
+<p>Everything a client verifies reduces to a small set of values it accepts without proof. The design goal is that none of them is supplied by the coordinator. They are served from the <em>static host</em>, the web origin that serves the application. The configuration parser enforces a narrow part of that separation: it rejects a <code>bootstrapUrl</code> whose host name is the coordinator's host name (<code>bootstrapUrl must not share origin with coordinatorUrl</code>). An absolute URL is compared as written. The relative <code>./bootstrap.json</code> is first resolved against the page origin when the caller of the parser supplies one. The browser runtime supplies its own <code>http</code> or <code>https</code> origin, so an application that uses the relative form and is served from the coordinator's host is refused at boot. With an absolute <code>bootstrapUrl</code> the host that serves the application is not compared with the coordinator. A caller that supplies no page origin, such as a build tool, gets no check for the relative form.</p>
+<p class="callout limit"><strong>Limit.</strong> The comparison is between host names, lower-cased and with a leading <code>www.</code> removed. All loopback names and addresses count as one host, and ports are compared only between loopback hosts. Two different host names pass the check whoever operates them, so the check cannot establish that the static host and the coordinator are under separate control. That remains the operator's responsibility.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Anchor</th><th>Where it lives</th><th>How it is authenticated</th></tr></thead><tbody>
+<tr><th><code>community.json</code></th><td data-label="Where it lives">Static host, fetched on every boot.</td><td data-label="How it is authenticated">Not signed. Trusted on first use, then bound: the client stores <code>{deploymentId, genesisHash, anchorOrigin, minProtocolVersion}</code> for the web origin and raises an alarm if a later copy differs in deployment, genesis hash or anchor origin, or declares a lower protocol version. The anchor's checkpoint key and witness set are not part of the binding. They are held to the pin by the sync checks.</td></tr>
+<tr><th>Genesis document</th><td data-label="Where it lives">The <code>genesis</code> object inside <code>community.json</code>.</td><td data-label="How it is authenticated">Its hash, <code>SHA-256(canonical_json(genesis))</code>, is the community's identity. The coordinator's copy MUST hash to the same value.</td></tr>
+<tr><th>Checkpoint anchor</th><td data-label="Where it lives">The <code>anchor</code> object inside <code>community.json</code>.</td><td data-label="How it is authenticated">Its origin and key are either equal to the genesis checkpoint identity or declared <code>migrated</code>. In both cases the state replayed from genesis MUST end with exactly the anchor's origin, key and witness set, which for a migrated anchor requires the log to contain the Admin-signed rotations leading to it.</td></tr>
+<tr><th>Verifying-key pins</th><td data-label="Where it lives"><code>verifying_key_digests</code> in genesis, optionally repeated in <code>community.json</code>.</td><td data-label="How it is authenticated">Three SHA-256 digests. The verifying keys bundled with the client MUST hash to them before any proof-carrying leaf is applied.</td></tr>
+<tr><th>Circuit artifact manifest</th><td data-label="Where it lives"><code>artifactManifest</code> in <code>community.json</code>, and compiled into the SDK.</td><td data-label="How it is authenticated">The configured manifest MUST equal the SDK's built-in manifest digest for digest. Proving artifacts are fetched by content-derived file name and re-hashed.</td></tr>
+<tr><th>WASM verifier pin</th><td data-label="Where it lives">A SHA-256 digest compiled into the application bundle.</td><td data-label="How it is authenticated">The fetched module's bytes are hashed with WebCrypto and compared before instantiation.</td></tr>
+<tr><th><code>bootstrap.json</code></th><td data-label="Where it lives">Static host, at <code>bootstrapUrl</code>.</td><td data-label="How it is authenticated">Contains one signed checkpoint, verified under the replayed checkpoint identity like any other. It is a second view of the log head, independent of the coordinator to the extent that its host is. It enters verification only when the anchor's <code>threshold_k</code> is 0 (see <a href="#unwitnessed">Unwitnessed mode</a>).</td></tr>
+<tr><th>Application shell</th><td data-label="Where it lives">Static host.</td><td data-label="How it is authenticated">After first load, pinned by a service worker to SHA-256 digests. See <a href="#shell-pinning">Shell pinning</a>.</td></tr>
+</tbody></table></div>
+
+<h3 id="community-json">community.json</h3>
+<p>The configuration parser accepts a fixed set of keys and rejects unknown ones.</p>
+<div class="code-panel"><div class="code-head"><span>community.json</span><span>protocol fields</span></div><pre><code>{
+  <span class="s">"protocolVersion"</span>: 2,                    <span class="c">MUST be exactly 2</span>
+  <span class="s">"deploymentId"</span>: ...,                     <span class="c">MUST equal genesis.deployment_id</span>
+  <span class="s">"communityName"</span>: ...,                    <span class="c">required display name, 1 to 160 characters</span>
+  <span class="s">"coordinatorUrl"</span>: ...,                   <span class="c">https, or http on loopback only</span>
+  <span class="s">"bootstrapUrl"</span>: <span class="s">"./bootstrap.json"</span>,      <span class="c">default; not on the coordinator's host</span>
+  <span class="s">"genesis"</span>: { ... },
+  <span class="s">"anchor"</span>: {
+    <span class="s">"origin"</span>: ...,                         <span class="c">checkpoint origin string</span>
+    <span class="s">"coord_checkpoint_pk"</span>: ...,            <span class="c">Ed25519 public key, hex</span>
+    <span class="s">"witnesses"</span>: [ { <span class="s">"name"</span>, <span class="s">"pub_key"</span> } ],  <span class="c">at most 64</span>
+    <span class="s">"threshold_k"</span>: ...,                    <span class="c">decimal string, 0 .. number of witnesses</span>
+    <span class="s">"trust_mode"</span>: <span class="s">"witnessed"</span> | <span class="s">"unwitnessed_static"</span>,
+    <span class="s">"relation"</span>: <span class="s">"initial"</span> | <span class="s">"migrated"</span>      <span class="c">optional, default "initial"</span>
+  },
+  <span class="s">"verifying_key_digests"</span>: [ ... ],        <span class="c">optional; MUST equal the genesis pins</span>
+  <span class="s">"artifactManifest"</span>: { ... },            <span class="c">optional; MUST equal the built-in manifest</span>
+  <span class="s">"transport"</span>: ...                         <span class="c">optional; default genesis.transport_mode</span>
+}</code></pre></div>
+<p>The parser also accepts a fixed list of presentation keys (categories, theme, branding, copy text and similar), which carry no trust. Service URLs MUST be <code>https</code>, or <code>http</code> on a loopback host, with no credentials, query or fragment. The only relative <code>bootstrapUrl</code> accepted is <code>./bootstrap.json</code>.</p>
+<p>The anchor's two enumerated fields make the trust decision explicit. <code>trust_mode</code> is required, and an omitted <code>relation</code> is read as the stricter <code>initial</code>, so a weaker mode cannot be reached by leaving a field out:</p>
+<ul>
+<li><code>threshold_k = 0</code> MUST be accompanied by <code>trust_mode = "unwitnessed_static"</code>, and <code>threshold_k &gt;= 1</code> by <code>trust_mode = "witnessed"</code>.</li>
+<li>An anchor whose origin or checkpoint key differs from genesis MUST declare <code>relation = "migrated"</code>, and a <code>migrated</code> anchor MUST differ from the genesis checkpoint identity. A witness set that differs from genesis needs no declaration here: the replay must still reproduce it through a signed witness-set change.</li>
+</ul>
+
+<h3 id="genesis">Genesis</h3>
+<p>The genesis document fixes the initial protocol state: <code>deployment_id</code>, checkpoint <code>origin</code>, <code>coord_checkpoint_pk</code>, the Admin set, policy, witness set, transport mode, <code>recovery_root_pk</code>, <code>initial_epoch</code>, the initial member <code>directory</code>, initial <code>bans</code>, and <code>verifying_key_digests</code>. The reducer is constructed from it. Every later change to any of these values is a leaf in the log, authorised under the rules on <a href="governance.html">Governance</a>, so a client that trusts genesis and replays the log needs no further input to know the current Admin set, witness set or checkpoint key.</p>
+
+<h3 id="vk-pins">Verifying-key pins</h3>
+<p>Three Groth16 verifying keys are needed to replay proof-carrying leaves: <code>join_gate</code>, <code>claim_gate</code> and <code>ban_chunk_gate</code>, in that order. Each pin is the SHA-256 of the canonical JSON of the key. The verifier refuses to apply an <code>EnrollmentSeal</code> or <code>PersonaClaim</code> leaf until keys matching the pins are bound (<code>Missing pinned verification keys</code>, <code>Verifying keys differ from genesis pins</code>). The pins are part of genesis, so they are covered by the genesis hash. The circuits are described on <a href="circuits.html">Circuits</a>.</p>
+
+<h3 id="wasm-pin">WASM verifier pin</h3>
+<p>All log verification runs in one WebAssembly module built from the same Rust source as the coordinator's reducer. Because a substituted verifier could accept anything, the client authenticates the module before running it.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Fetch</h3><p>Fetch the module with <code>cache: 'no-cache'</code> and <code>redirect: 'error'</code>. The response MUST be status 200 and MUST NOT be redirected or opaque. The module MUST NOT exceed 16 MiB.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Hash</h3><p>Compute SHA-256 over the bytes with WebCrypto and compare with the digest compiled into the application. The repository records the expected digests in <a href="https://github.com/unmarshal/proxeny/blob/main/nix/wasm-core.sha256">nix/wasm-core.sha256</a>, one per build host platform, and the build script refuses to produce a bundle whose module does not hash to the entry for the platform it runs on.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Check imports</h3><p>Compile the module and inspect its import table. It MUST have between one and three imports, all from the binding glue module, with names matching the error constructor, the throw helper and the reference-table initialiser. Anything else is rejected (<code>Unexpected WASM import count</code>, <code>Forbidden ambient WASM import</code>). The module is therefore given no import through which it could reach the network, a clock, storage or a randomness source.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Instantiate once</h3><p>Instantiate. The module is loaded once per page: a later load request returns the existing instance without fetching again.</p></div></li>
+</ol>
+<p class="callout limit"><strong>Limit.</strong> The pin is compiled into the application's JavaScript, so it is exactly as trustworthy as the application shell that carries it. See <a href="#shell-pinning">Shell pinning</a>.</p>
+</section>
+
+<section id="boot">
+<h2>Cold boot</h2>
+<p>Booting establishes, in order, that the page is allowed to act for this web origin, that its verifier is authentic, and that the community it is about to sync is the one this origin was bound to. No coordinator request is made until those hold. The sequence below is the reference browser client's.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Read persisted origin state</h3><p>Read the origin binding and any persisted alarm from IndexedDB. A persisted alarm halts the boot here, before <code>community.json</code> is fetched and before any request to the coordinator. A client does not persist the deadline-staleness alarm (see <a href="#alarm-response">Response to an alarm</a>), so that condition does not stop a later boot. A stored record of kind <code>StaleOpenEpochDeadline</code>, if one is found, is not a halt condition either: at this step it counts only as a sign that the origin already holds protocol state, and the session deletes it when it starts.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Fetch community.json</h3><p>Fetch <code>./community.json</code> from the static host. If the origin is already bound and the fetched document does not declare <code>protocolVersion: 2</code>, the client persists an alarm and halts: a bound origin MUST NOT accept a configuration for any other protocol version. An origin with no stored state halts on such a document without persisting anything. A transient fetch failure leaves the client offline, not halted.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Become the single active tab</h3><p>Request the Web Lock <code>proxeny-v2-session-owner</code> without waiting. If another tab holds it, this tab parks and offers a takeover. If the Web Locks API is missing, the client halts.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Open storage and take an owner epoch</h3><p>Open the IndexedDB database <code>proxeny-v2</code> and increment the stored <em>owner epoch</em>. Every later write carries this number (see <a href="#pins">Pins</a>).</p></div></li>
+<li><span class="step-num">05</span><div><h3>Authenticate the verifier</h3><p>Fetch, hash, import-check and instantiate the WASM module as <a href="#wasm-pin">above</a>.</p></div></li>
+<li><span class="step-num">06</span><div><h3>Parse the configuration</h3><p>Parse <code>community.json</code> under the rules above, passing the page origin so that the relative <code>bootstrapUrl</code> is checked against the coordinator host, and compute <code>genesisHash</code>.</p></div></li>
+<li><span class="step-num">07</span><div><h3>Self-test and storage</h3><p>Run a probe of the browser's WebCrypto Ed25519 verification behaviour and request persistent storage from the browser.</p></div></li>
+<li><span class="step-num">08</span><div><h3>Check the origin binding</h3><p>On first boot, store the binding. On later boots, compare it. A different deployment, genesis hash or anchor origin, or a lower protocol version, raises an alarm. The client reports it with the alarm kind <code>AuditCheckpointMismatch</code> and a message beginning <code>Origin binding mismatch</code>.</p></div></li>
+<li><span class="step-num">09</span><div><h3>Check transport policy</h3><p>If the community requires a transport the client cannot provide, halt without contacting the coordinator directly.</p></div></li>
+<li><span class="step-num">10</span><div><h3>Load the pin</h3><p>Read the stored pin for this deployment, if any. With no pin the client shows a first-trust notice and derives a starting pin from genesis.</p></div></li>
+<li><span class="step-num">11</span><div><h3>Fetch the static bootstrap checkpoint</h3><p>Fetch <code>bootstrapUrl</code> with <code>cache: 'no-store'</code> when the anchor's threshold is 0, or when a stored pin's origin or checkpoint key differs from the anchor's. The document MUST contain <code>signed_checkpoint</code> (<code>Static bootstrap.json missing signed_checkpoint</code>). In those two cases a failed fetch fails the sync. With <code>threshold_k &gt;= 1</code> and either no pin or a pin whose identity equals the anchor's, the sync does not fetch the document. The same decision is made again before every later sync. The fetched checkpoint takes part in verification only when the threshold is 0.</p></div></li>
+<li><span class="step-num">12</span><div><h3>Replay from genesis</h3><p>Fetch the coordinator's <code>GET /v2/bootstrap</code> bundle. Construct the reducer from the <em>trusted</em> genesis, bind the verifying keys shipped with the client against the pins, and require the hash of the trusted genesis (with those pins filled in) to equal the hash of the bundle's genesis (<code>Bootstrap differs from trusted genesis</code>). Then run the <a href="#sync">sync procedure</a> from tree size 0.</p></div></li>
+</ol>
+<p>Every page load performs step 12 in full. The reducer state is held in memory only and is rebuilt from genesis each time. What persists is the pin, which the replay must extend. Later syncs in the same page session are incremental from the in-memory state.</p>
+<p class="callout"><strong>Why replay from genesis.</strong> The current state is a function of every leaf. Replaying all of them means the client never accepts a state summary from the coordinator, and it enforces the per-type completeness rule on every leaf, so no leaf of any class can be withheld without detection.</p>
+</section>
+
+<section id="sync">
+<h2>Sync procedure</h2>
+<p>A sync advances the client from a verified state at one tree size to a verified state at a larger one. Its inputs are the reducer state, the pin, the anchor and the current time. It either returns a new state and pin, or fails with a rejection or an alarm and changes nothing.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Check local consistency</h3><p>Unless the in-memory state is the genesis state (size 0, as on every page boot), its size, root, checkpoint identity and witness set MUST equal the pin's (<code>State differs from pinned prefix</code>). With no pin, one is derived from the state.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Fetch a checkpoint</h3><p>With <code>threshold_k &gt;= 1</code> fetch <code>GET /v2/checkpoint</code>, the latest checkpoint the coordinator holds enough cosignatures for. With <code>threshold_k = 0</code> fetch <code>GET /v2/checkpoint/head</code>, the latest signed checkpoint. The threshold consulted is the pin's, or the anchor's when there is no pin and the state is at genesis.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Authenticate the checkpoint</h3><p>Verify the note under the pinned origin, checkpoint key, witness set and threshold. If the pin and the anchor from <code>community.json</code> differ, the note MUST also verify under the anchor. If it fails under the pin for a wrong origin, a missing coordinator signature or too few cosignatures, but verifies under the anchor, treat it as a candidate <em>rotation</em>: the log must then contain the leaves that authorise the change (see <a href="#rotation">below</a>). A note that verifies under neither is rejected.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Reject rollback</h3><p>If the pinned checkpoint identity equals the anchor's and the checkpoint's size is below the pinned size, raise <code>ConsistencyProofFailed</code>. If, with no rotation in progress, the checkpoint's size equals the in-memory state's size, the roots MUST be equal, otherwise raise <code>AuditCheckpointMismatch</code>. With equal size and root no leaves are fetched and the procedure continues at step 09, so the pin, audit-floor and time checks still run.</p></div></li>
+<li><span class="step-num">05</span><div><h3>Fetch data tiles</h3><p>Fetch the data tiles covering leaves from the in-memory state's size (0 on a page boot) up to the checkpoint size, using a partial-tile path for the final tile. A tile with fewer leaves than its path promises is rejected (<code>Incomplete data tile</code>).</p></div></li>
+<li><span class="step-num">06</span><div><h3>Check the root before fetching anything else</h3><p>Hash the new leaves, extend the verified tree with them and compare the resulting root with the checkpoint's. A mismatch raises <code>AuditCheckpointMismatch</code> before any blob is requested, so a client does not spend blob credentials on leaves the checkpoint does not commit to.</p></div></li>
+<li><span class="step-num">07</span><div><h3>Fetch companions</h3><p>For each leaf, obtain its detached evidence and blobs. Evidence is needed for <code>AuthorityGov</code>, <code>Moderation</code> and <code>ModAccept</code> leaves. For a governance leaf that appears in the bootstrap bundle, the evidence and payload are taken from the bundle. Otherwise evidence comes from <code>GET /v2/state-log/evidence/{seq}</code> (<code>Missing detached evidence at N</code>). Blobs come from <code>GET /v2/blobs/{digest}</code> and each MUST hash to the digest in the leaf (<code>Companion blob digest mismatch</code>).</p></div></li>
+<li><span class="step-num">08</span><div><h3>Replay</h3><p>Apply the leaves in order through the reducer in batches of at most 256 leaves or 16 MiB. The reducer checks each leaf's header against the running type heads, re-checks blob digests, and verifies every signature and proof the leaf's class requires.</p></div></li>
+<li><span class="step-num">09</span><div><h3>Verify the replayed state</h3><p>Run the replay verification <a href="#replay-verification">below</a> against the checkpoint, the pin, the anchor, the current time and the static bootstrap checkpoint.</p></div></li>
+<li><span class="step-num">10</span><div><h3>Advance the pin</h3><p>Write the new pin with a compare-and-swap against the old one (<a href="#pins">Pins</a>). Only then is the new state used.</p></div></li>
+</ol>
+<p class="callout"><strong>Consistency by replay.</strong> The reference client does not request Merkle consistency proofs or hash tiles, and the coordinator serves no proofs. It establishes that the new tree extends the pinned one constructively. Within a page session it holds the verified tree, appends the fetched leaves itself, and must obtain the checkpoint root. On a page boot it rebuilds the whole tree from genesis and compares the root of the prefix at the pinned size with the pinned root. Either way the leaves it applied are the ones the checkpoint commits to.</p>
+
+<h3 id="replay-verification">Replay verification</h3>
+<p>After replay, one function in the verifier compares the result with everything the client previously trusted. Each failed comparison is a named alarm or rejection.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Check</th><th>Condition</th><th>On failure</th></tr></thead><tbody>
+<tr><th>Anchor</th><td data-label="Condition">The replayed origin, checkpoint key and witness set equal the anchor in <code>community.json</code>.</td><td data-label="On failure">Rejected: <code>Replay differs from trusted community anchor</code></td></tr>
+<tr><th>Checkpoint</th><td data-label="Condition">The note verifies under the <em>replayed</em> origin, key, witness set and threshold.</td><td data-label="On failure">Rejected with the signature error</td></tr>
+<tr><th>Completeness</th><td data-label="Condition">The replayed tree size equals the checkpoint's.</td><td data-label="On failure">Alarm <code>ContiguousTileReplayFailed</code></td></tr>
+<tr><th>Root</th><td data-label="Condition">The replayed root equals the checkpoint's.</td><td data-label="On failure">Alarm <code>AuditCheckpointMismatch</code></td></tr>
+<tr><th>Pinned prefix</th><td data-label="Condition">With an unchanged checkpoint identity: the pinned size does not exceed the replayed size and the replayed root at the pinned size equals the pinned root.</td><td data-label="On failure">Alarm <code>ConsistencyProofFailed</code></td></tr>
+<tr><th>Rotation</th><td data-label="Condition">With a changed identity: the replay contains a checkpoint-key rotation that replaces exactly the pinned origin and key, at or above the pinned audit floor. If several rotations replaced that identity, the latest is used.</td><td data-label="On failure">Rejected: <code>Missing migration replacing pinned checkpoint key</code>, or alarm <code>CheckpointKeyRollbackBelowAudit</code></td></tr>
+<tr><th>Pinned prefix across a rotation</th><td data-label="Condition">With a changed identity and a pinned size at or below the rotation leaf's position: the replayed root at the pinned size equals the pinned root. A pin taken under the old identity at a size beyond the rotation leaf is not compared, because the leaves the old key signed after that position are not part of the log the new identity inherits. Continuity for such a pin rests on the audit-floor check below and on the Admin quorum's endorsement of the prefix at the rotation.</td><td data-label="On failure">Alarm <code>ConsistencyProofFailed</code></td></tr>
+<tr><th>Witness change</th><td data-label="Condition">If the pinned witness set differs from the replayed one, a witness-set change exists at or after the pinned size, or at or after the rotation leaf when the identity changed.</td><td data-label="On failure">Rejected: <code>Missing witness transition after pin</code></td></tr>
+<tr><th>Audit floor</th><td data-label="Condition">The replayed audit size is not below the pinned one, and the replayed root and type heads at the pinned audit size equal the pinned values.</td><td data-label="On failure">Alarms <code>NonMonotonicAuditCheckpoint</code>, <code>AuditCheckpointMismatch</code>, <code>TypeHeadsStepMismatch</code></td></tr>
+<tr><th>Static bootstrap</th><td data-label="Condition">Threshold 0 only. See <a href="#unwitnessed">Unwitnessed mode</a>.</td><td data-label="On failure">Alarm <code>AuditCheckpointMismatch</code> or rejection</td></tr>
+<tr><th>Freshness</th><td data-label="Condition">Threshold 0 only. The current time is not past the latest opened epoch's deadline.</td><td data-label="On failure">Alarm <code>StaleOpenEpochDeadline</code></td></tr>
+</tbody></table></div>
+<p>The <em>audit floor</em> is the log prefix named by the most recent epoch opening, which the Admin quorum signed as audited. It is defined on <a href="state-log.html">State log</a>.</p>
+
+<h3 id="rotation">Following a checkpoint-key rotation</h3>
+<p>When the fetched checkpoint verifies under the anchor but not under the pin, the client looks for the authorising governance leaves before fetching the rest of the log. Let <em>S</em> be the size of the in-memory state (0 on a page boot). The search window is the four data tiles starting with the tile that contains leaf <em>S</em>.</p>
+<ul>
+<li>If the checkpoint lies beyond the window, the client first tries the governance chain in the coordinator's bootstrap bundle, which lists the governance leaves below the bundle's checkpoint other than <code>RecoveryPropose</code> and <code>RecoveryCancel</code> (see <a href="state-log.html#companions">State log</a>). It skips records below <em>S</em> and applies the remaining records below the fetched checkpoint in log order to a copy of its state. For each record the payload must hash to the digest in its leaf, its kind and nonce must match the leaf, its nonce must not repeat, and the <code>expected_auth_seq</code> it was signed against must equal the running value. Each record must also carry authorisation in the form its kind requires, verified under the Admin set in force at that point. An epoch opening carries the <code>open</code> form, and its quorum certificate is verified over the record's signing value. The audit note sent in that form is not examined in this pass. The full replay checks it. A checkpoint-key change carries either a quorum certificate or the migration form, which adds a second certificate over the new origin. Every other kind carries a quorum certificate. Admin-set, witness-set and checkpoint-key records then change the candidate Admin set, witness set or checkpoint identity. The other kinds only advance the sequence in this pass. If the chain is non-empty and ends at exactly the anchor's origin, key and witness set, the client proceeds to fetch the whole range.</li>
+<li>The chain is not used if a record's <code>expected_auth_seq</code> does not continue the sequence, if it contains a <code>RecoveryExecute</code>, or if its result is not the anchor. A record that fails one of the other checks is a rejection that fails the sync, with <code>Incorrect governance authorization</code> for a form that does not fit the kind, and the client does not go on to the window. Otherwise the client reads the leaves in the window, fetches payload and evidence for the trust-changing governance leaves among them (admin-set, witness-set, checkpoint-key, recovery-root and the three recovery kinds), and verifies those in order. The same is done directly when the checkpoint lies inside the window.</li>
+</ul>
+<p>If the window does not lead to exactly the anchor's origin, key and witness set, the sync fails with a rejection (<code>Missing authorized checkpoint transition</code>). In every case the replay verification afterwards re-derives the conclusion from the full replay, so the bundle and the window are only a way to decide early whether fetching the log is worthwhile. A rotation that lies beyond the window and cannot be followed through the bootstrap chain cannot be adopted by that client. This costs availability, not soundness.</p>
+
+<h3 id="verifier-caps">Input caps</h3>
+<p>The WASM boundary checks the size of each input before parsing it, which bounds the memory a hostile response can make the verifier allocate.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Input</th><th>Maximum</th></tr></thead><tbody>
+<tr><th>Genesis JSON</th><td data-label="Maximum">2 MiB</td></tr>
+<tr><th>Verifying key JSON</th><td data-label="Maximum">256 KiB</td></tr>
+<tr><th>Raw leaf</th><td data-label="Maximum">1,024 bytes</td></tr>
+<tr><th>Detached evidence</th><td data-label="Maximum">1 MiB</td></tr>
+<tr><th>Checkpoint note</th><td data-label="Maximum">64 KiB</td></tr>
+<tr><th>Tile</th><td data-label="Maximum">512 KiB</td></tr>
+<tr><th>Blobs per leaf</th><td data-label="Maximum">16</td></tr>
+<tr><th>Leaves per batch</th><td data-label="Maximum">512</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="time">
+<h2>Time checks</h2>
+<p>The reducer has two modes for rules that compare against a clock. The coordinator appends under <code>Enforce(now)</code>: an epoch opening must fall inside the policy's lead window, an activation must not precede the epoch's opening time, and recovery steps are bounded by their time lock. A client replays under <code>HistoricalReplay</code>, which skips those comparisons.</p>
+<p>The reason is that a client replaying a leaf appended months ago has no trustworthy record of the time it was appended, and comparing old leaves to the present would reject every valid history. Under historical replay the client relies on what remains checkable: signatures, sequence numbers, and the order of leaves in the log.</p>
+<p>The client applies exactly two clock rules of its own:</p>
+<ul>
+<li><strong>Deadline staleness</strong>, in unwitnessed mode only, described in the next section.</li>
+<li><strong>Monotonic local time.</strong> A sync is refused if the supplied time is below the time of the last successful verification (<code>Clock cannot step backwards below lastVerifiedAt</code>), with a 60-second allowance in the application's open-session lease.</li>
+</ul>
+<p class="callout limit"><strong>Limit.</strong> A client does not verify that the coordinator obeyed the wall-clock rules at append time, and it does not check the timestamps inside witness cosignatures for freshness. Those rules bind an honest coordinator. Against a dishonest one the client's protections are the signatures of Admins on every opening and the deadline rule.</p>
+</section>
+
+<section id="unwitnessed">
+<h2>Unwitnessed mode</h2>
+<p>With <code>threshold_k = 0</code> no independent party attests that all clients see the same log. A coordinator could show one client a valid but frozen or forked view. Two rules narrow that, and the client displays a standing notice that the community runs without witnesses.</p>
+
+<h3 id="static-bootstrap">Static bootstrap cross-check</h3>
+<p>The static host publishes <code>bootstrap.json</code> containing a signed checkpoint. Where the static host is operated independently of the coordinator, a coordinator that forks one client's view must also control the static host to keep the two consistent. The client cannot establish that independence (see <a href="#trust-anchors">Trust anchors</a>). After replay:</p>
+<ul>
+<li>The bootstrap checkpoint MUST verify under the replayed identity. Otherwise the sync is rejected, or, if the deadline below has passed, the staleness alarm is raised.</li>
+<li>If its size is at or below the replayed size, the replayed root at that size MUST equal its root, otherwise the client raises <code>AuditCheckpointMismatch</code>.</li>
+<li>If its size is above the replayed size, the coordinator is serving a log shorter than one it has already published. The sync is rejected (<code>Checkpoint predates the signed bootstrap checkpoint</code>) unless the deadline has passed, in which case the staleness alarm below takes precedence.</li>
+</ul>
+<p>A client in this mode MUST have the document: a missing file is a verification failure (<code>Unwitnessed static community requires signed static bootstrap.json</code>).</p>
+
+<h3 id="staleness">Deadline staleness</h3>
+<p>Every epoch opening is signed by the Admin quorum and carries <code>next_open_deadline_secs</code>, the Unix time by which the next opening is due. In unwitnessed mode, a client whose clock is past the deadline of the latest opening in its replayed log raises <code>StaleOpenEpochDeadline</code> and halts. The coordinator cannot extend the deadline, because it cannot produce an Admin quorum signature. This bounds how long a client can be held on a frozen view to the deadline the Admins signed into the latest opening that client has seen. A log in which no epoch has been opened has no deadline.</p>
+<p>The halt lasts for the page session. Unlike every other alarm, this one is not written to storage and is not announced to other tabs, and the pin is left as it was. The next page load boots and syncs again: it halts the same way while the latest opening it can verify is still past its deadline, and proceeds normally once the log contains a later opening whose deadline has not passed. The condition is a missed liveness obligation that the Admins can discharge, not evidence of a rewritten log, which is why it does not lock the device.</p>
+<p class="callout limit"><strong>Limit.</strong> Within the deadline, a coordinator that also controls the static host can equivocate between clients undetected. Closing that gap requires <code>threshold_k &gt;= 1</code>. With witnesses configured, neither rule in this section is applied and, outside a checkpoint-identity change, a sync does not fetch <code>bootstrap.json</code>. Because cosignature timestamps are not checked, nothing on the client bounds the age of a cosigned checkpoint.</p>
+</section>
+
+<section id="pins">
+<h2>Pins and rollback detection</h2>
+<p>A <strong>pin</strong> is the client's durable memory of the last view it verified. Without one, a client that restarts would accept any internally valid log, including an older or different one. With one, every later view must extend it.</p>
+<div class="code-panel"><div class="code-head"><span>Pin</span><span>JSON, one per deployment</span></div><pre><code>{
+  <span class="s">"origin"</span>: ...,                    <span class="c">checkpoint origin</span>
+  <span class="s">"coordPk"</span>: ...,                   <span class="c">checkpoint key</span>
+  <span class="s">"treeSize"</span>: ...,                  <span class="c">last verified size</span>
+  <span class="s">"rootHash"</span>: ...,                  <span class="c">root at that size</span>
+  <span class="s">"latestAuditTreeSize"</span>: ...,       <span class="c">audit floor size</span>
+  <span class="s">"latestAuditRoot"</span>: ...,           <span class="c">root at the audit floor</span>
+  <span class="s">"latestAuditTypeHeads"</span>: [ [count, lastSeq, chainHash] x 10 ],
+  <span class="s">"thresholdK"</span>: ...,
+  <span class="s">"witnesses"</span>: [ { <span class="s">"name"</span>, <span class="s">"pubKey"</span> } ]
+}</code></pre></div>
+
+<h3 id="pin-cas">Compare-and-swap</h3>
+<p>The pin is written only by a compare-and-swap in one IndexedDB read-write transaction opened with <code>durability: 'strict'</code>. The transaction reads the stored value, compares it with the value the sync started from, and writes the new value only if they match. A browser that cannot provide strict durability is treated as having no pin storage, and the client halts instead of running without rollback protection.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Outcome</th><th>Meaning</th><th>Client action</th></tr></thead><tbody>
+<tr><th><code>saved</code></th><td data-label="Meaning">The stored pin matched and was replaced.</td><td data-label="Client action">Adopt the new state.</td></tr>
+<tr><th><code>retry</code></th><td data-label="Meaning">The stored pin changed underneath this sync.</td><td data-label="Client action">Re-read it. Same size with a different root raises <code>AuditCheckpointMismatch</code>. Same size and root is adopted as saved. A smaller stored pin is re-verified against the new state and the write retried once. Anything else halts (<code>halted_pin_unavailable</code>).</td></tr>
+<tr><th><code>fenced</code></th><td data-label="Meaning">The stored owner epoch is not this tab's.</td><td data-label="Client action">Stop. Another tab owns the session.</td></tr>
+<tr><th><code>unavailable</code></th><td data-label="Meaning">Storage failed or is not durable.</td><td data-label="Client action">Halt (<code>halted_pin_unavailable</code>).</td></tr>
+</tbody></table></div>
+
+<h3 id="fencing">Single-writer fencing</h3>
+<p>Two tabs syncing at once could each verify against the same pin and then write in either order, letting the older result overwrite the newer. Two mechanisms prevent this.</p>
+<ul>
+<li><strong>One active tab.</strong> The Web Lock taken at boot admits one session per web origin. A second tab parks. If the user chooses to continue in the second tab, it asks the first to yield over a <code>BroadcastChannel</code> and then takes the lock.</li>
+<li><strong>Owner epoch.</strong> Each session increments a counter in the database when it starts and passes its value with every write to pins, alarms, bindings, leases, progress records and vault envelopes. The write transaction compares it with the stored counter and refuses on mismatch. A tab that lost the lock without noticing is therefore unable to write, whatever it believes. The client also re-reads the counter before and after every network wait during a sync.</li>
+</ul>
+<p class="callout limit"><strong>Limit.</strong> A pin protects one browser profile. Clearing site data removes it together with the origin binding, and the next boot is a first-trust boot. A new device has no pin until its first sync. The client asks the browser for persistent storage and shows a notice if it is not granted, because the browser may then evict the pin.</p>
+</section>
+
+<section id="alarms">
+<h2>Alarms</h2>
+<p>The verifier reports failure in two forms. A <strong>rejection</strong> means an input was invalid. An <strong>audit alarm</strong> means the log, the checkpoint or the stored pin contradict each other in a way an honest coordinator cannot cause. The full list of alarm kinds and their conditions is on <a href="state-log.html">State log</a>. The verifier returns an alarm as a structured value with a kind, a message and evidence fields. The client raises a few alarms itself, outside the verifier, reusing the same kinds: a checkpoint smaller than the pin (<code>ConsistencyProofFailed</code>), a root that conflicts before replay, a stored pin that diverges at the same size, and an origin-binding mismatch (all <code>AuditCheckpointMismatch</code>).</p>
+
+<h3 id="alarm-response">Response to an alarm</h3>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Record</h3><p>For every alarm kind except <code>StaleOpenEpochDeadline</code>, build a record with the alarm kind and message, the deployment id, the anchor origin, the raw checkpoint that triggered it, the local tree size and root, and the time.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Persist</h3><p>Write the record to IndexedDB for the web origin, through the same fenced compare-and-swap as the pin.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Halt</h3><p>Enter <code>halted_compromise</code>. Stop the sync and heartbeat timers and release the session lock. Protocol actions are unavailable, and a halted session does not sync again. This step applies to every alarm kind.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Tell other tabs</h3><p>Broadcast the persisted record over a <code>BroadcastChannel</code> and a <code>localStorage</code> event so every open tab on the origin halts.</p></div></li>
+<li><span class="step-num">05</span><div><h3>Stay halted</h3><p>On every later boot the persisted record is read first and the client halts before syncing. No configuration flag bypasses it. A running session also re-reads the stored record before each sync and before each protocol action, and halts if one has appeared. A stored record of kind <code>StaleOpenEpochDeadline</code> is ignored by all of these reads.</p></div></li>
+</ol>
+<p>The user sees a banner naming the alarm, of the form <em>Integrity violation detected (kind: message). Session halted.</em> For the staleness alarm the text is <em>Static log deadline expired without a new witnessed or bootstrap checkpoint. Session halted.</em> The pin is not advanced and the persisted record retains the conflicting checkpoint as evidence. For <code>StaleOpenEpochDeadline</code> steps 01, 02, 04 and 05 are skipped: the session halts with the same gate, nothing is stored, and a reload starts a fresh boot (see <a href="#staleness">Deadline staleness</a>).</p>
+<p class="callout limit"><strong>Clearing an alarm.</strong> The session exposes an explicit acknowledge-and-reset operation that deletes the stored record. The reference user interface does not offer it. Clearing site data also removes the record, together with the pin, the origin binding and the stored vault envelopes, so the member then needs the recovery phrase. This applies to every alarm kind that is persisted. The one record a session removes on its own is a stored record of kind <code>StaleOpenEpochDeadline</code>: at start the session deletes it with a compare-and-swap against the exact text it read, carrying its owner epoch, so a different record written in the meantime is left in place. If the delete does not succeed, the record stays and continues to be ignored.</p>
+
+<h3 id="other-failures">Failures that are not alarms</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Failure</th><th>State</th><th>Behaviour</th></tr></thead><tbody>
+<tr><th>Network error, timeout or 5xx</th><td data-label="State"><code>ready</code> or <code>not_synced</code></td><td data-label="Behaviour">Keep the last verified state and retry on the next interval.</td></tr>
+<tr><th>4xx from the coordinator</th><td data-label="State"><code>ready</code> or <code>not_synced</code></td><td data-label="Behaviour">Report that the coordinator refused the request. Keep the verified state.</td></tr>
+<tr><th>Verification rejection</th><td data-label="State"><code>halted_trust_failure</code></td><td data-label="Behaviour">Any other sync error, including every verifier rejection. Halt for this page session with the message. Not persisted. A reload retries.</td></tr>
+<tr><th>WASM trap</th><td data-label="State"><code>halted_runtime_fault</code> after retries</td><td data-label="Behaviour">Re-initialise the module and retry after a backoff that starts at 5 seconds and doubles with each consecutive trap. Halt once three consecutive traps have been counted.</td></tr>
+<tr><th>Pin storage unavailable or contended</th><td data-label="State"><code>halted_pin_unavailable</code></td><td data-label="Behaviour">Halt. The client does not run without rollback protection.</td></tr>
+<tr><th>Unsupported transport</th><td data-label="State"><code>halted_transport_policy</code></td><td data-label="Behaviour">Halt before contacting the coordinator.</td></tr>
+</tbody></table></div>
+<p>The client syncs every 30 seconds while the tab is visible. A request is aborted if no response has arrived after 15 seconds, or 60 seconds for a circuit artifact, and when the tab stops being the active session. The limit covers the wait for the response, not the reading of its body.</p>
+</section>
+
+<section id="derived-state">
+<h2>State taken from the log, not from responses</h2>
+<p>The coordinator serves content items with fields of its own next to the ciphertext, among them <code>visibility</code> (<code>"visible"</code> or <code>"hidden"</code>), <code>created_at</code> and <code>submission_route</code> (<code>"named"</code>, <code>"anonymous"</code> or <code>null</code>). These are unauthenticated: a coordinator can set them to anything. A client MUST NOT let them decide a question the log answers.</p>
+<dl class="defs">
+<div><dt>Hidden objects</dt><dd>Whether a post, comment or poll is hidden by a moderator is derived from the <code>HideObject</code> and <code>UnhideObject</code> moderation actions in the replayed log. The client walks the verified moderation actions in ascending <code>log_seq</code> order, selects those whose <code>epoch</code>, <code>object_kind</code> (<code>Post</code>, <code>Comment</code> or <code>Poll</code>) and <code>object_id</code> match the item, and takes the last one: the object is hidden if that action is <code>HideObject</code> and visible if it is <code>UnhideObject</code> or if there is none. The <code>visibility</code> field of the served item is ignored, so the coordinator can neither hide an object no moderator hid nor show one a moderator hid.</dd></div>
+<div><dt>Muted and suspended authors</dt><dd>Whether an author is muted or banned is likewise read from the moderation actions and ban list in the replayed state, as described on <a href="governance.html">Governance</a>.</dd></div>
+<div><dt>Community settings</dt><dd>When several Admin-signed settings records exist, the reference client orders them by epoch and then by the <code>updatedAtMs</code> value inside the signed record, not by the coordinator's <code>created_at</code>, so the coordinator cannot reinstate an older setting by reordering or re-dating records.</dd></div>
+<div><dt>Submission route</dt><dd>The log does not record the route on which a content item was written, so <code>submission_route</code> has no log-derived counterpart. Readers use it in one direction only: an item in an anonymous form (a board post, a listing or a reply to a listing in the anonymous envelope form, or an abuse report with anonymous attribution) is rejected with <code>anonymous_route_required</code> when the field is present with a value other than <code>"anonymous"</code>. An unlabelled row, served with <code>null</code> or without the field, passes the check, and conforming readers accept an anonymous-form item in it. The field never causes an item to be accepted that would otherwise be rejected. The named route has no per-member count, so the rule is what keeps anonymous-form items within the per-member slot limit of the anonymous route. Because the coordinator supplies the value, it does so for members on a coordinator that labels each row with the route it admitted it on, as the reference coordinator does for every write. It is no check on the coordinator, which can label a row either way, leave it unlabelled or withhold it.</dd></div>
+</dl>
+<p class="callout limit"><strong>Limit.</strong> Deriving state from the log does not make the coordinator deliver content. It can still withhold an item or a whole page, and a client cannot distinguish an item that was never posted from one that was dropped. The <code>total_pages</code> value by which the reference client's readers notice that a collection extends past their 64-page read limit (see <a href="content.html#reading">reading</a>) is a coordinator-supplied field of the same kind. Content authorisation and the checks a reader applies to each item are on <a href="content.html">Content</a>.</p>
+</section>
+
+<section id="shell-pinning">
+<h2>Shell pinning</h2>
+<p>A browser application is re-downloaded from its host on every visit, so the host can change the code at any time. The reference client reduces this to a first-load trust decision with a service worker that pins the <strong>application shell</strong> (the HTML, script, verifier module, stylesheet, manifest and icons) to SHA-256 digests fixed at build time.</p>
+<dl class="defs">
+<div><dt>Install</dt><dd>The worker fetches every shell entry with <code>cache: 'no-cache'</code>. Each response MUST be status 200, not redirected and not opaque, and its body MUST hash to the pinned digest. Any failure aborts installation. The cache is named after the digest set, so a different shell is a different cache.</dd></div>
+<div><dt>Serve</dt><dd>Shell entries and pinned proving artifacts are served from the cache, and the body is re-hashed on every read. Proving artifacts are not fetched at install. Each is fetched, verified and cached the first time it is requested. A mismatch evicts the entry and refetches it under the same check. Responses are rebuilt with a fixed <code>Content-Type</code>, <code>X-Content-Type-Options: nosniff</code> and <code>Referrer-Policy: no-referrer</code>.</dd></div>
+<div><dt>Navigations</dt><dd>An in-scope <code>GET</code> navigation receives the pinned root document. A navigation to a nested path is redirected to the scope root first. Other methods receive 405.</dd></div>
+<div><dt>Pass-through</dt><dd><code>community.json</code> and <code>bootstrap.json</code> at the scope root go to the network. A request for either with a query string or a <code>Range</code> header is answered with 503. They are authenticated by the origin binding and by checkpoint verification, not by the worker.</dd></div>
+<div><dt>Everything else</dt><dd>Any other in-scope request, and any in-scope non-<code>GET</code> request, is answered with 503. While the worker controls the page, the page cannot load unpinned code from within the worker's scope. Requests to other origins, including the coordinator, are not intercepted.</dd></div>
+</dl>
+<p>The worker is registered with <code>updateViaCache: 'none'</code>, so the browser's HTTP cache is not consulted for the worker script.</p>
+<p class="callout limit"><strong>Limits.</strong> The first load of the application, before any worker exists, is served by the static host and trusted as delivered. The worker script itself is also fetched from the host by the browser's update check, and a new worker carries a new set of pins, skips the waiting phase and takes control of open pages when it activates. <code>community.json</code> is outside the pinned set, so on a first visit the host also chooses the genesis, the anchor and the coordinator URL. Shell pinning therefore protects against tampering with individual assets and against a host that changes assets without changing the worker. It does not protect against a host that replaces the worker. Users who need more should load a build whose shell digests they have compared with a reproducible build of the source.</p>
+</section>
+
+<section id="key-custody">
+<h2>Local key custody</h2>
+<p>A member's long-term secret is 16 bytes of entropy, shown to the user once as a 12-word BIP-39 English phrase. Every member key is derived from it (see <a href="cryptography.html">Cryptography</a>). The client keeps it in a <strong>vault</strong> record together with the member's per-epoch board keys, local preferences, revealed contacts, for each contact exchange in progress the deposit key and the package hashes the member has committed to, and a record of the anonymous write slots this vault has drawn (see <a href="messaging.html#reply-routes">Messaging</a>). The vault is stored only as ciphertext. The coordinator never receives it.</p>
+<p>The record is encrypted once, under a random 32-byte <strong>data key</strong>. The member protects the data key with a passkey, a passphrase or both: each method stores an <strong>envelope</strong> that encrypts the data key under a key only that method can derive. Both envelopes wrap the same data key, so either method opens the same vault record and a change saved after unlocking with one is read by the other.</p>
+<div class="code-panel"><div class="code-head"><span>Vault record</span><span>pwa/v2/vault.mjs</span></div><pre><code>data_key = random(32)                      <span class="c">created with the first lock method</span>
+aad      = canonical_json([<span class="s">"proxeny-v2-vault-v1"</span>, deployment_id])
+ct       = AES-256-GCM(data_key, iv, plaintext = vault_json, aad)
+
+stored   = { v: 1, iv (12 B), ct }          <span class="c">byte fields in hex</span>
+slot     = <span class="s">"__proxeny_vault_v1__:"</span> + deployment_id   <span class="c">storage key</span>
+
+envelope plaintext = { <span class="s">"v"</span>: 2, <span class="s">"dekHex"</span>: hex(data_key) }   <span class="c">same in both envelopes</span></code></pre></div>
+
+<p>The slot record is the field <code>anonUsedSlots</code>: a map from <code>"&lt;epoch&gt;:board"</code> or <code>"&lt;epoch&gt;:responses"</code>, with the epoch as a decimal string without leading zeros, to a list of integers from 0 to 63. The record is validated whenever a vault is opened or saved: a value that is not a map, a key of another shape or a value that is not a list, and a slot outside the range are refused with <code>Invalid vault anonUsedSlots map</code>, <code>Invalid vault anonUsedSlots entry</code> and <code>Invalid vault anonUsedSlots slot index</code>, and the vault does not open. Lists are stored sorted and without duplicates. Entries are kept for past epochs. The reference client's anonymous composers read the list for the epoch and collection, choose a slot at random among those not listed, save the vault with the slot added, and only then prove and send the write with that slot. A listed slot is therefore one the client committed to using, whether or not the coordinator received or accepted the request, and it is not drawn a second time from this vault. The save is best-effort: its outcome is not checked, so when the vault write is fenced or fails, the request is sent all the same and the slot stays unlisted. A <code>409</code> from the coordinator, which means the slot's nullifier was already used, is shown to the member and is not retried automatically. The record exists only in this vault: it is not derived from the entropy and is not available to another device or to a session opened from the recovery phrase.</p>
+
+<h3 id="passkey-wrap">Passkey envelope <span class="status status-classical">classical</span> <span class="status status-sym">symmetric</span></h3>
+<p>The passkey envelope derives the wrapping key from a WebAuthn credential's PRF extension, so unlocking requires the platform authenticator and its user verification.</p>
+<div class="code-panel"><div class="code-head"><span>Passkey envelope</span><span>pwa/v2/passkey.mjs</span></div><pre><code><span class="c">credential: platform authenticator, residentKey preferred, userVerification required,</span>
+<span class="c">            algorithms ES256 (-7) or RS256 (-257), random 16-byte user handle</span>
+
+prf_out  = PRF(credential, eval.first = prf_salt)          <span class="c">32 bytes</span>
+context  = canonical_json([<span class="s">"proxeny-v2-device-passkey-wrap-v1"</span>,
+                           deployment_id, anchor_origin, credential_id_hex])
+key      = HKDF-SHA-256(ikm = prf_out, salt = hkdf_salt, info = context)
+           <span class="c">imported as a non-extractable AES-256-GCM key</span>
+ct       = AES-256-GCM(key, iv, plaintext = envelope_plaintext, aad = context)
+
+stored   = { v: 1, credential_id, prf_salt (32 B), hkdf_salt (16 B),
+             iv (12 B), ct }                               <span class="c">byte fields in hex</span></code></pre></div>
+
+<h3 id="passphrase-wrap">Passphrase envelope <span class="status status-sym">symmetric</span></h3>
+<div class="code-panel"><div class="code-head"><span>Passphrase envelope</span><span>pwa/v2/passkey.mjs</span></div><pre><code>context  = canonical_json([<span class="s">"proxeny-v2-device-passphrase-wrap-v1"</span>,
+                           deployment_id, anchor_origin])
+key      = PBKDF2-HMAC-SHA-256(passphrase, salt, iterations)   <span class="c">AES-256-GCM key</span>
+ct       = AES-256-GCM(key, iv, plaintext = envelope_plaintext, aad = context)
+
+stored   = { v: 1, iterations, salt (16 B), iv (12 B), ct }    <span class="c">byte fields in hex</span></code></pre></div>
+<p>Envelopes are created with 600,000 iterations and a random 16-byte salt. 600,000 is also the floor: the parser refuses a stored envelope that declares fewer iterations, and key derivation refuses a lower count (<code>PBKDF2 iterations below minimum security floor</code>), so an attacker who can rewrite the stored envelope cannot lower the cost of guessing. A passphrase MUST be at least 8 characters.</p>
+<p>In both envelopes the associated data binds the ciphertext to one deployment and one checkpoint origin string (the anchor's <code>origin</code>, not the web origin), so an envelope copied to another community's storage does not decrypt. The vault record's associated data binds it to the deployment. The envelopes and the vault record are written through the same owner-epoch-fenced store as the pin.</p>
+<h3 id="lock-methods">Enabling and removing a lock method</h3>
+<p>A lock method is enabled or replaced from an unlocked session. The steps run in the order below, so that a step that fails leaves every existing envelope and the record it opens as they were.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Choose the data key</h3><p>If the session holds the data key, use it. Otherwise read both stored envelopes and the shared vault record. If a passkey or passphrase envelope exists whose wrapping key the session does not hold, refuse (<code>An existing device lock is saved on this browser. Unlock with your existing passkey or passphrase first, or remove it before setting up a new lock method.</code>): a new data key would replace the shared vault record and leave that envelope wrapping a key that opens nothing. The one exception is the replacement of a held legacy envelope, described below. If there is no such envelope, generate a new 32-byte data key.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Build the envelope</h3><p>Create the WebAuthn credential and evaluate its PRF, or run PBKDF2 over the passphrase, and encrypt the envelope plaintext. A cancelled passkey prompt or a refused passphrase ends the operation here with nothing written.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Write the vault record</h3><p>Encrypt the session's vault record under the data key and write it to the shared slot. If the write is fenced or fails, stop.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Write the envelope</h3><p>Write the method's envelope, replacing an earlier envelope for the same method. If the write is fenced or fails, stop. Envelopes of the other method are untouched.</p></div></li>
+<li><span class="step-num">05</span><div><h3>Adopt the keys</h3><p>The session takes the data key and the method's wrapping key into memory at this point and not before, so an operation that stopped earlier leaves the session as it was.</p></div></li>
+</ol>
+<p>Removing a method deletes its envelope and nothing else. The vault record and the other method's envelope stay in place. A session that holds the data key keeps it after removing an envelope, and enabling a method again in that session wraps the same key.</p>
+<p class="callout"><strong>Legacy envelope plaintext.</strong> A reader also accepts an envelope whose plaintext is the vault record itself instead of a wrapped data key. A session unlocked from such an envelope has no data key and writes vault changes back into the envelope of the method it unlocked with, under a fresh IV. A legacy envelope for the other method is a separate copy and does not receive those changes. Unlocking does not convert a legacy envelope. Conversion happens when a lock method is enabled in such a session: the steps above create the data key and the shared vault record and write the enabled method's envelope in the wrapped-key form, and if the session was unlocked with the other method, that method's envelope is rewritten in the wrapped-key form under the wrapping key the session holds. No conversion takes place while a second envelope exists whose wrapping key the session does not hold. Enabling that second method is refused by step 01. Enabling again the method whose wrapping key the session holds is allowed when no shared vault record is stored: no data key is chosen, the new envelope is built in the legacy form with the session's vault record as its plaintext, step 03 is skipped, and step 04 replaces that method's envelope. The second envelope is not rewritten and keeps its own, older copy of the record. If a shared vault record is stored, step 01 refuses this as well. The device is converted once the envelope the session cannot open has been removed and a method is enabled.</p>
+<p class="callout limit"><strong>Limits.</strong> The data key is stored nowhere except inside the envelopes. A session opened from the recovery phrase on a browser that already holds an envelope has neither the data key nor a wrapping key. It cannot enable a lock method until the member unlocks with an existing method or removes the existing envelopes, and its vault changes are not written to storage. Once every envelope has been removed and no session holds the data key, the stored vault record cannot be decrypted again. A method enabled after that gets a new data key, and the record written under it is the enabling session's copy, which in a session opened from the recovery phrase lacks the board keys, revealed contacts, pending contact-exchange state and used-slot record of the earlier record.</p>
+
+<h3 id="lock">Unlocked state and locking</h3>
+<p>After unlock, the decrypted vault, the data key and the wrapping key of the method used are held in memory until the vault is locked or the page is closed. Locking discards all three. In a session that holds the data key, every change to the vault is re-encrypted under it with a fresh IV and written to the one shared vault record. The envelopes are not rewritten when the vault changes. A missing vault record behind a valid envelope is an error (<code>Encrypted vault data missing</code>).</p>
+<p>A member who has enabled neither method has no envelope and no stored vault record. The vault then exists in memory only, and what survives a reload is the tab-session copy described next. A session that holds neither the data key nor a wrapping key while an envelope exists, the recovery-phrase case above, also keeps its vault changes in memory only, and no tab-session copy is kept for it.</p>
+
+<h3 id="tab-session">Tab session</h3>
+<p>A member who has not yet set a passkey or passphrase would lose the secret on reload. For that case only, the client keeps a tab-scoped copy:</p>
+<ul>
+<li>It is stored in <code>sessionStorage</code>, which the browser scopes to one tab and discards when the tab closes.</li>
+<li>It contains the entropy and the genesis hash, and nothing else. Board keys, revealed contacts, pending contact-exchange state and the record of used anonymous slots are never written to it.</li>
+<li>It is restored only if its genesis hash equals the current community's.</li>
+<li>It is neither written nor restored while a passkey or passphrase envelope exists, and it is deleted whenever a write or restore is attempted in that situation.</li>
+</ul>
+<p class="callout limit"><strong>Limits.</strong> The tab-session copy is plaintext and readable by any script running in the page's origin for as long as the tab is open. The passphrase envelope is only as strong as the passphrase against an attacker with a copy of the browser profile. The passkey envelope depends on the authenticator supporting the PRF extension. None of these protect an unlocked session from code running in the page, which is why the shell is pinned.</p>
+</section>
+      <nav class="doc-next" aria-label="Previous and next page"><a href="api.html"><small>Previous</small>HTTP API</a><a class="next" href="implementations.html"><small>Next</small>Implementations and conformance</a></nav>
+    </main>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Overview</a></li><li><a href="#trust-anchors">Trust anchors</a></li><li><a href="#boot">Cold boot</a></li><li><a href="#sync">Sync procedure</a></li><li><a href="#time">Time checks</a></li><li><a href="#unwitnessed">Unwitnessed mode</a></li><li><a href="#pins">Pins and rollback detection</a></li><li><a href="#alarms">Alarms</a></li><li><a href="#derived-state">State taken from the log, not from responses</a></li><li><a href="#shell-pinning">Shell pinning</a></li><li><a href="#key-custody">Local key custody</a></li></ul></nav>
+  </div>
+  <footer>
+    <div class="wrap">
+      <span>Proxeny <span class="footer-divider">/</span> protocol profile <code>epoch-derived-v2</code></span>
+      <span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Admission, enrollment, persona claims, handles, board-key wraps, OpenEpoch and EpochActivate: fields and validity rules.">
+  <meta name="color-scheme" content="dark light">
+  <title>Membership and terms — Proxeny protocol</title>
+  <link rel="canonical" href="https://proxeny.net/membership.html">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Proxeny">
+  <meta property="og:title" content="Membership and terms — Proxeny protocol">
+  <meta property="og:description" content="Admission, enrollment, persona claims, handles, board-key wraps, OpenEpoch and EpochActivate: fields and validity rules.">
+  <meta property="og:url" content="https://proxeny.net/membership.html">
+  <meta name="twitter:card" content="summary">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="./" aria-label="Proxeny home">
+        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
+        Proxeny
+      </a>
+      <nav aria-label="Primary"><a href="./">Overview</a><a href="concepts.html" aria-current="page">Documentation</a><a href="threat-model.html">Threat model</a><a href="implementations.html">Implementations</a></nav>
+      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap doc-layout">
+    <nav class="doc-side" aria-label="Documentation"><h2>Start here</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="threat-model.html">Threat model</a></li></ul><h2>Protocol</h2><ul><li><a href="state-log.html">State log</a></li><li><a href="cryptography.html">Cryptography</a></li><li><a href="circuits.html">Zero-knowledge circuits</a></li><li><a href="membership.html" aria-current="page">Membership and terms</a></li><li><a href="content.html">Boards and polls</a></li><li><a href="messaging.html">Private messages and contact exchange</a></li><li><a href="governance.html">Governance and moderation</a></li></ul><h2>Interfaces</h2><ul><li><a href="api.html">HTTP API</a></li><li><a href="client.html">Client verification</a></li><li><a href="implementations.html">Implementations and conformance</a></li></ul></nav>
+    <main id="main" class="doc">
+      <header class="doc-head">
+        <p class="eyebrow">Protocol / epoch-derived-v2</p>
+        <h1>Membership and terms</h1>
+        <p class="lede">The membership lifecycle in implementable detail: admission, enrollment, persona claims, handles, board-key delivery, and how terms are opened, activated and rolled over. It gives the leaf and payload fields and the reducer&#x27;s validity rules for each step.</p>
+      </header>
+<section id="overview">
+<h2>The membership lifecycle</h2>
+<p>A person becomes an active participant in a Proxeny community in four steps, and repeats two of them every term. A <strong>term</strong> (called an <code>epoch</code> in the code and on the wire) is one period of the community with its own encryption key, the <strong>board key</strong>. This page specifies each step: the request a client sends, the leaf it produces on the <strong>state log</strong> (the community's single append-only record, see <a href="state-log.html">State log</a>), and the validity rules that every verifier applies when it replays that leaf.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Step</th><th>Leaf</th><th>Authorised by</th><th>Repeats</th></tr></thead><tbody>
+<tr><th><a href="#admission">Admission</a></th><td data-label="Leaf"><code>Admission</code></td><td data-label="Authorised by">One administrator's Ed25519 signature over a certificate</td><td data-label="Repeats">Once per member</td></tr>
+<tr><th><a href="#enrollment">Enrollment</a></th><td data-label="Leaf"><code>EnrollmentSeal</code> (batched)</td><td data-label="Authorised by">The member's <code>join_gate</code> proof; the coordinator signs the batch</td><td data-label="Repeats">Every term</td></tr>
+<tr><th><a href="#persona-claim">Persona claim</a></th><td data-label="Leaf"><code>PersonaClaim</code></td><td data-label="Authorised by">The member's <code>claim_gate</code> proof and persona signature</td><td data-label="Repeats">Every term</td></tr>
+<tr><th><a href="#handles">Handle</a></th><td data-label="Leaf"><code>PersonaName</code></td><td data-label="Authorised by">Persona signature</td><td data-label="Repeats">Once per persona key</td></tr>
+</tbody></table></div>
+<p>Two further mechanisms run alongside: <a href="#key-delivery">board-key delivery</a>, which gets each term's key to the people entitled to it, and the term machinery itself (<a href="#open-epoch"><code>OpenEpoch</code></a> and <a href="#activation"><code>EpochActivate</code></a>).</p>
+<p>The identities involved are defined on the <a href="concepts.html">Concepts</a> page. In brief: a member's twelve-word recovery phrase yields a <strong>root secret</strong> <code>s</code>; the public <strong>directory ID</strong> is a hash of <code>s</code>; each term the member publishes a fresh <strong>epoch commitment</strong> <code>C_e</code>; and the member acts under a <strong>persona</strong>, an Ed25519 key with an encrypted <strong>handle</strong>. Zero-knowledge proofs connect these without revealing which directory ID stands behind which persona.</p>
+
+<h3 id="wire-conventions">Wire conventions</h3>
+<p>Leaves are fixed-width binary with big-endian integers. Companion payloads and request bodies are JSON. In the protocol's payload types (certificates, proof records, governance records, wrap records), every integer, epoch number, log position and BN254 field element is a canonical decimal string; SHA-256 digests, Ed25519 keys and signatures, and Groth16 proofs are lower-case hex; X-Wing public keys (1216 bytes) and ciphertexts (1120 bytes) are padded base64. Payload objects reject unknown fields. Request bodies that are not payload types are described where they occur; byte strings in them are hex. Every HKDF-SHA-256 derivation on this page uses the fixed salt <code>SHA-256("introducer/hkdf/v1")</code> and takes its <code>info</code> as canonical JSON. A <em>digest of a JSON value</em> means SHA-256 over its canonical encoding, and a <em>signature over a value</em> means a signature over those same canonical bytes; the encoding is defined on the <a href="cryptography.html">Cryptography</a> page. In the preimages below, <code>D</code> is the deployment ID string and <code>e</code> an epoch number as a decimal string.</p>
+<p>Routes are shown relative to the coordinator's <code>/v2</code> prefix. Request and response framing, proof-of-work credentials and status codes are on the <a href="api.html">API</a> page. Error strings quoted on this page are the reducer's rejection messages. When the coordinator refuses a request with one of them the HTTP status is 400 unless stated otherwise. A failure that the reducer classes as an alarm is answered with 503 <code>Audit alarm</code>.</p>
+</section>
+
+<section id="genesis">
+<h2>Genesis and the first term</h2>
+<p>A deployment starts from a <strong>genesis document</strong>: a JSON object that fixes the initial trust configuration. The coordinator stores it, clients receive it from the static host inside <code>community.json</code>, and a client refuses to proceed if the hash of the genesis it was given differs from the one the coordinator's bootstrap endpoint returns. Replay of the state log always starts from this document. The coordinator rejects a genesis document with missing or unexpected fields; <code>verifying_key_digests</code> is the only key that may be omitted.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Field</th><th>Content</th></tr></thead><tbody>
+<tr><th><code>deployment_id</code></th><td data-label="Content">1 to 128 printable ASCII characters.</td></tr>
+<tr><th><code>origin</code></th><td data-label="Content">The log's name as it appears on the first line of every checkpoint.</td></tr>
+<tr><th><code>coord_checkpoint_pk</code></th><td data-label="Content">The coordinator's Ed25519 checkpoint key.</td></tr>
+<tr><th><code>admin_set</code></th><td data-label="Content"><code>members</code> (each a hybrid <code>signing</code> key and an <code>admin_kem_pub</code>), <code>threshold_m</code>, <code>admin_notes_key_version</code>, <code>admin_notes_key_hash</code>. The threshold must be a strict majority: <code>threshold_m &gt; members / 2</code>.</td></tr>
+<tr><th><code>policy</code></th><td data-label="Content">Moderator caps, default proof-of-work difficulty, recovery lock, and the lead-window bounds <code>open_epoch_lead_secs_min</code> and <code>open_epoch_lead_secs_max</code>.</td></tr>
+<tr><th><code>witnesses</code></th><td data-label="Content">Witness list and <code>threshold_k</code>.</td></tr>
+<tr><th><code>transport_mode</code></th><td data-label="Content"><code>Direct</code>, <code>Ohttp</code> or <code>Tor</code>.</td></tr>
+<tr><th><code>recovery_root_pk</code></th><td data-label="Content">Optional hybrid key for admin-set recovery, or <code>null</code>.</td></tr>
+<tr><th><code>initial_epoch</code></th><td data-label="Content">The number of the first term, or <code>null</code> for 1.</td></tr>
+<tr><th><code>directory</code></th><td data-label="Content">Directory IDs admitted at genesis, in order. Nonzero and distinct.</td></tr>
+<tr><th><code>bans</code></th><td data-label="Content">Initial ban list as <code>[tag_nonce, banned_tag]</code> pairs; empty in the genesis the bootstrap tool writes.</td></tr>
+<tr><th><code>verifying_key_digests</code></th><td data-label="Content">SHA-256 digests of the three circuit verifying keys, in the order <code>join_gate</code>, <code>claim_gate</code>, <code>ban_chunk_gate</code>. When the field is omitted the coordinator adds it at initialisation; when it is present the coordinator refuses to initialise with keys whose digests differ, and the verifier refuses verifying keys that differ from these pins.</td></tr>
+</tbody></table></div>
+<p>The reference bootstrap tool (<a href="https://github.com/unmarshal/proxeny/blob/main/scripts/bootstrap-v2.mjs">scripts/bootstrap-v2.mjs</a>) creates a deployment in two commands.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>init</h3><p>Generates the coordinator's checkpoint seed and a founding administrator's recovery phrase (or reads a supplied phrase), derives that administrator's signing keys, KEM key and directory ID, and writes <code>genesis.json</code>, <code>community.json</code>, the seed, the phrase and the three verifying keys. The genesis it writes has one administrator with <code>threshold_m</code> 1, no witnesses, <code>Direct</code> transport, and the founding administrator as the only entry in <code>directory</code>. Its policy sets <code>recovery_lock_secs</code> to 1,209,600 (14 days), which is also the shortest lock the reducer applies.</p></div></li>
+<li><span class="step-num">02</span><div><h3>activate</h3><p>Against a running coordinator, submits the first <a href="#open-epoch"><code>OpenEpoch</code></a> with a freshly generated board key and an opening time one second ahead by default, waits for that time, sends the operator-signed activation command, and writes the resulting signed checkpoint to <code>bootstrap.json</code> for the static host.</p></div></li>
+</ol>
+<p>The first <code>OpenEpoch</code> differs from later ones in two respects: its epoch number must equal <code>initial_epoch</code>, and it must not carry a <code>prev_key_wrap</code>. The founding administrator then enrolls and claims a persona like any other member. Their directory ID is already in the genesis directory, so no <code>Admission</code> leaf is needed, and they obtain the board key from the <code>admin_key_wraps</code> in the <code>OpenEpoch</code> payload.</p>
+</section>
+
+<section id="admission">
+<h2>Admission</h2>
+<p>Admission adds a directory ID to the community's directory. It is the only step in which an administrator vouches for a specific member, and the only step tied to the member's long-lived public identifier. There are three ways to be admitted, distinguished by <code>admit_kind</code>.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Kind</th><th>Value</th><th>Use</th><th>Board key reaches the member by</th></tr></thead><tbody>
+<tr><th><code>InviteClaim</code></th><td data-label="Value">0</td><td data-label="Use">Targeted invite. The administrator already knows the member's directory ID and signs a certificate for it.</td><td data-label="Board key reaches the member by">A wrap stored with the invite, opened with the invite code</td></tr>
+<tr><th><code>DirectQr</code></th><td data-label="Value">1</td><td data-label="Use">In-person admission by exchanging QR codes and comparing a six-digit code.</td><td data-label="Board key reaches the member by">An X-Wing wrap to a one-time key the member displayed</td></tr>
+<tr><th><code>BearerInvite</code></th><td data-label="Value">2</td><td data-label="Use">Bearer invite card. The administrator signs a certificate for a key derived from the invite code; whoever holds the code binds their own directory ID.</td><td data-label="Board key reaches the member by">A wrap stored with the invite, opened with the invite code</td></tr>
+</tbody></table></div>
+
+<h3 id="admission-cert">The admission certificate</h3>
+<p>Each admission is backed by an <code>AdmissionCertPayload</code>, stored as a companion blob under its digest.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Field</th><th>Type</th><th>Meaning</th></tr></thead><tbody>
+<tr><th><code>admit_kind</code></th><td data-label="Type">decimal string <code>"0"</code>, <code>"1"</code> or <code>"2"</code></td><td data-label="Meaning">As above.</td></tr>
+<tr><th><code>code_hash_or_zero</code></th><td data-label="Type">32-byte hex</td><td data-label="Meaning">The invite code hash, or 32 zero bytes for <code>DirectQr</code>.</td></tr>
+<tr><th><code>directory_id_hash</code></th><td data-label="Type">field element</td><td data-label="Meaning">The directory ID being admitted.</td></tr>
+<tr><th><code>e_mint</code></th><td data-label="Type">epoch</td><td data-label="Meaning">The term in which the certificate was issued.</td></tr>
+<tr><th><code>valid_epochs</code></th><td data-label="Type">integer</td><td data-label="Meaning">How many terms the certificate is usable for, counting <code>e_mint</code>. The reference client defaults to 2.</td></tr>
+<tr><th><code>admin_pk</code></th><td data-label="Type">Ed25519 key</td><td data-label="Meaning">The issuing administrator's Ed25519 key.</td></tr>
+<tr><th><code>admin_sig</code></th><td data-label="Type">Ed25519 signature</td><td data-label="Meaning">Signature by <code>admin_pk</code>; the signed value depends on the kind.</td></tr>
+<tr><th><code>bearer_pk</code></th><td data-label="Type">Ed25519 key, optional</td><td data-label="Meaning"><code>BearerInvite</code> only: the public key derived from the invite code.</td></tr>
+<tr><th><code>bearer_sig</code></th><td data-label="Type">Ed25519 signature, optional</td><td data-label="Meaning"><code>BearerInvite</code> only: signature by <code>bearer_pk</code> binding the directory ID.</td></tr>
+</tbody></table></div>
+<div class="code-panel"><div class="code-head"><span>Admission signatures</span><span>values signed as canonical JSON arrays</span></div><pre><code><span class="c">// InviteClaim and DirectQr: admin_sig, by admin_pk</span>
+[<span class="s">"proxeny-admit-v2"</span>, D, admit_kind, code_hash_or_zero, directory_id_hash,
+ e_mint, valid_epochs]
+
+<span class="c">// BearerInvite: admin_sig, by admin_pk. The directory ID is not known yet.</span>
+[<span class="s">"proxeny-bearer-admit-v2"</span>, D, <span class="s">"2"</span>, code_hash, bearer_pk, e_mint, valid_epochs]
+
+<span class="c">// BearerInvite: bearer_sig, by bearer_pk, added by the person redeeming</span>
+[<span class="s">"proxeny-bearer-claim-sig-v2"</span>, D, code_hash, directory_id_hash,
+ e_mint, valid_epochs]</code></pre></div>
+
+<h3 id="admission-leaf">The Admission leaf</h3>
+<p>The leaf body follows the common 489-byte header.</p>
+<div class="code-panel"><div class="code-head"><span>Admission leaf body</span><span>65 bytes; class 2; 554 bytes total</span></div><pre><code>admit_kind     u8         <span class="c">// 0 InviteClaim, 1 DirectQr, 2 BearerInvite</span>
+directory_id   32 bytes   <span class="c">// BN254 scalar, big-endian, canonical</span>
+cert_digest    32 bytes   <span class="c">// SHA-256 of the canonical AdmissionCertPayload</span></code></pre></div>
+<p>A verifier replaying an <code>Admission</code> leaf applies these rules; any failure rejects the leaf. Let the <em>current term</em> be the live term, or if no term is live yet the latest opened term, or failing that the first term number.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Rule</th><th>Rejection</th></tr></thead><tbody>
+<tr><th>The blob's SHA-256 is <code>cert_digest</code>, the blob is canonical JSON, and it re-encodes to the same bytes.</th><td data-label="Rejection"><code>Payload digest mismatch</code>, <code>Noncanonical JSON payload</code>, <code>Admission certificate digest mismatch</code></td></tr>
+<tr><th>Leaf <code>admit_kind</code> and <code>directory_id</code> equal the certificate's.</th><td data-label="Rejection"><code>Admission kind mismatch</code>, <code>Admission target mismatch</code></td></tr>
+<tr><th>Kind, code and bearer fields agree: <code>DirectQr</code> has a zero code and no bearer fields; <code>InviteClaim</code> has a nonzero code and no bearer fields; <code>BearerInvite</code> has a nonzero code and both bearer fields.</th><td data-label="Rejection"><code>Admission kind and code disagree</code></td></tr>
+<tr><th><code>0 &le; current term &minus; e_mint &lt; valid_epochs</code>.</th><td data-label="Rejection"><code>Admission outside validity window</code></td></tr>
+<tr><th><code>admin_pk</code> is the Ed25519 key of a member of the admin set as it stands at this leaf.</th><td data-label="Rejection"><code>Inactive admission signer</code></td></tr>
+<tr><th>The signature or signatures verify.</th><td data-label="Rejection"><code>Invalid Ed25519 signature</code></td></tr>
+<tr><th>The directory ID is not revoked for the current term.</th><td data-label="Rejection"><code>Admission revoked</code></td></tr>
+<tr><th>The directory ID is nonzero and not already in the directory.</th><td data-label="Rejection"><code>Invalid or repeated directory ID</code></td></tr>
+<tr><th>For <code>BearerInvite</code>, <code>bearer_pk</code> has not appeared in an earlier admission.</th><td data-label="Rejection"><code>Bearer invite already redeemed</code></td></tr>
+</tbody></table></div>
+<p>On success the directory ID is appended to the directory and to the <strong>admission tree</strong> of the current term and of every later opened term that has not been superseded and for which the ID is not revoked. The admission tree is a Poseidon Merkle tree of at most 65,536 leaves (depth 16), the same tree construction Semaphore uses. Each append yields a new root, and every root a term's tree has ever had is remembered as an acceptable <code>r_root</code> for join proofs.</p>
+<p class="callout limit"><strong>Admission is a single-administrator, Ed25519-only action.</strong> An admission certificate carries one administrator's Ed25519 signature. It does not need the <code>threshold_m</code> quorum that governance actions need, and it does not carry the ML-DSA-65 half of the administrator's hybrid key. Any one current administrator can admit members.</p>
+
+<h3 id="invites">Targeted invites</h3>
+<p>An invite is a 16-byte random <strong>invite code</strong>, written as 32 hex characters, plus a certificate. The code never reaches the coordinator; the coordinator knows the invite by a hash and stores the board key encrypted under a key derived from the code. This lets a new member, who has no keys on the log yet, receive the board key without the coordinator being able to read it.</p>
+<div class="code-panel"><div class="code-head"><span>Invite derivations</span><span>code is the 32-character hex string</span></div><pre><code>code_hash  = SHA-256(canonical([<span class="s">"proxeny-invite-v2"</span>, D, code]))   <span class="c">// must be nonzero</span>
+wrap_key   = HKDF-SHA-256(ikm = ASCII(code),
+                          info = canonical([<span class="s">"proxeny-invite-wrap-v2"</span>, D, e_mint]))
+aad        = canonical([<span class="s">"proxeny-invite-wrap-aad-v2"</span>, D, e_mint, hex(code_hash)])
+wrapped    = nonce(12) || AES-256-GCM(wrap_key, nonce, aad, board_key)   <span class="c">// 60 B</span></code></pre></div>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>The member shares a directory ID</h3><p>The prospective member creates a recovery phrase and gives the administrator their directory ID, for example as a QR code.</p></div></li>
+<li><span class="step-num">02</span><div><h3>The administrator mints the invite</h3><p>The administrator signs an <code>InviteClaim</code> certificate for that directory ID and registers the invite with <code>POST /invites</code>, sending <code>code_hash</code>, <code>e_mint</code>, <code>valid_epochs</code> (a JSON number on this route), <code>wrapped_board_key</code> (hex) and <code>signature</code>, an indexed hybrid signature <code>{signer_index, signature}</code> over <code>["proxeny-invite-v2", D, e_mint, code_hash, valid_epochs, SHA-256(wrapped_board_key)]</code> with <code>valid_epochs</code> as a decimal string and the digests in hex. The coordinator checks that the signer is a current administrator, that <code>valid_epochs</code> is not zero, and that <code>e_mint</code> is the live term when one is live. It does not see the certificate at this point, and nothing is written to the log.</p></div></li>
+<li><span class="step-num">03</span><div><h3>The bundle is delivered out of band</h3><p>The administrator gives the member the pair <code>{code, cert}</code>. The reference client encodes it as base64url JSON in a link fragment of the form <code>#invite=&hellip;</code>, so the code is not sent to the static host.</p></div></li>
+<li><span class="step-num">04</span><div><h3>The member claims</h3><p>The client checks that the certificate names its own directory ID and the hash of its code, then sends <code>POST /epochs/{epoch}/claim</code> with <code>{code_hash, cert}</code>. The route's epoch must be the live term (or <code>e_mint</code> if none is live), the certificate's code hash must equal <code>code_hash</code>, and its <code>e_mint</code> and <code>valid_epochs</code> must equal the registered invite's. The coordinator appends the <code>Admission</code> leaf and returns <code>{wrapped_board_key, e_mint}</code>, the wrap in hex.</p></div></li>
+<li><span class="step-num">05</span><div><h3>The member verifies and acknowledges</h3><p>The client decrypts the wrap and checks the key against the <code>epoch_key_commit</code> and <code>read_token_hash</code> recorded for <code>e_mint</code>. Only then does it send <code>POST /epochs/{epoch}/claim/ack</code> with <code>{code_hash, directory_id_hash, cert_digest}</code>, on which the coordinator erases the stored wrap.</p></div></li>
+</ol>
+<p>The coordinator keeps a small state machine per invite so that a lost response can be retried without a second admission.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Invite state</th><th>Claim request</th><th>Result</th></tr></thead><tbody>
+<tr><th><code>unclaimed</code></th><td data-label="Claim request">Any valid certificate for this code</td><td data-label="Result">Admission is appended. State becomes <code>claimed</code> with an expiry 15 minutes ahead, rounded up to a whole minute.</td></tr>
+<tr><th><code>claimed</code>, not expired</th><td data-label="Claim request">Same directory ID and certificate digest</td><td data-label="Result">The wrap is returned again. No new leaf.</td></tr>
+<tr><th><code>claimed</code>, not expired</th><td data-label="Claim request">Anything else</td><td data-label="Result">409 <code>Invite already claimed</code></td></tr>
+<tr><th><code>claimed</code> and expired, or <code>erased</code></th><td data-label="Claim request">Any</td><td data-label="Result">410 <code>Invite wrap expired or acknowledged</code></td></tr>
+</tbody></table></div>
+<p>An unclaimed invite is erased once the live term has moved <code>valid_epochs</code> or more past <code>e_mint</code>. An invite claimed in a later term than <code>e_mint</code> still yields <code>e_mint</code>'s board key, which opens history up to that term; the member obtains the live term's key through the ordinary <a href="#member-wraps">wrap</a> path after claiming a persona.</p>
+
+<h3 id="bearer-invites">Bearer invite cards</h3>
+<p>A bearer invite is minted without knowing who will use it, which suits printed cards. The certificate cannot name a directory ID in advance, so it names a public key that only the holder of the code can use.</p>
+<p>The administrator derives an Ed25519 seed as <code>HKDF(ikm = ASCII(code), info = canonical(["proxeny-bearer-claim-key-v2", D]))</code>, puts its public key in <code>bearer_pk</code>, and signs the <code>proxeny-bearer-admit-v2</code> value shown above. The invite is registered with <code>POST /invites</code> exactly like a targeted one. The bundle handed out is <code>{code, cert}</code> where the certificate has no <code>directory_id_hash</code> and no <code>bearer_sig</code>.</p>
+<p>The redeeming client re-derives the seed from the code, checks that it matches <code>bearer_pk</code>, fills in its own directory ID, signs the <code>proxeny-bearer-claim-sig-v2</code> value with the bearer key, and proceeds with the same claim and acknowledgement calls. The seed derivation is domain-separated from the wrap-key derivation, so publishing <code>bearer_pk</code> and <code>bearer_sig</code> on the log reveals nothing about the key that protects the board key. A bearer key can back exactly one admission.</p>
+
+<h3 id="direct-admit">In-person direct admit</h3>
+<p>Direct admit lets an administrator admit someone standing next to them without an invite code. The risk it has to manage is substitution: the administrator must be sure the directory ID and the one-time key they scanned are the ones on the member's screen. A <strong>short authentication string</strong> (SAS) of six digits, compared by voice, serves this purpose.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Member shows a request</h3><p>The member's client generates a one-time X-Wing keypair and displays <code>{"v":2,"kind":"direct_admit","d":D,"dir":directory_id,"pk":base64(public_key)}</code>.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Administrator shows a challenge</h3><p>The administrator's client scans the request, generates a random 16-byte <code>admin_nonce</code>, and displays <code>{"v":2,"kind":"direct_admit_challenge","d":D,"n":hex(admin_nonce)}</code>, which the member scans.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Both compare the SAS</h3><p>Each side computes the six digits below and the two people compare them. The administrator's client refuses to continue unless the code the administrator confirms equals the one it computed.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Administrator admits</h3><p>The administrator signs a <code>DirectQr</code> certificate (zero code hash), encrypts the board key to the member's one-time key with the certificate digest as associated data, and sends <code>POST /epochs/{e_mint}/direct-admit</code> with <code>cert</code>, <code>handoff_key_hash</code> (SHA-256 of the one-time public key), <code>wrapped_board_key</code> (hex) and <code>signature</code>, an indexed hybrid signature over <code>["proxeny-direct-handoff-v2", D, cert_digest, handoff_key_hash, SHA-256(wrapped_board_key)]</code>. The coordinator treats the wrap as opaque bytes; the reference client sends the canonical JSON object <code>{aead_nonce, wrapped_board_key, xwing_ct}</code>, with the 32 raw bytes of the certificate digest as associated data. The coordinator checks that the signer is a current administrator and that the certificate has a zero code hash and <code>e_mint</code> equal to the route's epoch, appends the <code>Admission</code> leaf, and holds the wrap for 15 minutes, rounded up to a whole minute.</p></div></li>
+<li><span class="step-num">05</span><div><h3>Member collects the key</h3><p>The administrator displays <code>{"v":2,"kind":"direct_admit_confirm","d":D,"e":e_mint,"cert":cert}</code>. The member's client checks that the certificate names its directory ID, fetches <code>GET /epochs/{e_mint}/direct-admit/{handoff_key_hash}</code>, which returns the stored bytes, decrypts with the one-time secret key, and verifies the board key against the term's commitments.</p></div></li>
+</ol>
+<div class="code-panel"><div class="code-head"><span>Direct-admit SAS</span><span>six decimal digits, zero-padded</span></div><pre><code>digest = SHA-256(canonical([<span class="s">"proxeny-sas-v2"</span>, D, directory_id,
+                            base64(handoff_public_key), hex(admin_nonce)]))
+sas    = uint32_be(digest[0..4]) mod 1000000</code></pre></div>
+
+<h3 id="admission-visibility">What admission reveals</h3>
+<p>The directory ID, the admitting administrator's key, the invite's code hash and, for bearer invites, the bearer key are public on the log. The coordinator additionally sees the network address of the device that redeemed the invite. A directory ID is a hash of the root secret and does not identify a person by itself, but the administrator who issued a targeted invite or performed a direct admit knows which person it belongs to. Admission performs no ban check: a banned member who is admitted again fails at <a href="#enrollment">enrollment</a>.</p>
+</section>
+
+<section id="enrollment">
+<h2>Enrollment</h2>
+<p>Enrollment is how an admitted member joins one particular term. Its purpose is to break the link between the public directory ID and everything the member does in the term. The member proves, without saying who they are, that they are in the term's admission tree and not on its ban list, and publishes a fresh commitment <code>C_e</code> that later proofs refer to instead of the directory ID.</p>
+
+<h3 id="join-proof">The join proof</h3>
+<p>The proof is a Groth16 proof for the <code>join_gate</code> circuit (see <a href="circuits.html">Circuits</a>). Its private inputs are the root secret <code>s</code>, a random nonzero <code>link_nonce</code>, and a Merkle path. It establishes four statements at once:</p>
+<ul>
+<li>the directory ID derived from <code>s</code> is a leaf of the admission tree with root <code>R_e</code>;</li>
+<li><code>C_e</code> is the epoch commitment derived from <code>s</code> for term <code>e</code>;</li>
+<li><code>L</code> is the <strong>link tag</strong> derived from <code>s</code> and <code>link_nonce</code>;</li>
+<li>for each of the first 16 entries of the term's frozen ban list, hashing <code>s</code> with the entry's nonce does not give the entry's tag.</li>
+</ul>
+<p>If the frozen ban list has more than 16 entries, the remainder is covered by additional <code>ban_chunk_gate</code> proofs of 32 entries each, tied to the main proof by the same link tag. A list of <em>n</em> entries needs <code>ceil(max(0, n &minus; 16) / 32)</code> of them. Unused positions are filled with the tombstone entry.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th><code>JoinProofRecord</code> field</th><th>Type</th><th>Meaning</th></tr></thead><tbody>
+<tr><th><code>commitment_c</code></th><td data-label="Type">field element</td><td data-label="Meaning">The epoch commitment <code>C_e</code>.</td></tr>
+<tr><th><code>r_root</code></th><td data-label="Type">field element</td><td data-label="Meaning">The admission-tree root the proof was made against. Nonzero.</td></tr>
+<tr><th><code>link_tag_l</code></th><td data-label="Type">field element</td><td data-label="Meaning">The link tag <code>L</code>.</td></tr>
+<tr><th><code>ban_list_digest</code></th><td data-label="Type">32-byte hex</td><td data-label="Meaning">Digest of the frozen ban list the prover used.</td></tr>
+<tr><th><code>proof</code></th><td data-label="Type">256-byte hex</td><td data-label="Meaning">The <code>join_gate</code> proof: eight 32-byte coordinates.</td></tr>
+<tr><th><code>ban_chunks</code></th><td data-label="Type">array</td><td data-label="Meaning">Overflow proofs, each <code>{chunk_index, entries, proof}</code> with <code>chunk_index</code> counting from 1 and exactly 32 <code>entries</code>.</td></tr>
+</tbody></table></div>
+<p>The public inputs of <code>join_gate</code>, in order, are <code>D_hash</code>, <code>e</code>, <code>R_e</code>, <code>C_e</code>, <code>L</code>, then sixteen ban nonces and sixteen ban tags (37 values). The verifier never takes these from the prover: it rebuilds them from the deployment ID, the term number, the record's fields and its own copy of the frozen ban list.</p>
+
+<h3 id="join-submit">Submitting and queueing</h3>
+<p>The client sends the record as the body of <code>POST /epochs/{epoch}/join</code> with exactly one rate-limit credential: a proof-of-work token in the <code>X-Proxeny-PoW</code> header, bound to this record's link tag, or a read token in the <code>X-Proxeny-Read-Token</code> header, derived from a board key the member already holds. The coordinator verifies the record in full before accepting it.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Check</th><th>Rejection</th></tr></thead><tbody>
+<tr><th>The term is open, not superseded, and not older than the live term.</th><td data-label="Rejection"><code>Unknown epoch</code>, <code>Inactive epoch</code></td></tr>
+<tr><th><code>r_root</code> is nonzero and is a root the term's admission tree has had.</th><td data-label="Rejection"><code>Zero join root</code>, <code>Unknown admission prefix</code></td></tr>
+<tr><th>The link tag has not appeared in any sealed join or any claim.</th><td data-label="Rejection"><code>Repeated enrollment link tag</code> (code <code>join_link_tag_replayed</code>)</td></tr>
+<tr><th><code>ban_list_digest</code> equals the digest of the term's frozen ban list.</th><td data-label="Rejection"><code>Join ban list digest mismatch</code></td></tr>
+<tr><th>The overflow chunks are complete, in order, and carry exactly the frozen entries.</th><td data-label="Rejection"><code>Missing or extra overflow ban chunk</code>, <code>Out-of-order ban chunk</code>, <code>Ban chunk entries mismatch</code></td></tr>
+<tr><th>The main proof and every overflow proof verify.</th><td data-label="Rejection"><code>Invalid join proof</code>, <code>Invalid overflow ban proof</code></td></tr>
+<tr><th>The commitment is nonzero, not already enrolled in this term, and the tree is not full.</th><td data-label="Rejection"><code>Zero tree leaf</code>, <code>Duplicate tree leaf</code>, <code>Depth-16 tree full</code></td></tr>
+</tbody></table></div>
+<p>An accepted record waits in a pending queue keyed by term and link tag, with at most one pending record per commitment per term. A submission that collides with a queued record on either key is refused with 409 <code>Database constraint conflict</code>. Nothing is on the log yet. Pending records for a term are discarded when that term is superseded or a later term goes live.</p>
+
+<h3 id="enrollment-seal">EnrollmentSeal</h3>
+<p>The coordinator commits pending joins in batches. Batching serves privacy as well as efficiency: the reference coordinator sorts the records of a seal by the bytes of <code>commitment_c</code>, so the log does not show the order in which members joined within a batch. The ordering is coordinator behaviour: the reducer appends commitments in whatever order the blob gives them. The reference coordinator seals every non-empty queue once at least 300 seconds have passed since it last sealed; an operator can also force a seal with the signed command <code>POST /epochs/{epoch}/seal</code>.</p>
+<div class="code-panel"><div class="code-head"><span>EnrollmentSeal leaf body</span><span>140 bytes; class 3; 629 bytes total</span></div><pre><code>epoch          u64        <span class="c">// the term being enrolled into</span>
+batch_count    u32        <span class="c">// number of JoinProofRecords in the blob</span>
+batch_digest   32 bytes   <span class="c">// SHA-256 of the canonical JSON array of records</span>
+merkle_root_e  32 bytes   <span class="c">// enrollment-tree root after appending this batch</span>
+coord_sig      64 bytes   <span class="c">// Ed25519, coordinator checkpoint key</span></code></pre></div>
+<div class="code-panel"><div class="code-head"><span>EnrollmentSeal signature</span><span>coordinator checkpoint key</span></div><pre><code>[<span class="s">"proxeny-enrollment-seal-v2"</span>, D, log_seq, epoch, batch_count,
+ hex(batch_digest), merkle_root_e]</code></pre></div>
+<p>The companion blob is the canonical JSON array of <code>JoinProofRecord</code> objects. A batch holds between 1 and 1,024 records and at most 33,555,457 bytes; a longer queue is split across consecutive seals. A verifier accepts the leaf only if all of the following hold.</p>
+<ul>
+<li>The term is open, not superseded, and not older than the live term.</li>
+<li><code>batch_count</code> equals the number of records, and the blob hashes to <code>batch_digest</code>.</li>
+<li><code>merkle_root_e</code> is nonzero and <code>coord_sig</code> verifies under the current checkpoint key.</li>
+<li>No two records in the batch share a link tag, and every record individually passes the checks in the table above against the state just before this leaf.</li>
+<li>Appending the commitments, in blob order, to the term's enrollment tree yields exactly <code>merkle_root_e</code> (<code>Rebuilt enrollment root mismatch</code> otherwise).</li>
+</ul>
+<p>On success the commitments join the term's <strong>enrollment tree</strong>, the new root is appended to the term's list of seal roots, and the batch's link tags are recorded as used. Because only the coordinator can sign this leaf, a seal that fails these checks is treated as evidence of misbehaviour: the reducer reports the <code>InvalidEnrollmentSeal</code> alarm instead of an ordinary rejection, and a replaying client halts on it.</p>
+
+<h3 id="enrollment-visibility">What the coordinator learns</h3>
+<p>From the record itself: that some admitted, unbanned member enrolled, their commitment for this term, and which historical root of the admission tree they proved against. A root narrows the anonymity set to the directory IDs that were in the tree at that root; the reference client always proves against the current tree, which gives the largest set. The commitment differs every term and cannot be linked to the directory ID or to the member's commitment in another term without <code>s</code>.</p>
+<p class="callout limit"><strong>Timing and addresses are not hidden.</strong> The coordinator sees when each join arrives and, in <code>Direct</code> transport mode, from where. A join that follows an invite redemption from the same address within seconds is easy to associate with that admission. Batching hides arrival order from other readers of the log, not from the coordinator.</p>
+</section>
+
+<section id="persona-claim">
+<h2>Persona claim</h2>
+<p>A persona claim binds a public pseudonym to an enrolled commitment without revealing which one. It is the second zero-knowledge hop: enrollment detached the commitment from the directory ID, and the claim detaches the persona from the commitment. The claim also publishes the keys to which the term's board key will be encrypted, and the tag by which the persona's owner can later be banned.</p>
+
+<h3 id="claim-proof">The claim proof</h3>
+<p>The <code>claim_gate</code> circuit takes the root secret <code>s</code>, a fresh random nonzero <code>link_nonce</code> and an enrollment-tree path as private inputs, and proves:</p>
+<ul>
+<li>the member's commitment <code>C_e</code> for term <code>e</code> is a leaf of the enrollment tree with root <code>merkle_root_e</code>;</li>
+<li><code>slot</code> is 0 or 1, and if it is 1 then <code>kem_pub_field</code> is 0;</li>
+<li><code>tag_nonce</code> is nonzero and <code>persona_tag</code> is the hash of a constant tag, <code>D_hash</code>, <code>s</code> and <code>tag_nonce</code>;</li>
+<li><code>nullifier</code> is the hash of a constant tag, <code>D_hash</code>, <code>s</code>, <code>e</code> and <code>slot</code>;</li>
+<li><code>L</code> is the link tag for <code>link_nonce</code>;</li>
+<li><code>s</code> does not match any of the first 16 frozen ban entries (further entries by <code>ban_chunk_gate</code> proofs, as for joins).</li>
+</ul>
+<p>The public inputs, in order, are <code>D_hash</code>, <code>e</code>, <code>slot</code>, <code>merkle_root_e</code>, <code>tag_nonce</code>, <code>persona_tag</code>, <code>persona_pk_field</code>, <code>kem_pub_field</code>, <code>nullifier</code>, <code>L</code>, then sixteen ban nonces and sixteen ban tags (42 values). Two of them bind keys that the circuit does not otherwise interpret:</p>
+<div class="code-panel"><div class="code-head"><span>Key-binding public inputs</span><span>big-endian integers reduced mod the BN254 scalar order</span></div><pre><code>persona_pk_field = SHA-256(persona_pk)
+kem_pub_field    = SHA-256(canonical([<span class="s">"proxeny-wrap-target-v2"</span>,
+                           base64(kem_pub_e), hex(wrap_owner_pk_e)]))   <span class="c">// slot 0</span>
+kem_pub_field    = 0                                                  <span class="c">// slot 1</span></code></pre></div>
+<p>Here <code>kem_pub_e</code> is the member's X-Wing public key for the term, to which board-key wraps are encrypted, and <code>wrap_owner_pk_e</code> is a per-term Ed25519 key that lets the member delete a malformed wrap addressed to them.</p>
+
+<h3 id="claim-submit">Submitting a claim</h3>
+<p>The client sends <code>POST /epochs/{epoch}/persona-claims</code>. The body is the canonical <code>PersonaClaimProofBlob</code>; three headers carry the leaf fields that are not in the blob: <code>X-Proxeny-Persona-Slot</code> (<code>0</code> or <code>1</code>), <code>X-Proxeny-Persona-Key</code> (hex <code>persona_pk</code>) and <code>X-Proxeny-Persona-Sig</code> (hex signature). A rate-limit credential is required as for joins, and a proof-of-work token must be bound to the claim's link tag. The response gives the leaf's <code>log_seq</code>, which is the persona's <strong>claim sequence</strong> (<code>claim_seq</code>) from then on.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th><code>PersonaClaimProofBlob</code> field</th><th>Meaning</th></tr></thead><tbody>
+<tr><th><code>claim_gate_inputs</code></th><td data-label="Meaning">Object with the public inputs: <code>d_hash</code>, <code>epoch</code>, <code>slot</code>, <code>merkle_root_e</code>, <code>tag_nonce</code>, <code>persona_tag</code>, <code>persona_pk_field</code>, <code>kem_pub_field</code>, <code>nullifier</code>, <code>link_tag_l</code>, and the arrays <code>packed_tag_nonce</code> and <code>banned_tag</code> of 16 elements each.</td></tr>
+<tr><th><code>kem_pub_e</code></th><td data-label="Meaning">X-Wing public key for slot 0; <code>null</code> for slot 1.</td></tr>
+<tr><th><code>wrap_owner_pk_e</code></th><td data-label="Meaning">Ed25519 key for slot 0; <code>null</code> for slot 1.</td></tr>
+<tr><th><code>proof</code></th><td data-label="Meaning">The <code>claim_gate</code> proof.</td></tr>
+<tr><th><code>ban_chunks</code></th><td data-label="Meaning">Overflow ban proofs, as in a join record.</td></tr>
+</tbody></table></div>
+
+<h3 id="claim-leaf">The PersonaClaim leaf</h3>
+<div class="code-panel"><div class="code-head"><span>PersonaClaim leaf body</span><span>329 bytes; class 4; 818 bytes total</span></div><pre><code>epoch               u64
+slot                u8         <span class="c">// 0 Primary, 1 Secondary</span>
+persona_pk          32 bytes   <span class="c">// Ed25519; canonical, not small-order</span>
+tag_nonce           32 bytes   <span class="c">// BN254 scalar, nonzero</span>
+persona_tag         32 bytes   <span class="c">// BN254 scalar</span>
+kem_pub_field       32 bytes   <span class="c">// BN254 scalar; 0 for slot 1</span>
+nullifier           32 bytes   <span class="c">// BN254 scalar</span>
+link_tag_l          32 bytes   <span class="c">// BN254 scalar</span>
+merkle_root_e       32 bytes   <span class="c">// enrollment root the proof used</span>
+claim_proof_digest  32 bytes   <span class="c">// SHA-256 of the canonical proof blob</span>
+persona_sig         64 bytes   <span class="c">// Ed25519 by persona_pk</span></code></pre></div>
+<div class="code-panel"><div class="code-head"><span>Persona claim signature</span><span>by persona_pk</span></div><pre><code>[<span class="s">"proxeny-persona-claim-v2"</span>, D, epoch, slot, link_tag_l, nullifier, persona_tag,
+ tag_nonce, persona_pk_field, kem_pub_field, merkle_root_e]</code></pre></div>
+<p>The persona signature proves that whoever made the proof controls the persona key, so a claim cannot attach someone else's key to the claimant's ban tag. A verifier applies these rules.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Rule</th><th>Rejection</th></tr></thead><tbody>
+<tr><th>The term is open, not superseded, and not older than the live term.</th><td data-label="Rejection"><code>Unknown epoch</code>, <code>Inactive epoch</code></td></tr>
+<tr><th><code>merkle_root_e</code> is one of the term's three most recent seal roots.</th><td data-label="Rejection"><code>Claim outside seal window</code></td></tr>
+<tr><th>The link tag has not appeared in any sealed join or earlier claim.</th><td data-label="Rejection"><code>Repeated claim link tag</code> (code <code>claim_link_tag_replayed</code>)</td></tr>
+<tr><th>The pair (term, nullifier) has not been used.</th><td data-label="Rejection"><code>Repeated claim nullifier</code> (code <code>claim_nullifier_spent</code>)</td></tr>
+<tr><th>The blob hashes to <code>claim_proof_digest</code>; the root and <code>tag_nonce</code> are nonzero.</th><td data-label="Rejection"><code>Claim proof digest mismatch</code>, <code>Zero claim root</code>, <code>Zero persona tag nonce</code></td></tr>
+<tr><th>Slot 0 carries both keys and slot 1 carries neither, and <code>kem_pub_field</code> matches the keys.</th><td data-label="Rejection"><code>Invalid wrap target keys for persona slot</code>, <code>Claim wrap target mismatch</code></td></tr>
+<tr><th>The blob's public inputs equal the ones the verifier rebuilds from the leaf, the deployment and the frozen ban list.</th><td data-label="Rejection"><code>Claim public inputs mismatch</code></td></tr>
+<tr><th>The persona signature, the claim proof and all overflow proofs verify.</th><td data-label="Rejection"><code>Invalid Ed25519 signature</code>, <code>Invalid persona claim proof</code>, <code>Invalid overflow ban proof</code></td></tr>
+</tbody></table></div>
+<p>Because the nullifier depends only on the member, the term and the slot, a member can make at most one claim per slot per term, whatever persona key they present. The pair (<code>tag_nonce</code>, <code>persona_tag</code>) stored with the claim is the member's <strong>ban entry</strong> for this persona: it is what a later ban copies into the ban list.</p>
+
+<h3 id="slots">Slots</h3>
+<p>The <code>slot</code> field takes the value 0 (<code>Primary</code>) or 1 (<code>Secondary</code>). The log accepts claims in both slots, with separate nullifiers. Only primary claims carry a KEM key, and the rest of the protocol acts on primary claims only: handle naming, board-key wraps, named content authorship, contact exchange and moderator binding each reject a claim whose slot is not 0. The reference client claims slot 0 only.</p>
+
+<h3 id="claim-visibility">What a claim reveals</h3>
+<p>The persona key, its KEM and wrap-owner keys, the ban tag and the enrollment root used are public. Which commitment, and so which directory ID, stands behind the persona is not. The anonymity set is the enrollment tree at the stated root. As with joins, the coordinator sees arrival time and address; the <a href="#session-separation">session-separation rule</a> exists to weaken that correlation.</p>
+</section>
+
+<section id="handles">
+<h2>Handles</h2>
+<p>A persona is displayed by a <strong>handle</strong>, written <code>@handle</code>. The coordinator must not learn handles, so it cannot be the one to enforce that they are unique. Instead each persona publishes its handle encrypted to the membership, and every client derives the same handle registry from the log by a fixed rule.</p>
+
+<h3 id="handle-grammar">Handle grammar</h3>
+<p>A handle is 3 to 24 bytes of ASCII letters, digits and hyphens. It does not start or end with a hyphen and has no two hyphens in a row. Surrounding ASCII whitespace is trimmed and the result is lower-cased before comparison, so <code>Alice</code> and <code>alice</code> are the same handle.</p>
+
+<h3 id="persona-name">PersonaName</h3>
+<p>The client sends <code>POST /epochs/{epoch}/persona-names</code> with <code>{claim_seq, persona_pk, ciphertext, persona_sig}</code>, where <code>ciphertext</code> is hex and the route's epoch is the claim's term. The coordinator stores the ciphertext as a blob, appends the leaf and returns its <code>log_seq</code>.</p>
+<div class="code-panel"><div class="code-head"><span>PersonaName leaf body</span><span>144 bytes; class 5; 633 bytes total</span></div><pre><code>persona_pk         32 bytes   <span class="c">// the persona being named</span>
+claim_seq          u64        <span class="c">// log_seq of its PersonaClaim leaf</span>
+claim_epoch        u64        <span class="c">// that claim's term</span>
+ciphertext_digest  32 bytes   <span class="c">// SHA-256 of the encrypted handle</span>
+persona_sig        64 bytes   <span class="c">// Ed25519 by persona_pk</span></code></pre></div>
+<div class="code-panel"><div class="code-head"><span>Handle encryption and signature</span><span>AES-256-GCM</span></div><pre><code>persona_log_key = HKDF-SHA-256(ikm = board_key_e,
+                    info = canonical([<span class="s">"proxeny-persona-log-v2"</span>, D, claim_epoch]))
+aad        = canonical([<span class="s">"proxeny-persona-name-aad-v2"</span>, D, claim_epoch, claim_seq,
+                        hex(SHA-256(persona_pk))])
+ciphertext = nonce(12) || AES-256-GCM(persona_log_key, nonce, aad, handle_utf8)
+
+<span class="c">// persona_sig is over:</span>
+[<span class="s">"proxeny-persona-name-v2"</span>, D, hex(SHA-256(persona_pk)), claim_seq, claim_epoch,
+ hex(ciphertext_digest)]</code></pre></div>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Rule</th><th>Rejection</th></tr></thead><tbody>
+<tr><th>The ciphertext is 28 to 256 bytes and hashes to <code>ciphertext_digest</code>.</th><td data-label="Rejection"><code>Invalid PersonaName ciphertext length</code>, <code>Payload digest mismatch</code></td></tr>
+<tr><th><code>claim_epoch</code> is the live term.</th><td data-label="Rejection"><code>Persona name outside live epoch</code></td></tr>
+<tr><th><code>claim_seq</code> is a known claim.</th><td data-label="Rejection"><code>Unknown naming claim</code></td></tr>
+<tr><th>That claim is a primary claim in <code>claim_epoch</code> with this <code>persona_pk</code>.</th><td data-label="Rejection"><code>Persona name claim mismatch</code></td></tr>
+<tr><th>This <code>persona_pk</code> has never been named before.</th><td data-label="Rejection"><code>Persona already named</code></td></tr>
+<tr><th>The persona signature verifies.</th><td data-label="Rejection"><code>Invalid Ed25519 signature</code></td></tr>
+</tbody></table></div>
+<p>The reducer cannot check that the ciphertext decrypts, that the plaintext is a well-formed handle, or that the handle is free. Those are decided at resolution time. Because <code>claim_epoch</code> must be the live term, a claim made during a lead window cannot be named until its term activates, and a claim whose term has closed can no longer be named.</p>
+<p class="callout limit"><strong>Length is visible.</strong> The handle is encrypted without padding. The ciphertext is 28 bytes longer than the handle, so anyone who can fetch the blob learns the handle's length.</p>
+
+<h3 id="handle-resolution">Resolution: first valid name wins</h3>
+<p>To build the registry a client fetches the ciphertext of every <code>PersonaName</code> leaf, derives the handle-encryption key for each term involved (walking the <a href="#backchain">back-chain</a> from a board key it holds), and processes the leaves in log order:</p>
+<ol>
+<li>Decrypt the ciphertext with the key of <code>claim_epoch</code> and the associated data above. If decryption fails the entry is <em>undecryptable</em>; if the plaintext is not a valid handle it is an <em>invalid handle</em>. Neither owns anything.</li>
+<li>Otherwise, if no earlier leaf already owns this handle, this persona owns it. A later leaf that decrypts to the same handle owns nothing.</li>
+<li>The owner's status is <em>suspended</em> if the owning claim is banned, and <em>active</em> otherwise. A suspended owner keeps the handle reserved.</li>
+</ol>
+<p>The resolver insists on having a ciphertext for every name leaf up to the term it is resolving, so a coordinator cannot make a handle appear free by withholding the blob that claimed it. Before publishing, the reference client resolves the registry and refuses a handle that is taken or suspended. Two clients that publish the same handle at the same moment are ordered by the log, and the later one ends up without a handle.</p>
+<p class="callout limit"><strong>One name per persona key.</strong> A persona key can be named once, ever. A persona that loses a naming race, or publishes a ciphertext that does not decrypt, cannot publish another name. The way to obtain a different handle is a new persona key in a later term.</p>
+
+<h3 id="handle-rotation">Keeping or rotating a handle</h3>
+<p>A handle belongs to a persona key, not to a term. When a member claims in a new term with the same persona key, no new <code>PersonaName</code> is needed (one would be rejected): the original name leaf continues to resolve, and members of the new term can decrypt it through the back-chain. This is the reference client's default at rollover, and it also preserves moderator standing, which is bound to the persona key.</p>
+<p>To rotate, the member claims in the new term with a different persona key and publishes a new name for it. The reference client derives persona seeds as <code>HKDF(entropy, ["proxeny-persona-seed-v2", D, epoch, slot])</code>. Its persistent key is the seed for the deployment's <code>initial_epoch</code>, slot 0; a rotated key is the seed for the target term, and once a member has rotated the client carries the rotated key forward. It offers rotation only after the first term and only to a member who has a published name. Nothing on the log connects the old and new persona. The old handle stays reserved by the old persona.</p>
+</section>
+
+<section id="key-delivery">
+<h2>Board-key delivery</h2>
+<p>Each term's content is encrypted under that term's <strong>board key</strong>, 32 random bytes chosen by the administrators who open the term. The coordinator is never given it, and it is meant to reach the members who have a valid claim in the term. Five paths carry it. In every case the reference client checks the key it obtains against two values in the term's <code>OpenEpoch</code> record before using it, so a wrong or malicious wrap is detected:</p>
+<div class="code-panel"><div class="code-head"><span>Board-key commitments</span><span>both must match</span></div><pre><code>epoch_key_commit = SHA-256(canonical([<span class="s">"proxeny-epoch-key-commit-v2"</span>, D, e,
+                                      hex(board_key_e)]))
+read_token       = HMAC-SHA-256(key = board_key_e,
+                                msg = canonical([<span class="s">"proxeny-read-token-v2"</span>, D, e]))
+read_token_hash  = SHA-256(read_token)</code></pre></div>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Path</th><th>Recipient</th><th>Protection</th><th>Stored</th></tr></thead><tbody>
+<tr><th>Invite wrap</th><td data-label="Recipient">A newly admitted member</td><td data-label="Protection"><span class="status status-sym">symmetric</span> AES-256-GCM under a key derived from the invite code</td><td data-label="Stored">Off-log, erased on acknowledgement</td></tr>
+<tr><th>Direct-admit handoff</th><td data-label="Recipient">A newly admitted member</td><td data-label="Protection"><span class="status status-pq">post-quantum</span> X-Wing to a one-time key</td><td data-label="Stored">Off-log, 15 minutes</td></tr>
+<tr><th>Admin wrap</th><td data-label="Recipient">Each administrator</td><td data-label="Protection"><span class="status status-pq">post-quantum</span> X-Wing to <code>admin_kem_pub</code></td><td data-label="Stored">On the log, in <code>OpenEpoch</code></td></tr>
+<tr><th>Member wrap</th><td data-label="Recipient">A primary claim in the term whose persona is not suspended</td><td data-label="Protection"><span class="status status-pq">post-quantum</span> X-Wing to the claim's <code>kem_pub_e</code></td><td data-label="Stored">Off-log, in padded pages</td></tr>
+<tr><th>Back-chain</th><td data-label="Recipient">Holders of the next term's key</td><td data-label="Protection"><span class="status status-sym">symmetric</span> AES-256-GCM under a key derived from the next board key</td><td data-label="Stored">On the log, in <code>OpenEpoch</code></td></tr>
+</tbody></table></div>
+<p>The invite and direct-admit paths are described under <a href="#admission">Admission</a>. The rest follow.</p>
+
+<h3 id="admin-wraps">Admin wraps</h3>
+<p>An <code>OpenEpoch</code> payload carries one <code>AdminKeyWrap</code> per member of the admin set, in admin-set order. This is how a term's key first exists outside the device that generated it, and it lets each administrator recover the key and deliver it onward. The reducer checks that the wraps are present, complete and in order; it cannot check that they decrypt, so an administrator verifies the recovered key against the commitments like any other recipient.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th><code>AdminKeyWrap</code> field</th><th>Meaning</th></tr></thead><tbody>
+<tr><th><code>member_index</code></th><td data-label="Meaning">Position in the admin set. Entry <em>i</em> of the array must have index <em>i</em>.</td></tr>
+<tr><th><code>xwing_ct</code></th><td data-label="Meaning">X-Wing ciphertext, 1120 bytes, to that administrator's <code>admin_kem_pub</code>.</td></tr>
+<tr><th><code>aead_nonce</code></th><td data-label="Meaning">12 bytes.</td></tr>
+<tr><th><code>wrapped_board_key</code></th><td data-label="Meaning">48 bytes: AES-256-GCM of the board key under the X-Wing shared secret, with associated data <code>canonical(["proxeny-admin-key-wrap-aad-v2", D, e, member_index, base64(admin_kem_pub)])</code>.</td></tr>
+</tbody></table></div>
+<p>When the admin set changes, the <code>SetAdminSet</code> action must carry an <code>open_epoch_key_wraps</code> entry for every added or changed administrator and every term that is still in play (not superseded, and not older than the live term), no more and no fewer. See <a href="governance.html">Governance</a>.</p>
+
+<h3 id="member-wraps">Member wraps</h3>
+<p>Ordinary members receive the key as a <code>WrapRecord</code> addressed to their primary claim. Wraps are uploaded in batches to <code>POST /epochs/{epoch}/wraps</code> by an administrator or by an enrolled member of the term. The coordinator cannot check that the uploader holds the key or that a wrap decrypts, which is why recipients verify what they open and can delete a bad record. The upload carries a read token or proof-of-work credential like other writes.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th><code>WrapRecord</code> field</th><th>Meaning</th></tr></thead><tbody>
+<tr><th><code>epoch</code></th><td data-label="Meaning">The term whose key is wrapped.</td></tr>
+<tr><th><code>claim_seq</code></th><td data-label="Meaning">The recipient's <code>PersonaClaim</code> position.</td></tr>
+<tr><th><code>kem_pub_field</code></th><td data-label="Meaning">The recipient claim's <code>kem_pub_field</code>.</td></tr>
+<tr><th><code>wrapper_role</code></th><td data-label="Meaning"><code>"admin"</code> or <code>"member"</code>.</td></tr>
+<tr><th><code>xwing_ct</code></th><td data-label="Meaning">X-Wing ciphertext to the claim's <code>kem_pub_e</code>.</td></tr>
+<tr><th><code>aead_nonce</code>, <code>wrapped_board_key</code></th><td data-label="Meaning">12 and 48 bytes: AES-256-GCM under the X-Wing shared secret, with associated data <code>canonical(["proxeny-key-wrap-aad-v2", D, e, claim_seq, kem_pub_field])</code>.</td></tr>
+</tbody></table></div>
+<p>A batch is <code>{epoch, records, auth}</code>. The <code>records_digest</code> used below is the SHA-256 of the canonical JSON of the <code>records</code> array. There are two authentication modes.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th></th><th>Admin batch</th><th>Member batch</th></tr></thead><tbody>
+<tr><th><code>auth</code> fields</th><td data-label="Admin batch"><code>mode: "Admin"</code>, <code>auth_seq</code>, <code>batch_nonce</code> (16 bytes), <code>signer</code> (indexed hybrid signature)</td><td data-label="Member batch"><code>mode: "Member"</code>, <code>batch_slot</code> (0 to 15), <code>merkle_root_e</code>, <code>nullifier</code>, <code>semaphore_proof</code></td></tr>
+<tr><th>Proves</th><td data-label="Admin batch">A current administrator signed <code>["proxeny-admin-wrap-batch-v2", D, e, auth_seq, hex(batch_nonce), hex(records_digest)]</code> with both halves of the hybrid key.</td><td data-label="Member batch">Some member enrolled in term <em>e</em> made a Semaphore proof whose message binds <code>records_digest</code> and whose scope binds the term and <code>batch_slot</code>.</td></tr>
+<tr><th>Freshness</th><td data-label="Admin batch"><code>auth_seq</code> equals the log's current value (<code>Stale admin wrap authority sequence</code>).</td><td data-label="Member batch"><code>merkle_root_e</code> is one of the term's three most recent seal roots (<code>Wrap outside target epoch seal window</code>).</td></tr>
+<tr><th>Replay</th><td data-label="Admin batch"><code>batch_nonce</code> unused in this term (<code>Repeated admin wrap batch nonce</code>).</td><td data-label="Member batch">Nullifier unused in this term (<code>Repeated wrap batch nullifier</code>).</td></tr>
+<tr><th>Size</th><td data-label="Admin batch">Bounded by the 1 MiB request limit.</td><td data-label="Member batch">1 to 3 records (<code>Too many member wrap records</code>).</td></tr>
+<tr><th>Existing wrap for a recipient</th><td data-label="Admin batch">Replaced, whoever wrote it.</td><td data-label="Member batch">Left in place; the record is skipped.</td></tr>
+</tbody></table></div>
+<div class="code-panel"><div class="code-head"><span>Member batch Semaphore statement</span><span>decimal integers below 2^256</span></div><pre><code>scope   = int(SHA-256(canonical([<span class="s">"proxeny-wrap-batch-v2"</span>, D, e, batch_slot])))
+message = int(SHA-256(canonical([<span class="s">"proxeny-wrap-batch-msg-v2"</span>, D, e,
+                                 hex(records_digest)])))</code></pre></div>
+<p>The Semaphore nullifier is a function of the member's term identity and the scope, so the sixteen batch slots give each member at most sixteen member batches, or 48 wraps, per term, without the coordinator learning which member sent which batch. The reference client additionally limits itself to three wraps per app-open. Because member uploads are anonymous and bounded, a member wrap never overwrites an existing wrap; because an anonymous member could fill a recipient's slot with garbage, an administrator's wrap always does.</p>
+<p>Both modes share the following rules.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Rule</th><th>Rejection</th></tr></thead><tbody>
+<tr><th>The term is open, not superseded, and not older than the live term.</th><td data-label="Rejection"><code>Unknown epoch</code>, <code>Inactive epoch</code></td></tr>
+<tr><th>The batch is non-empty; its <code>epoch</code> is the route's epoch; every record has the batch's <code>epoch</code> and the role implied by the mode; no <code>claim_seq</code> repeats.</th><td data-label="Rejection"><code>Empty wrap batch</code>, <code>Wrong wrap epoch</code>, <code>Wrap record epoch mismatch</code>, <code>Wrap record role mismatch</code>, <code>Duplicate recipient claim_seq in wrap batch</code></td></tr>
+<tr><th>A checkpoint accompanies the upload (the <code>X-Proxeny-Checkpoint</code> header carrying the signed note in base64, or when the header is absent the coordinator's latest checkpoint meeting the witness threshold). It verifies under the current checkpoint key and witness set and matches the log.</th><td data-label="Rejection"><code>Wrap checkpoint exceeds replay</code>, <code>Wrap checkpoint root mismatch</code></td></tr>
+<tr><th>That checkpoint covers the term's <code>OpenEpoch</code> leaf and every recipient's claim leaf.</th><td data-label="Rejection"><code>Wrap checkpoint omits epoch opening</code>, <code>Wrap checkpoint omits recipient claim</code></td></tr>
+<tr><th>Each recipient is a known claim, in this term, in slot 0, with this <code>kem_pub_field</code>.</th><td data-label="Rejection"><code>Unknown wrap recipient</code>, <code>Wrap recipient epoch mismatch</code>, <code>Wrap recipient is not a primary claim</code>, <code>Invalid wrap recipient binding</code></td></tr>
+<tr><th>No recipient's persona key is suspended by an unrevoked ban.</th><td data-label="Rejection"><code>Wrap recipient is suspended</code></td></tr>
+</tbody></table></div>
+<p>The response lists one outcome per record: <code>inserted</code>, <code>admin_overwrote_member</code>, <code>admin_updated</code> or <code>skipped_existing_for_member</code>. The reference client replays and verifies the whole log, proofs included, before it wraps, so a recipient claim it sees in its verified state has already passed the term's frozen ban list.</p>
+<p>Bans issued after the term was opened are covered by the suspension rule. A persona key is <em>suspended</em> while an unrevoked ban names one of its claims. A batch in either mode that names a claim of a suspended persona key is rejected as a whole, so one suspended recipient blocks the other records in the same batch, and the reference client leaves suspended claims out when it selects recipients. The rule stops new wraps only: a wrap stored before the ban stays in the pages, and a member who already opened the key keeps it. Mutes are not consulted.</p>
+
+<h3 id="reading-wraps">Finding one's wrap</h3>
+<p>If a client asked for its own wrap by <code>claim_seq</code>, the coordinator would learn which network address belongs to which persona. Wraps are therefore read in bulk. The coordinator packs a term's wrap records, ordered by <code>claim_seq</code>, into pages of exactly 512 KiB (canonical JSON <code>{epoch, page_index, total_pages, records}</code> padded with spaces). A client fetches <code>GET /epochs/{epoch}/wrap-bitmap</code>, which returns the page count in the <code>X-Proxeny-Total-Pages</code> header, and then every page <code>GET /epochs/{epoch}/wraps/{page}</code> in random order, keeping the record with its own <code>claim_seq</code>. Both routes require a read token or proof-of-work credential, so a member who holds no recent board key pays proof-of-work for each request.</p>
+<p>The bitmap body is the canonical JSON object <code>{epoch, slot_count, bitmap_hex}</code> padded with spaces to a bucket of 2,048, 8,192 or 32,768 bytes. The bitmap has one bit per primary claim of the term in <code>log_seq</code> order, set when that claim has a wrap: claim <em>i</em> is bit <code>i mod 8</code>, counting from the least significant, of byte <code>floor(i / 8)</code>. Wrappers use it to choose recipients who still need one. The reference client does not let its own bit trigger a fetch: it sweeps all pages at times computed from public values only, namely at <code>opens_at_secs</code> minus half of the policy's <code>open_epoch_lead_secs_min</code>, at <code>opens_at_secs</code>, and once per 86,400 seconds after that while it still lacks the key.</p>
+<p>After decrypting, the client verifies the key against the term's commitments. If its record fails to decrypt or yields the wrong key, the client can remove it so that a peer can try again: <code>POST /epochs/{epoch}/wraps/delete</code> with <code>{epoch, claim_seq, kem_pub_field, wrap_digest, owner_sig}</code>, where <code>wrap_digest</code> is the digest of the stored record and <code>owner_sig</code> is by the claim's <code>wrap_owner_pk_e</code> over <code>["proxeny-wrap-delete-v2", D, e, claim_seq, kem_pub_field, hex(wrap_digest)]</code>. The request carries a rate-limit credential, and the coordinator answers 404 <code>Missing wrap</code> when no record is stored for the claim.</p>
+
+<h3 id="backchain">The back-chain</h3>
+<p>A member who joins in term 7 should be able to read terms 1 to 6 without anyone re-wrapping six keys to them. Every <code>OpenEpoch</code> after the first therefore carries <code>prev_key_wrap</code>: the previous term's board key encrypted under a key derived from the new one.</p>
+<div class="code-panel"><div class="code-head"><span>prev_key_wrap</span><span>60 bytes: nonce 12, ciphertext 32, tag 16</span></div><pre><code>wrap_key = HKDF-SHA-256(ikm = board_key_e,
+                        info = canonical([<span class="s">"proxeny-backchain-v2"</span>, D, e]))
+aad      = canonical([<span class="s">"proxeny-backchain-aad-v2"</span>, D, e, e - 1])
+prev_key_wrap = nonce || AES-256-GCM(wrap_key, nonce, aad, board_key_{e-1})</code></pre></div>
+<p>Holding one term's key, a client opens the chain one step at a time and checks each recovered key against that earlier term's <code>epoch_key_commit</code> and <code>read_token_hash</code>. The chain runs backwards only: a past key reveals nothing about later ones, which is what makes removal at a term boundary effective.</p>
+</section>
+
+<section id="open-epoch">
+<h2>Opening a term</h2>
+<p><code>OpenEpoch</code> is the governance action that creates a term. It is carried by an <code>AuthorityGov</code> leaf (kind 3) whose companion blob is a governance record <code>{nonce, expected_auth_seq, payload}</code>, signed by an admin quorum; the envelope, sequencing and quorum rules are on the <a href="governance.html">Governance</a> page. This section covers the payload and the rules specific to it.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th><code>OpenEpoch</code> field</th><th>Meaning</th></tr></thead><tbody>
+<tr><th><code>epoch</code></th><td data-label="Meaning">The new term's number.</td></tr>
+<tr><th><code>opens_at_secs</code></th><td data-label="Meaning">Unix time at or after which the term may be activated.</td></tr>
+<tr><th><code>audit_checkpoint_size</code>, <code>audit_checkpoint_root</code></th><td data-label="Meaning">The log prefix the signers audited.</td></tr>
+<tr><th><code>audit_note_digest</code></th><td data-label="Meaning">Digest of the audit note (below), which carries values too bulky or too derived to repeat in the payload.</td></tr>
+<tr><th><code>ban_list_digest</code></th><td data-label="Meaning">SHA-256 of the canonical JSON array of <code>[tag_nonce, banned_tag]</code> pairs.</td></tr>
+<tr><th><code>ban_entries</code></th><td data-label="Meaning">The frozen ban list itself, as an array of such pairs.</td></tr>
+<tr><th><code>read_token_hash</code></th><td data-label="Meaning">Hash of the term's read token.</td></tr>
+<tr><th><code>epoch_key_commit</code></th><td data-label="Meaning">Commitment to the term's board key.</td></tr>
+<tr><th><code>prev_key_wrap</code></th><td data-label="Meaning">Back-chain wrap as 120 hex characters, or <code>null</code> for the first term.</td></tr>
+<tr><th><code>admin_key_wraps</code></th><td data-label="Meaning">One <code>AdminKeyWrap</code> per administrator.</td></tr>
+<tr><th><code>admission_cutoff_seq</code></th><td data-label="Meaning">The log position of this leaf. Directory IDs admitted before it form the term's base admission tree.</td></tr>
+</tbody></table></div>
+<p>The quorum certificate travels beside the record as authorization evidence of the form <code>["open", cert, type_heads, r_base_root, next_open_deadline_secs, mode]</code>. The last four elements are the <strong>epoch audit note</strong>. It is bound to the signed payload through <code>audit_note_digest</code>:</p>
+<div class="code-panel"><div class="code-head"><span>Epoch audit note digest</span><span>SHA-256 of canonical JSON</span></div><pre><code>[<span class="s">"proxeny-epoch-audit-v2"</span>,
+ [[count, last_seq, hex(chain_hash)], ... ten entries ...],  <span class="c">// type heads at the</span>
+                                                             <span class="c">// audited prefix</span>
+ r_base_root,                <span class="c">// root of the base admission tree</span>
+ next_open_deadline_secs,    <span class="c">// decimal string</span>
+ mode]                       <span class="c">// "normal" or "emergency"</span></code></pre></div>
+
+<h3 id="open-epoch-rules">Validity rules</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Rule</th><th>Failure</th></tr></thead><tbody>
+<tr><th><code>epoch</code> is one more than the highest term ever opened, or <code>initial_epoch</code> if none.</th><td data-label="Failure"><code>Nonsequential OpenEpoch</code></td></tr>
+<tr><th><code>admission_cutoff_seq</code> equals the leaf's <code>log_seq</code>.</th><td data-label="Failure"><code>Admission cutoff does not match opening leaf</code></td></tr>
+<tr><th><code>audit_checkpoint_size</code> is greater than the previous <code>OpenEpoch</code>'s.</th><td data-label="Failure">Alarm <code>NonMonotonicAuditCheckpoint</code></td></tr>
+<tr><th><code>audit_checkpoint_size</code> does not exceed this leaf's position.</th><td data-label="Failure"><code>Audit prefix exceeds log</code></td></tr>
+<tr><th>The log's root at that size equals <code>audit_checkpoint_root</code>.</th><td data-label="Failure">Alarm <code>AuditCheckpointMismatch</code></td></tr>
+<tr><th>The supplied audit note hashes to <code>audit_note_digest</code>.</th><td data-label="Failure"><code>Epoch audit note digest mismatch</code></td></tr>
+<tr><th>The note's type heads equal the log's type heads at the audited size.</th><td data-label="Failure">Alarm <code>TypeHeadsStepMismatch</code></td></tr>
+<tr><th>If the highest term is still unactivated, this one does not open later than it.</th><td data-label="Failure"><code>Superseding epoch opens too late</code></td></tr>
+<tr><th>At live append only: <code>opens_at_secs</code> is not in the past and the lead is within policy (see below).</th><td data-label="Failure"><code>Past epoch opening</code>, <code>Insufficient epoch lead</code>, <code>Excessive epoch lead</code></td></tr>
+<tr><th><code>prev_key_wrap</code> is present exactly when an earlier term exists.</th><td data-label="Failure"><code>Invalid previous epoch key wrap presence</code></td></tr>
+<tr><th><code>admin_key_wraps</code> is non-empty, in index order, with exactly one entry per administrator.</th><td data-label="Failure"><code>Missing admin key wraps</code>, <code>Invalid admin key wrap order</code>, <code>Missing or extra admin key wraps</code></td></tr>
+<tr><th><code>next_open_deadline_secs</code> is not before <code>opens_at_secs</code>.</th><td data-label="Failure"><code>Deadline precedes opening</code></td></tr>
+<tr><th><code>ban_entries</code> hashes to <code>ban_list_digest</code>; any entry with a zero nonce is exactly the tombstone.</th><td data-label="Failure"><code>Frozen ban digest mismatch</code>, <code>Invalid ban tombstone</code></td></tr>
+<tr><th><code>ban_entries</code> equals the log's ban list at this leaf, entry for entry.</th><td data-label="Failure"><code>Frozen bans do not match log</code></td></tr>
+<tr><th>The tree built from the directory, minus IDs revoked for this term, has root <code>r_base_root</code>.</th><td data-label="Failure"><code>Admission base root mismatch</code></td></tr>
+</tbody></table></div>
+<p>The rules about the ban list and the base root mean administrators cannot open a term with a ban quietly dropped or a member quietly removed: the frozen list and the roster are recomputed by every verifier from the log itself. On success the term is recorded in state <code>Opened</code> with its base admission tree, an empty enrollment tree and its frozen bans.</p>
+
+<h3 id="lead-window">Lead window</h3>
+<p>The <strong>lead window</strong> is <code>opens_at_secs</code> minus the time the leaf is appended. It gives members time to enroll, claim and receive the new key before the old term stops accepting content. Policy bounds it: the lead must be at most <code>open_epoch_lead_secs_max</code>, and in <code>normal</code> mode at least <code>open_epoch_lead_secs_min</code>. In <code>emergency</code> mode the minimum is waived, which allows an immediate rollover, for example to cut off a member after a serious incident. The mode is part of the audit note and so is covered by the quorum's signatures.</p>
+<p>The lead bounds are checked against the coordinator's clock when the leaf is appended. A client replaying history has no trustworthy clock for past leaves and does not re-check them. The reference bootstrap tool writes a policy with a minimum of 0 and a maximum of 604,800 seconds unless told otherwise.</p>
+
+<h3 id="superseding">Superseding an unactivated term</h3>
+<p>If a term has been opened but not yet activated, administrators can replace it by opening the next number, provided the replacement does not open later. The earlier term becomes <code>Superseded</code>: it can never be activated, and it no longer accepts joins, claims, admissions into its tree, or wraps. Activation may skip over superseded terms.</p>
+
+<h3 id="deadlines">Next-open deadline</h3>
+<p><code>next_open_deadline_secs</code> is a promise by the signers about when the following term will have been opened. In a deployment without witnesses it is the client's defence against being shown a stale log: during sync, if the client's clock is past the deadline of the latest term it knows of, the sync fails with the <code>StaleOpenEpochDeadline</code> alarm. The reference client treats this alarm as a liveness failure: it halts the sync without recording a persistent alarm, and a later sync that is shown a newer term succeeds. With <code>threshold_k</code> of 1 or more this check is not applied, and freshness rests on witnessed checkpoints.</p>
+</section>
+
+<section id="activation">
+<h2>Activation</h2>
+<p>A term becomes live through an <code>EpochActivate</code> leaf, which the coordinator signs with its checkpoint key. Activation is a separate leaf because it is the coordinator, not the administrators, that is online at the opening time, and because the moment of activation fixes two things that must be unambiguous in log order: which term content may be posted to, and when the previous term's polls close.</p>
+<div class="code-panel"><div class="code-head"><span>EpochActivate leaf body</span><span>72 bytes; class 9; 561 bytes total</span></div><pre><code>epoch      u64
+coord_sig  64 bytes   <span class="c">// Ed25519 over the value below</span>
+
+[<span class="s">"proxeny-epoch-activate-v2"</span>, D, log_seq, epoch]</code></pre></div>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Rule</th><th>Rejection</th></tr></thead><tbody>
+<tr><th>The term has been opened.</th><td data-label="Rejection"><code>Epoch never opened</code></td></tr>
+<tr><th>Its state is <code>Opened</code>, not <code>Activated</code> or <code>Superseded</code>.</th><td data-label="Rejection"><code>Epoch unavailable for activation</code></td></tr>
+<tr><th>At live append only: the current time is at or after <code>opens_at_secs</code>.</th><td data-label="Rejection"><code>Premature activation</code></td></tr>
+<tr><th>The term number is greater than the live term's.</th><td data-label="Rejection"><code>Regressive activation</code></td></tr>
+<tr><th>Every term numbered between the live term and this one is <code>Superseded</code>.</th><td data-label="Rejection"><code>Skipped unactivated epoch</code></td></tr>
+<tr><th>The signature verifies under the current checkpoint key.</th><td data-label="Rejection"><code>Invalid Ed25519 signature</code></td></tr>
+</tbody></table></div>
+<p>The reference coordinator's scheduler activates the latest opened term as soon as its opening time has passed. An operator can also issue the signed command <code>POST /epochs/{epoch}/activate</code>, which the coordinator pre-checks itself: 404 <code>Epoch never opened</code>, 425 <code>Premature activation</code>, 409 <code>Epoch unavailable for activation</code>. In the same transaction the coordinator appends a <code>PollSeal</code> leaf for each unsealed poll of the term that just closed (the reducer accepts poll seals only in the run of leaves directly after an activation), and erases expired invites and the pending joins of terms that are no longer available. For terms before the one being activated it also sets the stored author hash of each poll definition to null. That hash is the only per-author value the coordinator stores with an item of the content collections (see <a href="threat-model.html#stored">Threat model</a>). As with seals, an <code>EpochActivate</code> leaf that fails these rules is reported by the reducer as the <code>InvalidEpochActivate</code> alarm, and a replaying client halts on it.</p>
+<p>From activation onward the previous term is closed. It accepts no joins, claims, wraps or handle names; content submissions must name the new live term; and read tokens remain valid for the four most recently live terms so that members can still fetch history.</p>
+</section>
+
+<section id="rollover">
+<h2>Rollover between terms</h2>
+<p>Rollover is the passage of a continuing member from one term to the next. No leaf type is specific to it: the member enrolls and claims again, and receives the new board key as a <a href="#member-wraps">member wrap</a>. The purpose of repeating the cycle is eviction. A member who cannot complete a join or claim proof against the new term's frozen ban list, or whose directory ID has been revoked from the new admission tree, gets no claim, so no wrap, so no key.</p>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Administrators open the next term</h3><p>They generate a new board key, wrap it to each administrator, wrap the old key under it, freeze the ban list and sign.</p></div></li>
+<li><span class="step-num">02</span><div><h3>The member enrolls</h3><p>The client builds a join proof for the new term and submits it. The reducer accepts joins from the moment the term is open; the reference web client begins once the term is live.</p></div></li>
+<li><span class="step-num">03</span><div><h3>The coordinator seals</h3><p>Within its sealing interval the coordinator appends an <code>EnrollmentSeal</code> containing the commitment.</p></div></li>
+<li><span class="step-num">04</span><div><h3>The member claims, in a later session</h3><p>The client claims a primary persona, by default with its existing persona key, publishing a new per-term KEM key.</p></div></li>
+<li><span class="step-num">05</span><div><h3>A key holder wraps</h3><p>An administrator, or a member who already has the new key, sees the claim in the verified log and the unset bit in the wrap bitmap, and uploads a wrap. Claims whose persona is suspended are skipped.</p></div></li>
+<li><span class="step-num">06</span><div><h3>The member fetches and verifies</h3><p>On its next fetch tick the client sweeps the wrap pages, opens its record, checks the key against the log, and can then read and post in the new term and help wrap for others.</p></div></li>
+</ol>
+<p>Key delivery spreads outward from the administrators, who can always open the key from the <code>OpenEpoch</code> payload. Until an administrator has uploaded the first wraps for the term, no continuing ordinary member can obtain the new key. An admin wrap batch needs the administrator's hybrid signature and the key, not an enrollment or a claim by that administrator.</p>
+
+<h3 id="session-separation">Session separation between enrollment and claim</h3>
+<p>The two proofs hide the link between a commitment and a persona, but if a client sends its join and its claim back to back, the coordinator can pair them by arrival time and address. To weaken this, the reference client refuses to perform both steps for a term in the same <strong>app-open</strong>. An app-open is a locally stored session lease. Reloading or reopening the application within 300 seconds of the last activity continues the same app-open; a new one begins only after the lease has been idle for longer than that. With joins sealed in batches and claims arriving in later sessions, the coordinator sees a batch of commitments and, later, a scatter of claims that could each belong to any commitment in the batch.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Action</th><th>Refused when</th></tr></thead><tbody>
+<tr><th>Join</th><td data-label="Refused when">A persona claim has already been sent in this app-open.</td></tr>
+<tr><th>Claim</th><td data-label="Refused when">The join for the same term was sent in this app-open, or the client first observed that term's enrollment seal in this app-open.</td></tr>
+<tr><th>Claim in one slot</th><td data-label="Refused when">A claim in the other slot was sent in this app-open. This applies in every mode.</td></tr>
+<tr><th>Peer wraps</th><td data-label="Refused when">More than three recipients would be wrapped in this app-open.</td></tr>
+</tbody></table></div>
+<p>The first two rules are lifted in two cases: when the target term is the deployment's <code>initial_epoch</code>, and when the policy's <code>open_epoch_lead_secs_min</code> is zero and the member chooses an explicit override, which the client presents with a warning about timing correlation.</p>
+<p class="callout limit"><strong>This rule is client behaviour.</strong> The coordinator and the reducer cannot tell whether two requests came from one session, so nothing on the log enforces separation. A client that ignores it harms only its own user's unlinkability. The rule also does nothing against an observer who can correlate a member's network address across sessions.</p>
+</section>
+
+<section id="bans-and-revocation">
+<h2>Bans and revocation across terms</h2>
+<p>Two mechanisms remove a member, and both take effect through the term machinery described above. The actions themselves, who may sign them and their rate limits are on the <a href="governance.html">Governance</a> page.</p>
+<dl class="defs">
+<div><dt>Ban (<code>BanHandleTag</code>)</dt><dd>A moderation action aimed at a persona claim. The reducer appends the claim's (<code>tag_nonce</code>, <code>persona_tag</code>) pair to the community ban list. The next <code>OpenEpoch</code> must freeze that list verbatim, and from then on every join and claim proof for the new term has to show that the prover's root secret does not reproduce any listed tag. Since the tag is a function of the root secret, the ban follows the person through any persona or commitment they could derive, and it does so without anyone learning their directory ID.</dd></div>
+<div><dt>Unban (<code>RevokeBan</code>)</dt><dd>A governance action that overwrites one ban-list position with the tombstone entry: a zero nonce and a fixed sentinel tag obtained by hashing a constant label, for which no matching secret is known. Positions never shift, so proofs made against a frozen list stay well-defined. The member can enroll again from the next term opened after the revocation.</dd></div>
+<div><dt>Revocation (<code>RevokeMember</code>, <code>UnrevokeMember</code>)</dt><dd>Governance actions aimed at a directory ID, with an <code>effective_epoch</code>. From that term on, the ID is left out of the base admission tree, so its owner cannot make a join proof. The effective term must lie beyond every term already opened, and at least two beyond the live term, because an opened term's admission roster is fixed.</dd></div>
+</dl>
+<p>Within the current term a ban has immediate but partial effect. The banned persona is <em>suspended</em>: the coordinator rejects its named content submissions, its contact-exchange deposits and accepts, and any <a href="#member-wraps">wrap batch</a> addressed to its claims, its handle resolves as suspended, and if it was an active moderator it is dropped from the roster. What the ban cannot do is take back a key already delivered. Nor does it stop requests that are authorised by a membership proof alone and name no persona, such as poll votes and anonymous content submissions; the member keeps those in every term in which they are enrolled, the anonymous submissions within the same budget of 64 per term and collection that every member has. See <a href="governance.html#enforcement">Governance</a>.</p>
+<p class="callout limit"><strong>Eviction happens at a term boundary.</strong> A banned member keeps the board key of every term they already hold and can keep decrypting that term's content. If the next term had already been opened when the ban was issued, its frozen list does not contain the ban, and the member can still enroll and claim in that term; the ban binds from the term after. A claim made there under the banned persona key is suspended like the original and receives no wrap through the wrap routes, but a claim under a fresh persona key is not. Administrators who need a ban to bind sooner open a superseding or emergency term after issuing it.</p>
+</section>
+
+<section id="source">
+<h2>Source</h2>
+<p>The rules on this page are implemented in the following places.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Subject</th><th>Path</th></tr></thead><tbody>
+<tr><th>Reducer: admission, seal, claim, name, open, activate</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/v2/state.rs">crates/proxeny-core/src/v2/state.rs</a></td></tr>
+<tr><th>Payload types, wrap batches, page packing</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/v2/payloads.rs">crates/proxeny-core/src/v2/payloads.rs</a></td></tr>
+<tr><th>Leaf encoding</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/v2/state_log.rs">crates/proxeny-core/src/v2/state_log.rs</a></td></tr>
+<tr><th>Derivations and signing values</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/v2/crypto.rs">crates/proxeny-core/src/v2/crypto.rs</a></td></tr>
+<tr><th>Handle resolution and wrap-batch evaluation</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/v2/audit.rs">crates/proxeny-core/src/v2/audit.rs</a></td></tr>
+<tr><th>Coordinator services</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-coordinator/src/v2/service">crates/proxeny-coordinator/src/v2/service</a></td></tr>
+<tr><th>Client operations</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/blob/main/sdk/v2/client.mjs">sdk/v2/client.mjs</a></td></tr>
+<tr><th>Rollover planning and session separation</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/blob/main/pwa/v2/rollover.mjs">pwa/v2/rollover.mjs</a></td></tr>
+<tr><th>Circuits</th><td data-label="Path"><a href="https://github.com/unmarshal/proxeny/tree/main/circuits">circuits</a></td></tr>
+</tbody></table></div>
+</section>
+      <nav class="doc-next" aria-label="Previous and next page"><a href="circuits.html"><small>Previous</small>Zero-knowledge circuits</a><a class="next" href="content.html"><small>Next</small>Boards and polls</a></nav>
+    </main>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">The membership lifecycle</a></li><li><a href="#genesis">Genesis and the first term</a></li><li><a href="#admission">Admission</a></li><li><a href="#enrollment">Enrollment</a></li><li><a href="#persona-claim">Persona claim</a></li><li><a href="#handles">Handles</a></li><li><a href="#key-delivery">Board-key delivery</a></li><li><a href="#open-epoch">Opening a term</a></li><li><a href="#activation">Activation</a></li><li><a href="#rollover">Rollover between terms</a></li><li><a href="#bans-and-revocation">Bans and revocation across terms</a></li><li><a href="#source">Source</a></li></ul></nav>
+  </div>
+  <footer>
+    <div class="wrap">
+      <span>Proxeny <span class="footer-divider">/</span> protocol profile <code>epoch-derived-v2</code></span>
+      <span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span>
+    </div>
+  </footer>
+</body>
+</html>

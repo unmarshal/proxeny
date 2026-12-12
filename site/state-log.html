@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Byte-level specification of the Proxeny state log: Merkle tiles, checkpoints, leaf classes, type-head completeness chain, witnesses and audit alarms.">
+  <meta name="color-scheme" content="dark light">
+  <title>State log — Proxeny protocol</title>
+  <link rel="canonical" href="https://proxeny.net/state-log.html">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Proxeny">
+  <meta property="og:title" content="State log — Proxeny protocol">
+  <meta property="og:description" content="Byte-level specification of the Proxeny state log: Merkle tiles, checkpoints, leaf classes, type-head completeness chain, witnesses and audit alarms.">
+  <meta property="og:url" content="https://proxeny.net/state-log.html">
+  <meta name="twitter:card" content="summary">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="./" aria-label="Proxeny home">
+        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
+        Proxeny
+      </a>
+      <nav aria-label="Primary"><a href="./">Overview</a><a href="concepts.html" aria-current="page">Documentation</a><a href="threat-model.html">Threat model</a><a href="implementations.html">Implementations</a></nav>
+      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap doc-layout">
+    <nav class="doc-side" aria-label="Documentation"><h2>Start here</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="threat-model.html">Threat model</a></li></ul><h2>Protocol</h2><ul><li><a href="state-log.html" aria-current="page">State log</a></li><li><a href="cryptography.html">Cryptography</a></li><li><a href="circuits.html">Zero-knowledge circuits</a></li><li><a href="membership.html">Membership and terms</a></li><li><a href="content.html">Boards and polls</a></li><li><a href="messaging.html">Private messages and contact exchange</a></li><li><a href="governance.html">Governance and moderation</a></li></ul><h2>Interfaces</h2><ul><li><a href="api.html">HTTP API</a></li><li><a href="client.html">Client verification</a></li><li><a href="implementations.html">Implementations and conformance</a></li></ul></nav>
+    <main id="main" class="doc">
+      <header class="doc-head">
+        <p class="eyebrow">Protocol / epoch-derived-v2</p>
+        <h1>State log</h1>
+        <p class="lede">The single append-only Merkle log that carries all protocol state: its hashing, tiles, checkpoints, leaf layout and leaf classes. It also covers the completeness chain, witness cosigning, the coordinator&#x27;s anti-fork rule and the reducer&#x27;s alarms.</p>
+      </header>
+<section id="overview">
+<h2>Overview</h2>
+<p>The <strong>state log</strong> is a single append-only Merkle transparency log kept by the coordinator, the server that sequences protocol state for one community (one <em>deployment</em>, identified by a <code>deployment_id</code> string). Every fact a client relies on to decide who is a member, who may moderate, which keys are current and which epoch is live is one fixed-width binary <strong>leaf</strong> in this log. A client never asks the coordinator for the current state. It fetches leaves, replays them through a deterministic reducer, and compares the result against a signed checkpoint.</p>
+<p>This page specifies the log as the reference implementation builds and checks it: tree hashing, tile and checkpoint formats, the leaf layout, the ten leaf classes, the per-type completeness chain, sequencing counters, checkpoint signing and witness cosigning, the coordinator's rule against forking its own log, and the reducer's two failure modes. The client-side procedure that consumes all of this is on <a href="client.html">Client verification</a>.</p>
+<p class="callout"><strong>Source.</strong> The log format and reducer live in <a href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-core/src/v2">crates/proxeny-core/src/v2</a> (<code>tlog.rs</code>, <code>state_log.rs</code>, <code>state.rs</code>, <code>audit.rs</code>). The same Rust code runs in the coordinator and, compiled to WebAssembly, in the client.</p>
+</section>
+
+<section id="why-one-log">
+<h2>Why a single log</h2>
+<p>All ten kinds of state share one sequence. This has three consequences that separate logs would not give.</p>
+<ul>
+<li><strong>Every ordering rule is a comparison of positions.</strong> Rules such as "an admission counts for an epoch only if it precedes that epoch's opening leaf" or "a poll seals immediately after the epoch that hosted it stops being live" are statements about <code>log_seq</code>, the zero-based leaf index. There is no cross-log clock to trust.</li>
+<li><strong>One checkpoint commits to everything.</strong> A single signed root covers governance, membership, moderation and naming at once, so a client that pins one <code>(tree_size, root_hash)</code> pair has pinned the entire protocol state.</li>
+<li><strong>Omission of one kind of leaf is detectable.</strong> Each leaf header carries a running summary of every class (<a href="#type-heads">type heads</a>). A verifier that has only some leaves of a class can still prove it holds all of them.</li>
+</ul>
+<p>Leaves are small and fixed-width. Variable-size material (signed payloads, zero-knowledge proofs, ciphertexts) is stored as <a href="#companions">content-addressed blobs</a> and a leaf commits to each blob by its SHA-256 digest.</p>
+</section>
+
+<section id="merkle-tree">
+<h2>Merkle tree</h2>
+<p>The tree is the RFC 6962 binary Merkle tree over SHA-256. Domain separation between leaves and interior nodes prevents a leaf from being reinterpreted as a node.</p>
+<div class="code-panel"><div class="code-head"><span>Hashing</span><span>RFC 6962 section 2.1</span></div><pre><code>leaf_hash(bytes)        = SHA-256(0x00 || bytes)
+node_hash(left, right)  = SHA-256(0x01 || left || right)
+
+root([])                = SHA-256("")
+                        = e3b0c44298fc1c149afbf4c8996fb924
+                          27ae41e4649b934ca495991b7852b855
+root([h])               = h
+root(h[0..n])           = node_hash(root(h[0..k]), root(h[k..n]))
+                          <span class="c">k = largest power of two strictly less than n</span></code></pre></div>
+<p>The input to <code>leaf_hash</code> is the exact encoded leaf (<a href="#leaf-layout">below</a>). Inclusion and consistency proofs follow RFC 6962. The verifiers reject a proof that is too short (<code>Truncated Merkle proof</code>), that has unused hashes (<code>Trailing hashes in Merkle inclusion proof</code>, <code>Trailing hashes in Merkle consistency proof</code>), or that does not reproduce the expected roots (<code>Invalid Merkle inclusion proof</code>, <code>Invalid Merkle consistency proof</code>). A consistency proof from size 0 MUST be empty and the old root MUST be the empty-tree root.</p>
+<p class="callout limit"><strong>Proofs are not served.</strong> The proof verifiers exist in the core library and are exported by the WebAssembly module, but the coordinator has no inclusion-proof or consistency-proof endpoint. The reference client establishes consistency by replaying every leaf and recomputing roots, as described on <a href="client.html">Client verification</a>.</p>
+</section>
+
+<section id="tiles">
+<h2>Tiles</h2>
+<p>The log is served as static, cacheable <strong>tiles</strong> in the layout of the C2SP <code>tlog-tiles</code> specification. A tile holds up to 256 consecutive entries. A tile with all 256 entries is immutable. A tile with fewer is a <em>partial</em> tile and its path names its width.</p>
+<div class="code-panel"><div class="code-head"><span>Tile paths</span><span>relative to /v2/</span></div><pre><code>tile/data/&lt;N&gt;            <span class="c">data tile N: encoded leaves 256*N .. 256*N+255</span>
+tile/data/&lt;N&gt;.p/&lt;W&gt;      <span class="c">partial data tile: the first W leaves, 1 &lt;= W &lt;= 255</span>
+tile/&lt;L&gt;/&lt;N&gt;             <span class="c">hash tile at level L (0..63), 32-byte hashes</span>
+tile/&lt;L&gt;/&lt;N&gt;.p/&lt;W&gt;
+
+&lt;N&gt; is the decimal index split into groups of three digits. Every group is
+zero-padded to three digits and every group except the last is prefixed "x".
+
+  N = 5          -&gt;  005
+  N = 1234       -&gt;  x001/234
+  N = 1234067    -&gt;  x001/x234/067</code></pre></div>
+<p>The path parser accepts only the canonical spelling: it re-encodes the parsed request and rejects any path that differs (<code>Invalid tile path</code>). A request for entries the log does not yet contain returns HTTP 404 <code>Tile outside snapshot</code>. This includes a full-tile path for a tile that is still partial. A partial path of width <code>W</code> is served as soon as the tile holds at least <code>W</code> entries, and keeps returning the first <code>W</code> after the tile grows. Full tiles are served with <code>Cache-Control: public, max-age=31536000, immutable</code>. Partial tiles, like every other response, default to <code>Cache-Control: no-store</code>.</p>
+<dl class="defs">
+<div><dt>Data tile</dt><dd>The concatenation of encoded leaves with no framing. A parser reads the first byte of each leaf (its class code), looks up that class's fixed length, and slices. Parsing rejects an empty tile (<code>Empty data tile</code>), more than 256 leaves (<code>Too many leaves in data tile</code>), a short final leaf (<code>Truncated data tile leaf</code>) and any leaf that fails <a href="#leaf-validity">leaf decoding</a>.</dd></div>
+<div><dt>Hash tile</dt><dd>At level <code>L</code>, entry <code>i</code> of tile <code>N</code> is the Merkle root of the complete subtree covering <code>256^L</code> leaves starting at leaf <code>(256*N + i) * 256^L</code>. Level 0 entries are leaf hashes. Only complete subtrees appear. The reference client does not fetch hash tiles, and nothing else in the repository consumes them. They are available to third-party auditors and witnesses.</dd></div>
+</dl>
+</section>
+
+<section id="leaf-layout">
+<h2>Leaf layout</h2>
+<p>A leaf is a class byte, a common header, and a class-specific body. Every class has exactly one encoded length, so the encoding of a given leaf is unique and a decoder never needs a length prefix. All integers are big-endian. The largest leaf is 818 bytes (<code>MAX_STATE_LEAF_BYTES</code>).</p>
+<div class="code-panel"><div class="code-head"><span>Common prefix</span><span>489 bytes</span></div><pre><code>offset  size  field
+     0     1  class                    <span class="c">leaf class code, 0..9</span>
+     1     8  log_seq                  <span class="c">u64, zero-based index of this leaf</span>
+     9   480  type_heads_pre[10]       <span class="c">ten 48-byte type heads, slot = class code</span>
+   489     -  class body
+
+type head (48 bytes):
+     0     8  count                    <span class="c">u64, leaves of this class before this leaf</span>
+     8     8  last_seq                 <span class="c">u64, log_seq of the latest such leaf</span>
+    16    32  chain_hash               <span class="c">running hash over those leaves</span></code></pre></div>
+<p>The body fields, in encoding order, are listed below. Sizes are in bytes. <code>u64</code> and <code>u32</code> are big-endian. A <em>scalar</em> is a 32-byte big-endian BN254 scalar-field element. A <em>digest</em> is a 32-byte SHA-256 output. A <em>signature</em> is a 64-byte Ed25519 signature.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Class</th><th>Code</th><th>Length</th><th>Body fields in order</th></tr></thead><tbody>
+<tr><th><code>AuthorityGov</code></th><td data-label="Code">0</td><td data-label="Length">546</td><td data-label="Body fields in order"><code>auth_seq</code> u64, <code>kind</code> u8, <code>payload_digest</code> digest, <code>nonce</code> 16</td></tr>
+<tr><th><code>Moderation</code></th><td data-label="Code">1</td><td data-label="Length">546</td><td data-label="Body fields in order"><code>epoch</code> u64, <code>kind</code> u8, <code>payload_digest</code> digest, <code>nonce</code> 16</td></tr>
+<tr><th><code>Admission</code></th><td data-label="Code">2</td><td data-label="Length">554</td><td data-label="Body fields in order"><code>admit_kind</code> u8, <code>directory_id</code> scalar, <code>cert_digest</code> digest</td></tr>
+<tr><th><code>EnrollmentSeal</code></th><td data-label="Code">3</td><td data-label="Length">629</td><td data-label="Body fields in order"><code>epoch</code> u64, <code>batch_count</code> u32, <code>batch_digest</code> digest, <code>merkle_root_e</code> scalar, <code>coord_sig</code> signature</td></tr>
+<tr><th><code>PersonaClaim</code></th><td data-label="Code">4</td><td data-label="Length">818</td><td data-label="Body fields in order"><code>epoch</code> u64, <code>slot</code> u8, <code>persona_pk</code> 32, <code>tag_nonce</code> scalar, <code>persona_tag</code> scalar, <code>kem_pub_field</code> scalar, <code>nullifier</code> scalar, <code>link_tag_l</code> scalar, <code>merkle_root_e</code> scalar, <code>claim_proof_digest</code> digest, <code>persona_sig</code> signature</td></tr>
+<tr><th><code>PersonaName</code></th><td data-label="Code">5</td><td data-label="Length">633</td><td data-label="Body fields in order"><code>persona_pk</code> 32, <code>claim_seq</code> u64, <code>claim_epoch</code> u64, <code>ciphertext_digest</code> digest, <code>persona_sig</code> signature</td></tr>
+<tr><th><code>ModAccept</code></th><td data-label="Code">6</td><td data-label="Length">649</td><td data-label="Body fields in order"><code>persona_pk_hash</code> digest, <code>mod_signing_pks_digest</code> digest, <code>persona_sig</code> signature, <code>mod_sigs_digest</code> digest</td></tr>
+<tr><th><code>GatewayConfig</code></th><td data-label="Code">7</td><td data-label="Length">601</td><td data-label="Body fields in order"><code>key_id</code> 8, <code>hpke_config_digest</code> digest, <code>valid_from_seq</code> u64, <code>coord_sig</code> signature</td></tr>
+<tr><th><code>PollSeal</code></th><td data-label="Code">8</td><td data-label="Length">629</td><td data-label="Body fields in order"><code>poll_id</code> 32, <code>epoch</code> u64, <code>vote_count</code> u32, <code>sorted_votes_digest</code> digest, <code>coord_sig</code> signature</td></tr>
+<tr><th><code>EpochActivate</code></th><td data-label="Code">9</td><td data-label="Length">561</td><td data-label="Body fields in order"><code>epoch</code> u64, <code>coord_sig</code> signature</td></tr>
+</tbody></table></div>
+
+<h3 id="leaf-enums">Enumerated bytes</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Field</th><th>Values</th></tr></thead><tbody>
+<tr><th><code>AuthorityGov.kind</code></th><td data-label="Values">0 <code>SetAdminSet</code>, 1 <code>SetModeratorRoster</code>, 2 <code>SetPolicy</code>, 3 <code>OpenEpoch</code>, 4 <code>RevokeBan</code>, 5 <code>RevokeMember</code>, 6 <code>UnrevokeMember</code>, 7 <code>SetTransport</code>, 8 <code>SetWitnesses</code>, 9 <code>SetRecoveryRoot</code>, 10 <code>SetCheckpointKey</code>, 11 <code>RecoveryPropose</code>, 12 <code>RecoveryCancel</code>, 13 <code>RecoveryExecute</code></td></tr>
+<tr><th><code>Moderation.kind</code></th><td data-label="Values">0 <code>BanHandleTag</code>, 1 <code>HideObject</code>, 2 <code>UnhideObject</code>, 3 <code>MutePersona</code>, 4 <code>UnmutePersona</code>, 5 <code>SetHandleBadge</code></td></tr>
+<tr><th><code>Admission.admit_kind</code></th><td data-label="Values">0 <code>InviteClaim</code>, 1 <code>DirectQr</code>, 2 <code>BearerInvite</code></td></tr>
+<tr><th><code>PersonaClaim.slot</code></th><td data-label="Values">0 <code>Primary</code>, 1 <code>Secondary</code></td></tr>
+</tbody></table></div>
+
+<h3 id="leaf-validity">Decoding rules</h3>
+<p>A decoder MUST reject a leaf unless all of the following hold. These checks are structural. They run before any signature or proof is examined, including when a data tile is parsed.</p>
+<ul>
+<li>The class byte is 0 to 9 (<code>Invalid state leaf class</code>) and the total length equals that class's length (<code>Invalid state leaf length</code>).</li>
+<li>For each type head with <code>count = 0</code>: <code>last_seq</code> is <code>2^64 - 1</code> (<code>Invalid empty type head sequence</code>) and <code>chain_hash</code> is all zero (<code>Invalid empty type head chain hash</code>).</li>
+<li>For each type head with <code>count &gt; 0</code>: <code>last_seq &lt; log_seq</code> (<code>Invalid non-empty type head sequence</code>).</li>
+<li>The ten counts sum to <code>log_seq</code> (<code>Type head counts do not sum to log_seq</code>).</li>
+<li>Every enumerated byte is a listed value, every <code>epoch</code> is in <code>1 ..= 2^53 - 1</code> (<code>Invalid epoch</code>), every scalar is less than the BN254 scalar-field modulus (<code>Invalid BN254 scalar</code>), and every Ed25519 public key field passes point validation (<code>Invalid Ed25519 public key</code>).</li>
+<li>No bytes are missing or left over (<code>Truncated state leaf</code>, <code>Trailing bytes in state leaf</code>).</li>
+</ul>
+</section>
+
+<section id="leaf-classes">
+<h2>Leaf classes</h2>
+<p>Each class records one kind of state transition. The table states what the leaf carries, who must have authorised it for the reducer to accept it, and where its companion data lives. Field-level semantics for each class are on the page that owns the mechanism: <a href="governance.html">Governance</a>, <a href="membership.html">Membership</a>, <a href="content.html">Content</a> and <a href="cryptography.html">Cryptography</a>.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Class</th><th>Carries</th><th>Authorised by</th><th>Companions</th></tr></thead><tbody>
+<tr><th>0 <code>AuthorityGov</code></th><td data-label="Carries">One governance action: admin set, moderator roster, policy, epoch opening, ban or member revocation, transport, witness set, recovery root, checkpoint key, and the three recovery steps.</td><td data-label="Authorised by">An <em>m</em>-of-<em>n</em> certificate of hybrid Admin signatures over the governance preimage. <code>RecoveryPropose</code> is signed by the recovery root key and <code>RecoveryCancel</code> by one Admin. <code>RecoveryExecute</code> carries no signature: it is accepted only against the pending proposal once its time lock has elapsed, and with <code>threshold_k &gt;= 1</code> it must also carry witnessed checkpoints (<code>Missing witnessed recovery checkpoints</code>).</td><td data-label="Companions">Blob <code>payload_digest</code>: canonical JSON governance record. Detached evidence: the authorisation array.</td></tr>
+<tr><th>1 <code>Moderation</code></th><td data-label="Carries">One moderation action in the live epoch.</td><td data-label="Authorised by">A hybrid signature from one Admin, from an active bound moderator, or an Admin quorum certificate. Moderators are rate-limited per epoch by policy caps.</td><td data-label="Companions">Blob <code>payload_digest</code>: canonical JSON action. Detached evidence: the authorisation array.</td></tr>
+<tr><th>2 <code>Admission</code></th><td data-label="Carries">Addition of one <code>directory_id</code> to the member directory.</td><td data-label="Authorised by">An Ed25519 signature by a key in the active Admin set over the admission certificate. A bearer invite adds a signature by the invite's bearer key.</td><td data-label="Companions">Blob <code>cert_digest</code>: canonical JSON admission certificate.</td></tr>
+<tr><th>3 <code>EnrollmentSeal</code></th><td data-label="Carries">A batch of anonymous epoch enrolments and the resulting enrolment tree root <code>merkle_root_e</code>.</td><td data-label="Authorised by">The coordinator checkpoint key (<code>coord_sig</code>). The reducer re-verifies every record's Groth16 proofs and rebuilds the root, so the signature alone is not sufficient.</td><td data-label="Companions">Blob <code>batch_digest</code>: canonical JSON array of at most 1,024 join records, at most 33,555,457 bytes.</td></tr>
+<tr><th>4 <code>PersonaClaim</code></th><td data-label="Carries">Binding of a pseudonymous persona key to an anonymous enrolment in one epoch.</td><td data-label="Authorised by">An Ed25519 signature by <code>persona_pk</code> and a Groth16 claim proof, plus ban-list chunk proofs.</td><td data-label="Companions">Blob <code>claim_proof_digest</code>: canonical JSON proof blob.</td></tr>
+<tr><th>5 <code>PersonaName</code></th><td data-label="Carries">An encrypted handle for a primary persona claimed in the live epoch.</td><td data-label="Authorised by">An Ed25519 signature by <code>persona_pk</code>.</td><td data-label="Companions">Blob <code>ciphertext_digest</code>: raw ciphertext, 28 to 256 bytes.</td></tr>
+<tr><th>6 <code>ModAccept</code></th><td data-label="Carries">A persona's acceptance of a hybrid moderator signing key.</td><td data-label="Authorised by">An Ed25519 signature by the persona key and a hybrid signature by the moderator key, over the same statement.</td><td data-label="Companions">Blobs <code>mod_signing_pks_digest</code> and <code>mod_sigs_digest</code>. Detached evidence: the persona public key.</td></tr>
+<tr><th>7 <code>GatewayConfig</code></th><td data-label="Carries">An oblivious-HTTP gateway key configuration valid from <code>valid_from_seq</code>.</td><td data-label="Authorised by">The coordinator checkpoint key.</td><td data-label="Companions">Blob <code>hpke_config_digest</code>.</td></tr>
+<tr><th>8 <code>PollSeal</code></th><td data-label="Carries">The final, sorted ballot set of one poll.</td><td data-label="Authorised by">The coordinator checkpoint key. The reducer re-verifies the membership proof of every ballot in the blob and compares the blob with a ballot history supplied by its caller.</td><td data-label="Companions">Blob <code>sorted_votes_digest</code>: canonical JSON array of at most 65,536 vote records, at most 78,708,737 bytes.</td></tr>
+<tr><th>9 <code>EpochActivate</code></th><td data-label="Carries">The moment an opened epoch becomes the live epoch.</td><td data-label="Authorised by">The coordinator checkpoint key, after the Admin-signed <code>OpenEpoch</code> that scheduled it.</td><td data-label="Companions">None.</td></tr>
+</tbody></table></div>
+<p class="callout limit"><strong>Gateway leaves are defined but not produced.</strong> The reducer validates <code>GatewayConfig</code> leaves, but the reference coordinator rejects gateway rotation and any <code>SetTransport</code> to oblivious HTTP with HTTP 501 <code>OHTTP gateway not enabled</code>, and refuses to open a database whose replayed transport mode is oblivious HTTP.</p>
+
+<p class="callout limit"><strong>Poll seals are complete only from the coordinator's point of view.</strong> The ballot history the reducer compares a seal against is an input. The coordinator supplies its own journal of accepted ballots. A client replaying the log has no independent journal and supplies the seal blob's own ballot list, so a client verifies every ballot that is in a seal but cannot detect a ballot the coordinator left out of it.</p>
+
+<h3 id="coordinator-signed">Coordinator-signed statements</h3>
+<p>Four classes carry <code>coord_sig</code>, an Ed25519 signature by the current coordinator checkpoint key over the canonical JSON encoding of an array. The first element is a domain-separation tag. Numbers are decimal strings, digests and byte strings are lowercase hex, scalars are decimal strings. Each statement binds the leaf's own <code>log_seq</code>, so a signature cannot be replayed at another position.</p>
+<div class="code-panel"><div class="code-head"><span>Signed arrays</span><span>canonical JSON</span></div><pre><code>[<span class="s">"proxeny-enrollment-seal-v2"</span>, deployment_id, log_seq, epoch,
+   batch_count, batch_digest, merkle_root_e]
+[<span class="s">"proxeny-poll-seal-v2"</span>, deployment_id, log_seq, poll_id, epoch,
+   vote_count, sorted_votes_digest]
+[<span class="s">"proxeny-epoch-activate-v2"</span>, deployment_id, log_seq, epoch]
+[<span class="s">"proxeny-gateway-config-v2"</span>, deployment_id, log_seq, key_id,
+   hpke_config_digest, valid_from_seq]</code></pre></div>
+</section>
+
+<section id="companions">
+<h2>Companion blobs and detached evidence</h2>
+<p>A leaf commits to variable-size data by digest. The reducer is handed the leaf, the blobs it names and, for three classes, a piece of detached evidence. It checks every blob against its digest before using it.</p>
+<dl class="defs">
+<div><dt>Blob</dt><dd>Opaque bytes addressed by <code>SHA-256(bytes)</code>, fetched from <code>GET /v2/blobs/{digest}</code> with the digest as 64 lowercase hex characters. Blob reads are gated: the caller presents a read token or a proof-of-work credential (see <a href="api.html">API</a>). JSON blobs MUST be in canonical form. The decoder re-serialises the parsed value and rejects any byte difference (<code>Noncanonical JSON payload</code>). A missing blob is <code>Missing companion blob</code> and a wrong one is <code>Payload digest mismatch</code>.</dd></div>
+<div><dt>Detached evidence (<code>aux_json</code>)</dt><dd>JSON that authorises a leaf but is not hashed into it, served at <code>GET /v2/state-log/evidence/{seq}</code> for classes 0, 1 and 6 only (any other sequence number returns 404 <code>Missing leaf evidence</code>). For classes 0 and 1 the signatures inside it are over a preimage that includes the leaf's payload digest, so the evidence cannot be moved to another leaf. For class 6 it is the persona public key, which must hash to the leaf's <code>persona_pk_hash</code>. A client replay that supplies evidence for any other class is rejected (<code>Unexpected detached evidence</code>). The coordinator additionally keeps its ballot journal next to each <code>PollSeal</code> leaf. That journal is not served.</dd></div>
+</dl>
+<div class="code-panel"><div class="code-head"><span>Detached evidence shapes</span><span>JSON arrays</span></div><pre><code><span class="c">AuthorityGov</span>
+[<span class="s">"quorum"</span>, cert]
+[<span class="s">"open"</span>, cert, type_heads, r_base_root, next_open_deadline_secs, mode]
+[<span class="s">"migration"</span>, cert, origin, origin_cert]
+[<span class="s">"root"</span>]
+[<span class="s">"cancel"</span>, indexed_sig]
+[<span class="s">"execute"</span>]
+
+<span class="c">Moderation</span>
+[<span class="s">"admin"</span>, indexed_sig]
+[<span class="s">"moderator"</span>, moderator_ed25519_pk, hybrid_sig]
+[<span class="s">"quorum"</span>, actor_index, cert]
+
+<span class="c">ModAccept</span>
+persona_pk                          <span class="c">the Ed25519 key whose hash is in the leaf</span></code></pre></div>
+<p>In the <code>"open"</code> shape, <code>type_heads</code> is an array of ten <code>[count, last_seq, chain_hash]</code> triples with decimal-string counters, and <code>mode</code> is <code>"normal"</code> or <code>"emergency"</code>. These four values form the <a href="#audit-checkpoint">epoch audit note</a>.</p>
+<p>The coordinator also publishes <code>GET /v2/bootstrap</code>, a bundle containing the genesis document, the latest checkpoint that meets its witness threshold, and, in log order, every <code>AuthorityGov</code> leaf below that checkpoint except <code>RecoveryPropose</code> and <code>RecoveryCancel</code>, the two kinds that leave <code>auth_seq</code> unchanged. Each record has its raw leaf and payload in hex and its evidence as JSON, in the shape its kind uses in the log: <code>"open"</code> for an epoch opening, <code>"quorum"</code> or <code>"migration"</code> for a checkpoint-key change, <code>"execute"</code> for a recovery execution and <code>"quorum"</code> for every other kind listed. The list therefore includes every epoch opening and policy change as well as every change of Admin set, witness set and checkpoint key, and it grows with the life of the community. The bundle also has an <code>active_gateway</code> field, which is null unless a <code>GatewayConfig</code> leaf is in force. The same handler answers <code>GET /v2/bootstrap.json</code>. This lets a client read the governance chain, and with it every change to the Admin set, the witness set and the checkpoint identity, without a blob credential. <a href="client.html#rotation">Client verification</a> describes how a client uses it to follow a checkpoint-key rotation. The bundle is not signed as a whole: a client authenticates the genesis by hash, the checkpoint by signature, and each governance record by replay.</p>
+</section>
+
+<section id="type-heads">
+<h2>Per-type completeness chain</h2>
+<p>A Merkle root proves that a leaf is in the log. It does not prove that a verifier has been shown <em>every</em> leaf of some class. A coordinator could, for example, serve a handle-ownership history with one earlier naming leaf left out. The <strong>type heads</strong> in each leaf header close this gap. They let a verifier that holds a trusted position in the log enumerate every earlier leaf of a class and know the list is complete.</p>
+
+<h3 id="type-head-step">The step rule</h3>
+<p>There are ten type heads, one per class, indexed by class code. The log starts with every head at its genesis value. A leaf's header stores the heads as they stood <em>before</em> that leaf. Appending a leaf updates exactly one head, the one for its own class.</p>
+<div class="code-panel"><div class="code-head"><span>Type head step</span><span>state_log.rs</span></div><pre><code>GENESIS = { count: 0, last_seq: 2^64 - 1, chain_hash: 32 zero bytes }
+
+heads_0 = [GENESIS; 10]
+
+<span class="c">leaf i has class c and header.type_heads_pre = heads_i</span>
+heads_{i+1}      = heads_i
+heads_{i+1}[c]   = {
+    count:      heads_i[c].count + 1,
+    last_seq:   i,
+    chain_hash: SHA-256(heads_i[c].chain_hash || leaf_hash(leaf_i))
+}</code></pre></div>
+<p>The reducer enforces this on every leaf: a leaf is accepted only if its header equals <code>(tree_size, current_heads)</code> exactly. Two adjacent leaves can also be checked in isolation: the second leaf's <code>type_heads_pre</code> MUST equal the step of the first leaf's <code>type_heads_pre</code> over the first leaf, and a leaf at <code>log_seq = 0</code> MUST carry the genesis array.</p>
+
+<h3 id="type-head-non-circular">Why it is non-circular</h3>
+<p>A leaf's header describes only earlier leaves. The chain hash that absorbs <code>leaf_hash(leaf_i)</code> first appears in leaf <code>i + 1</code>. A leaf therefore never commits to a value that depends on its own hash, and each <code>chain_hash</code> can be computed in one forward pass. The head for the final state of the log is not in any leaf. It is obtained by stepping the last leaf's header once, and it is pinned to a tree size by the <a href="#audit-checkpoint">audit checkpoint</a>.</p>
+
+<h3 id="type-head-detects">What omission it detects</h3>
+<p>Given a trusted tree size, root and head array, a verifier can walk any class backwards. It starts at the head's <code>last_seq</code>, checks that the leaf there is of the right class, is included under the root, and steps to the current cursor, then moves the cursor to that leaf's own <code>type_heads_pre</code> entry for the class. The walk ends when the cursor is the genesis head. If the coordinator withholds any leaf of the class, the chain of <code>last_seq</code> pointers and chain hashes cannot be completed, and <code>count</code> gives the exact number of leaves expected. Because the ten counts must sum to <code>log_seq</code>, a head array also cannot hide a leaf by under-counting one class without over-counting another.</p>
+<p class="callout limit"><strong>Walks are a library function.</strong> The backward walk (<code>verify_below_checkpoint_walks</code>) is implemented and tested in the core library. The reference client does not use it. It replays the whole log from genesis, which enforces the step rule on every leaf and gives the same completeness guarantee at higher cost.</p>
+
+<h3 id="audit-checkpoint">Audit checkpoint</h3>
+<p>Each <code>OpenEpoch</code> governance action names an <strong>audit checkpoint</strong>: a prefix of the log that the signing Admins assert they have audited. The payload carries <code>audit_checkpoint_size</code>, <code>audit_checkpoint_root</code> and <code>audit_note_digest</code>. The digest commits to the <em>epoch audit note</em>, whose fields travel in the detached evidence.</p>
+<div class="code-panel"><div class="code-head"><span>Epoch audit note digest</span><span>SHA-256 of canonical JSON</span></div><pre><code>[<span class="s">"proxeny-epoch-audit-v2"</span>,
+ [[count, last_seq, chain_hash], ... ten entries ...],
+ r_base_root,
+ next_open_deadline_secs,
+ <span class="s">"normal"</span> | <span class="s">"emergency"</span>]</code></pre></div>
+<p>The reducer accepts the opening only if the audit size is strictly greater than the previous audit size, does not exceed the leaf's own <code>log_seq</code> (<code>Audit prefix exceeds log</code>), the replayed root of that prefix equals <code>audit_checkpoint_root</code>, the note hashes to <code>audit_note_digest</code> (<code>Epoch audit note digest mismatch</code>), and the note's type heads equal the replayed heads at that size. The audit size becomes the log's <em>audit floor</em>. A client's pin records the floor's size, root and heads, and later syncs must reproduce them.</p>
+</section>
+
+<section id="sequencing">
+<h2>Sequencing counters</h2>
+<p>Several counters order events. All are checked by the reducer except <code>control_seq</code>, which is local to one coordinator.</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Counter</th><th>Scope</th><th>Rule</th></tr></thead><tbody>
+<tr><th><code>log_seq</code></th><td data-label="Scope">Every leaf</td><td data-label="Rule">Equals the tree size before the leaf is appended. A leaf with any other value raises an alarm.</td></tr>
+<tr><th><code>auth_seq</code></th><td data-label="Scope"><code>AuthorityGov</code> leaves</td><td data-label="Rule">Starts at 0. A governance record states the <code>expected_auth_seq</code> it was signed against, which MUST equal the current value (<code>Stale governance action</code>). The leaf's <code>auth_seq</code> MUST be the current value plus one, except for <code>RecoveryPropose</code> and <code>RecoveryCancel</code>, which carry the current value unchanged (<code>Invalid authority sequence</code>).</td></tr>
+<tr><th><code>nonce</code></th><td data-label="Scope"><code>AuthorityGov</code>, <code>Moderation</code></td><td data-label="Rule">16 bytes. Never reused within its class for the life of the log (<code>Repeated governance nonce</code>, <code>Repeated moderation nonce</code>).</td></tr>
+<tr><th><code>epoch</code></th><td data-label="Scope">Epoch-scoped leaves</td><td data-label="Rule">Epochs open in strictly consecutive order (<code>Nonsequential OpenEpoch</code>) and activate in increasing order without skipping an epoch that was opened and not superseded.</td></tr>
+<tr><th>type head <code>count</code></th><td data-label="Scope">Each class</td><td data-label="Rule">Number of leaves of the class so far. The ten counts sum to <code>log_seq</code>.</td></tr>
+<tr><th><code>control_seq</code></th><td data-label="Scope">Coordinator operator commands</td><td data-label="Rule">Not in the log. Incremented on each freeze-state change and returned in the <code>X-Proxeny-Control-Seq</code> header of <code>GET /v2/checkpoint/head</code>. The operator's freeze and unfreeze signatures cover this value together with the head size and root, so such a command cannot be replayed. The reseed command's signature does not include it. That signature names the size and root of the checkpoint being restored.</td></tr>
+</tbody></table></div>
+<p>The <code>auth_seq</code> rule makes governance a compare-and-swap. Two certificates signed against the same value cannot both land, and a certificate cannot be held back and applied after a later one. The signed governance preimage binds the kind, both sequence values and the payload digest:</p>
+<div class="code-panel"><div class="code-head"><span>Governance preimage</span><span>canonical JSON</span></div><pre><code>[<span class="s">"proxeny-gov-v2"</span>, deployment_id, kind, auth_seq, expected_auth_seq, payload_digest]</code></pre></div>
+<p>For <code>OpenEpoch</code> the payload's <code>admission_cutoff_seq</code>, and for <code>SetWitnesses</code> and <code>SetCheckpointKey</code> the payload's prefix size, MUST equal the leaf's own <code>log_seq</code> (<code>Admission cutoff does not match opening leaf</code>, <code>Governance prefix size mismatch</code>). A certificate of one of these three kinds is therefore valid at exactly one position in the log.</p>
+</section>
+
+<section id="checkpoints">
+<h2>Checkpoints</h2>
+<p>A <strong>checkpoint</strong> is the coordinator's signed statement that the log has a given size and root. It is a C2SP signed note whose body is a <code>tlog-checkpoint</code> with exactly three lines and no extension lines.</p>
+<div class="code-panel"><div class="code-head"><span>Checkpoint</span><span>signed note text</span></div><pre><code>&lt;origin&gt;\n
+&lt;tree_size as canonical decimal&gt;\n
+&lt;base64(root_hash)&gt;\n
+\n
+— &lt;name&gt; &lt;base64(key_id || signature)&gt;\n       <span class="c">one line per signer</span></code></pre></div>
+<ul>
+<li><strong>Origin.</strong> A non-empty string of at most 255 bytes with no whitespace, control characters or <code>+</code>. It is fixed in the genesis document and names this log in every checkpoint. The coordinator's signature line uses the origin as its key name.</li>
+<li><strong>Base64</strong> is the standard alphabet with padding. The decoder rejects non-canonical padding bits.</li>
+<li><strong>Signature lines</strong> begin with an em dash (U+2014) and a space. A note MUST have between 1 and 65 signature lines (<code>MAX_NOTE_SIGNATURES</code>, defined as <code>MAX_WITNESSES + 1</code>; otherwise <code>Too many signed note signatures</code>): the coordinator's line and one cosignature from each witness of the largest permitted set. It MUST end with a newline, MUST NOT contain control characters other than newline, and MUST NOT list the same <code>(name, key_id)</code> twice (<code>Duplicate signer in signed note</code>).</li>
+</ul>
+<div class="code-panel"><div class="code-head"><span>Key ids and signatures</span><span>tlog.rs</span></div><pre><code>key_id = first 4 bytes of SHA-256(name || 0x0A || alg || public_key)
+
+<span class="c">Coordinator checkpoint signature, alg = 0x01</span>
+signature  = Ed25519(checkpoint_key, body)                  <span class="c">64 bytes</span>
+
+<span class="c">Witness cosignature, alg = 0x04</span>
+message    = <span class="s">"cosignature/v1\n"</span> || <span class="s">"time "</span> || decimal(t) || <span class="s">"\n"</span> || body
+signature  = u64_be(t) || Ed25519(witness_key, message)     <span class="c">72 bytes</span></code></pre></div>
+<p>Signatures are verified with the protocol's strict Ed25519 rules (see <a href="cryptography.html">Cryptography</a>). The checkpoint verifier matches a line to a key by name and key id and ignores lines it does not recognise. The coordinator is stricter with notes it stores or imports: every line other than its own signature must be a valid cosignature from the applicable witness set (<code>Unexpected checkpoint signature</code>).</p>
+
+<h3 id="checkpoint-cadence">When the coordinator signs</h3>
+<p>The coordinator signs a checkpoint in the same database transaction that appends an <code>AuthorityGov</code>, <code>EnrollmentSeal</code> or <code>EpochActivate</code> leaf. After any other append it signs once at least 15 seconds have passed since the previous signature. A pending signature is also flushed, once those 15 seconds have passed, when the head checkpoint, the latest witnessed checkpoint or the bootstrap bundle is requested, or when the scheduler ticks. Nothing is signed while the log is frozen.</p>
+
+<h3 id="checkpoint-endpoints">Endpoints</h3>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Route</th><th>Returns</th></tr></thead><tbody>
+<tr><th><code>GET /v2/checkpoint</code></th><td data-label="Returns">The largest checkpoint whose cosignature count meets the witness threshold that applied when it was signed.</td></tr>
+<tr><th><code>GET /v2/checkpoint/head</code></th><td data-label="Returns">The largest signed checkpoint regardless of cosignatures, with <code>X-Proxeny-Control-Seq</code>.</td></tr>
+<tr><th><code>GET /v2/checkpoints/{tree_size}</code></th><td data-label="Returns">The stored checkpoint at exactly that size, or 404.</td></tr>
+<tr><th><code>POST /v2/state-log/cosign</code></th><td data-label="Returns">Accepts <code>{"tree_size", "line"}</code>, one witness signature line for a stored checkpoint.</td></tr>
+<tr><th><code>GET /v2/bootstrap</code></th><td data-label="Returns">The <a href="#companions">bootstrap bundle</a>, built around the same checkpoint as <code>GET /v2/checkpoint</code>.</td></tr>
+</tbody></table></div>
+
+<h3 id="checkpoint-key">The checkpoint key and its rotation</h3>
+<p>The <strong>coordinator checkpoint key</strong> is one Ed25519 key, <code>coord_checkpoint_pk</code>, fixed in genesis. It signs checkpoints, the four coordinator-signed leaf classes, and operator commands. It is the only coordinator-held key from which the reducer or a checkpoint verifier accepts a signature. A signature by it does not authorise a governance, moderation, admission or persona leaf.</p>
+<p>The key, and optionally the origin, is replaced by a <code>SetCheckpointKey</code> governance leaf. The payload names <code>audited_prefix_size</code> and <code>audited_prefix_root</code>. The size MUST equal the leaf's own <code>log_seq</code> and the root MUST equal the replayed root of that prefix, so the Admin quorum endorses the exact history the new key inherits. Two authorisation shapes exist:</p>
+<ul>
+<li><code>["quorum", cert]</code> replaces the key and keeps the origin.</li>
+<li><code>["migration", cert, origin, origin_cert]</code> also sets a new origin. Because the payload has no origin field, <code>origin_cert</code> is a second quorum certificate over <code>["proxeny-checkpoint-origin-v2", governance_preimage, origin]</code>.</li>
+</ul>
+<p>A rotation that changes neither key nor origin is rejected (<code>Unchanged checkpoint identity</code>). The reducer records each rotation as <code>(prefix size, previous origin, previous key)</code> so a client pinned to the old identity can find the exact leaf where its pin stops being authoritative. A client MUST NOT accept a rotation whose position is below its own audit floor, and a client whose pin lies at or below the rotation leaf MUST find its pinned root in the replayed log (<code>ConsistencyProofFailed</code>).</p>
+<p>On the coordinator, a replacement signing key can be staged before the rotation is submitted. If one is staged, the coordinator switches to it as the leaf is appended and signs the next checkpoint with it. If none is staged, the coordinator appends the leaf without signing a checkpoint over it and enters the <code>backup_restore</code> freeze in the same transaction: the old host signs nothing further. A new host, created in import mode with the new key, receives the log up to that leaf through the <a href="#reseed">reseed endpoint</a> together with the old identity's last checkpoint, which must sit exactly at the rotation leaf's position. It then signs the first checkpoint under the new identity. The import path requires the rotation to change the origin (<code>Migration requires a new origin</code>).</p>
+</section>
+
+<section id="witnesses">
+<h2>Witness cosigning</h2>
+<p>A single signing key can sign two different logs of the same size and show each to a different client. <strong>Witnesses</strong> are independent parties that cosign a checkpoint only if it is consistent with the last one they saw. If a client requires cosignatures, a split view requires the witnesses' collusion.</p>
+
+<h3 id="witness-config">Configuration</h3>
+<p>The witness set is protocol state. It is given in genesis and replaced by a <code>SetWitnesses</code> governance leaf.</p>
+<div class="code-panel"><div class="code-head"><span>Witness set</span><span>canonical JSON</span></div><pre><code>{ <span class="s">"witnesses"</span>: [ { <span class="s">"name"</span>: &lt;string&gt;, <span class="s">"pub_key"</span>: &lt;32-byte hex&gt; }, ... ],
+  <span class="s">"threshold_k"</span>: &lt;decimal string, 0..255&gt; }</code></pre></div>
+<p>A set MUST have at most 64 witnesses (<code>MAX_WITNESSES</code>; otherwise <code>Too many witnesses</code>). The bound is the number of cosignatures a signed note has room for next to the coordinator's line, and the client configuration parser applies the same limit to the anchor. A set MUST also have a threshold no larger than the number of witnesses (<code>Unreachable witness threshold</code>), names that are non-empty and free of whitespace, control characters and <code>+</code> (<code>Invalid witness name</code>), and no repeated name or public key.</p>
+
+<h3 id="witness-verify">Verifying a witnessed checkpoint</h3>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Parse</h3><p>Parse the note and its body. The body origin MUST equal the expected origin (<code>Checkpoint origin mismatch</code>).</p></div></li>
+<li><span class="step-num">02</span><div><h3>Coordinator signature</h3><p>At least one signature line MUST verify as an Ed25519 checkpoint signature under the expected key with the origin as key name (<code>Missing valid Coordinator checkpoint signature</code>).</p></div></li>
+<li><span class="step-num">03</span><div><h3>Cosignatures</h3><p>For each signature line, find the configured witness whose name and key id match and verify the timestamped cosignature. Lines that match no configured witness are skipped. Two valid lines from the same witness are rejected (<code>Duplicate witness cosignature</code>), as is a witness list that repeats a public key (<code>Duplicate witness public key</code>). The timestamp is covered by the signature and returned to the caller. The verifier does not compare it with any clock.</p></div></li>
+<li><span class="step-num">04</span><div><h3>Threshold</h3><p>The number of distinct valid cosignatures MUST be at least <code>threshold_k</code> (<code>Insufficient witness cosignatures</code>).</p></div></li>
+</ol>
+<p>When the coordinator ingests a cosignature it looks the witness up by name in the witness set stored with that checkpoint, verifies the line, and rejects unknown names (<code>Unknown witness</code>), bad signatures (<code>Invalid cosignature</code>) and repeats (<code>Duplicate witness</code>). The endpoint needs no other credential. It is refused during the <code>backup_restore</code> freeze.</p>
+
+<h3 id="k-zero">What k = 0 means</h3>
+<p>With <code>threshold_k = 0</code> a checkpoint needs only the coordinator's signature. Everything on this page still holds for a single client: leaves cannot be forged, the client's own view cannot be rolled back or rewritten, and omissions inside that view are detected. What is lost is cross-client agreement.</p>
+<p class="callout limit"><strong>Limit at k = 0.</strong> Nothing prevents the coordinator from maintaining two internally valid logs and showing each to a different set of clients. Two mitigations apply, and neither is equivalent to a witness: a client cross-checks its replay against a checkpoint published on a second host, and it refuses to trust a log whose latest epoch has passed its <code>next_open_deadline_secs</code> without a new opening. Both are specified on <a href="client.html">Client verification</a>.</p>
+
+<h3 id="witness-change">Changing the witness set</h3>
+<p>A <code>SetWitnesses</code> payload carries <code>new_witnesses</code>, <code>freeze_tree_size</code> and <code>prev_checkpoint_root</code>. The size MUST equal the leaf's <code>log_seq</code> and the root MUST equal the replayed prefix root. To make that position predictable while Admins collect signatures, the operator first freezes appends (<code>POST /v2/state-log/freeze</code>). The freeze command carries the body <code>{"reason": "witness_transition"}</code> and an operator signature in <code>X-Proxeny-Operator-Sig</code>. The coordinator signs any pending checkpoint and then stops appending. In the <code>witness_transition</code> freeze it still serves reads and ingests cosignatures, and the only append it accepts is a <code>SetWitnesses</code> submission against the unchanged frozen head (<code>Expected unchanged witness transition head</code>). That submission lifts the freeze, as does an operator-signed <code>POST /v2/state-log/unfreeze</code>. A client whose pinned witness set differs from the replayed one requires a witness change at or after its pinned size (<code>Missing witness transition after pin</code>).</p>
+<p class="callout limit"><strong>No witness is included.</strong> The repository implements the cosignature format, verification, ingestion and threshold accounting. It does not contain a witness service, and the bootstrap tooling in the repository generates communities with <code>threshold_k = 0</code>. An operator who sets <code>threshold_k &gt;= 1</code> must run or find witnesses that speak the cosignature format above and post their lines to the cosign endpoint.</p>
+</section>
+
+<section id="durability">
+<h2>Coordinator durability rule</h2>
+<p>A coordinator restored from an old backup would, if it simply resumed, append different leaves after a point it had already signed past. That is a fork produced by an honest operator. The reference coordinator prevents it with a <strong>high-water mark</strong>: a small file, separate from the database, recording the largest checkpoint it has ever signed.</p>
+
+<h3 id="hwm-file">The sidecar</h3>
+<p>For a database file <code>&lt;deployment_id&gt;.db</code> the sidecar is <code>&lt;deployment_id&gt;.hwm</code> in the same directory. It holds canonical JSON:</p>
+<div class="code-panel"><div class="code-head"><span>High-water mark</span><span>hwm.rs</span></div><pre><code>{ <span class="s">"origin"</span>: ..., <span class="s">"root_hash"</span>: ..., <span class="s">"signed_note"</span>: ..., <span class="s">"tree_size"</span>: ... }</code></pre></div>
+<p>The three summary fields MUST equal the body of <code>signed_note</code> or the file is rejected (<code>Invalid high-water mark</code>).</p>
+
+<h3 id="hwm-write">Write ordering</h3>
+<ol class="steps">
+<li><span class="step-num">01</span><div><h3>Sign inside the transaction</h3><p>A write transaction appends leaves and signs the new checkpoint. Nothing is committed yet.</p></div></li>
+<li><span class="step-num">02</span><div><h3>Assume the worst in memory</h3><p>The in-memory freeze state is set to <code>backup_restore</code>, so that if the next two steps fail ambiguously the process stops accepting writes.</p></div></li>
+<li><span class="step-num">03</span><div><h3>Persist the mark</h3><p>The mark is written to a fresh temporary file created exclusively with mode 0600, synced, renamed over the sidecar, and the directory is synced. The write refuses to lower the recorded size (<code>High-water mark would decrease</code>) or to replace a root at the same size (<code>Conflicting high-water mark</code>).</p></div></li>
+<li><span class="step-num">04</span><div><h3>Commit</h3><p>Only then is the database transaction committed and the in-memory state replaced with the new one.</p></div></li>
+</ol>
+<p>For every checkpoint signed after creation the mark is therefore at or ahead of the database. A crash between steps 3 and 4 leaves a mark that the database does not reach, which is the condition the next section detects. The one exception is the size-0 checkpoint signed when a database is created, whose mark is written just after the commit.</p>
+
+<h3 id="hwm-open">Checks on open</h3>
+<p>On start the coordinator replays every stored leaf through the reducer with historical time checks, re-verifying each stored checkpoint as it reaches that size. It then freezes with reason <code>backup_restore</code> if any of the following holds:</p>
+<ul>
+<li>the sidecar exists and its <code>(tree_size, root_hash)</code> is not a prefix of the replayed log;</li>
+<li>the database's own record of the highest signed size exceeds the replayed size;</li>
+<li>the operator declared the database restored from backup;</li>
+<li>an operator-supplied <em>witness floor</em>, a <code>(tree_size, root_hash)</code> obtained from witnesses, lies beyond the replayed log. A floor within the log that disagrees with it is a hard error (<code>Witness floor conflicts with local log root</code>). A floor beyond it is stored so it survives restarts.</li>
+</ul>
+<p>If none of these holds and the sidecar is missing, the coordinator rewrites it from its stored head checkpoint. While frozen for restore the coordinator answers checkpoint, bootstrap, tile and evidence reads, cosignature submissions and appends with HTTP 503, and signs nothing.</p>
+
+<h3 id="reseed">Leaving the freeze</h3>
+<p>The only exit the coordinator offers is <code>POST /v2/state-log/reseed</code>, with a JSON body of <code>leaves</code> (each <code>{raw_leaf, aux_json}</code>), <code>blobs</code> (each <code>{digest, payload}</code>) and <code>signed_checkpoint</code>, binary fields in hex. The request MUST carry an operator signature in the <code>X-Proxeny-Operator-Sig</code> header, 64 bytes in hex. A request without the header is answered with HTTP 403 <code>Operator signature required</code> before the body is parsed, a header that is not a well-formed signature with 403 <code>Invalid operator signature</code>, and a signature that does not verify with 403 <code>Invalid operator authorization</code>. The signature is a strict Ed25519 signature over the operator-control statement for the checkpoint in the request body, with the operation <code>["reseed"]</code>, and is verified under the public key of the signing key the node itself holds. On a host created in import mode after a checkpoint-key rotation that is the new key.</p>
+<div class="code-panel"><div class="code-head"><span>Reseed authorisation</span><span>canonical JSON</span></div><pre><code>[<span class="s">"proxeny-operator-control-v2"</span>, deployment_id, tree_size, root_hash, [<span class="s">"reseed"</span>]]
+
+<span class="c">tree_size (decimal string) and root_hash (hex) are those of signed_checkpoint</span></code></pre></div>
+<p>A reseed is accepted only during the <code>backup_restore</code> freeze (<code>Reseed requires backup restore</code> otherwise). The operator signature shows that the request comes from the holder of the node's signing key. It does not replace the checkpoint signature or the checks below, which are what make the restored log the one that was signed. The evidence for a <code>PollSeal</code> leaf is the coordinator's ballot journal, which no public endpoint serves, so a suffix containing a poll seal can be restored only from the operator's own copy. The coordinator accepts a reseed only if:</p>
+<ul>
+<li>the leaves are contiguous (<code>Noncontiguous reseed</code>) and every leaf it already holds matches byte for byte (<code>Reseed prefix mismatch</code>);</li>
+<li>each new leaf replays through the reducer;</li>
+<li>the checkpoint verifies for the replayed size and root with the active witness threshold and carries no unrecognised signature line;</li>
+<li>the replayed transport mode is not oblivious HTTP;</li>
+<li>the result reaches the highest signed size and every stored witness floor (<code>Reseed below required checkpoint</code>) and covers the sidecar mark (<code>Reseed conflicts with high-water mark</code>).</li>
+</ul>
+<p class="callout limit"><strong>Limit.</strong> The reseed signature covers the target checkpoint and not the leaves and blobs in the body, and it carries no sequence number, so the same signature authorises any request for that checkpoint for as long as the node stays frozen. The body is constrained by the checks above. The rule protects an honest operator from forking by accident. It does not constrain a malicious one, who can delete or edit the sidecar and the database. Detection of a deliberate fork is the job of client pins and witnesses.</p>
+</section>
+
+<section id="reducer">
+<h2>Rejection versus alarm</h2>
+<p>The reducer (<code>V2ProtocolState::apply</code>) takes the current state, one leaf and its companions, and either advances the state or fails without changing it. It fails in one of two ways, and the difference decides what a verifier does next.</p>
+<dl class="defs">
+<div><dt>Rejection</dt><dd>The leaf is invalid as a request: a bad signature, a stale sequence number, a spent nullifier, a missing blob. A coordinator returns the error to the submitter and appends nothing. Rejections are expected in normal operation and say nothing about the coordinator's honesty.</dd></div>
+<div><dt>Audit alarm</dt><dd>The log itself is inconsistent in a way an honest coordinator cannot produce: evidence of a fork, a rollback, a rewritten prefix, or a leaf that only the coordinator could have signed and that does not verify. The reference code calls this a compromise alarm. A client that raises one halts and keeps the evidence.</dd></div>
+</dl>
+<p>The dividing line mostly follows from who can cause the failure. A leaf of class 0, 1, 2, 4, 5 or 6 is authorised by someone other than the coordinator, so when its own authorisation fails inside a committed log the reducer reports a rejection and the client treats the sync as untrusted without accusing the coordinator of a specific act. Three of the classes signed only by the coordinator (<code>EpochActivate</code>, <code>EnrollmentSeal</code>, <code>PollSeal</code>) have no other author: a rejection raised while applying one is converted to the alarm named after the class. In the client's replay path this includes a missing or mismatched companion blob for those classes.</p>
+<p>Three cases fall outside that rule. A failing <code>GatewayConfig</code> leaf is reported as a rejection although only the coordinator signs it. A leaf of any class whose header does not match raises <code>TypeHeadsStepMismatch</code>. And a governance leaf can raise an alarm of its own when a prefix root, audit size or audit head array it names contradicts the replay (see the table below). A proof-carrying leaf applied before verifying keys are bound is rejected (<code>Missing pinned verification keys</code>), not alarmed, including an <code>EnrollmentSeal</code>.</p>
+
+<h3 id="time-check">Time checks</h3>
+<p>The reducer takes a <code>TimeCheck</code> argument. <code>Enforce(now)</code> compares wall-clock rules against the supplied Unix time: an epoch's opening time must lie in the future within the policy's lead window (<code>Past epoch opening</code>, <code>Insufficient epoch lead</code>, <code>Excessive epoch lead</code>), an epoch cannot be activated before it opens (<code>Premature activation</code>), a recovery proposal's stated time must be no later than now and no more than 300 seconds earlier, and a recovery execution's stated time must not be in the future. <code>HistoricalReplay</code> skips those comparisons and authenticates leaves by signatures and log order alone. The coordinator uses <code>Enforce</code> when it appends and <code>HistoricalReplay</code> when it reopens or reseeds. Clients always replay historically, because a client reading old leaves cannot know what time it was when they were appended.</p>
+
+<h3 id="alarms">Alarm conditions</h3>
+<p>The complete set of alarms, with the conditions that raise each in the reference implementation:</p>
+<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Alarm</th><th>Evidence</th><th>Raised when</th></tr></thead><tbody>
+<tr><th><code>TypeHeadsStepMismatch</code></th><td data-label="Evidence"><code>log_seq</code></td><td data-label="Raised when">A leaf's header is not exactly <code>(tree_size, current_heads)</code>. An <code>OpenEpoch</code> audit note's heads differ from the replayed heads at the audit size. A client's pinned audit heads differ from the replayed heads at the pinned audit size.</td></tr>
+<tr><th><code>InvalidEpochActivate</code></th><td data-label="Evidence"><code>log_seq</code>, <code>epoch</code></td><td data-label="Raised when">An <code>EpochActivate</code> leaf is rejected: epoch never opened, already activated or superseded, not later than the live epoch, skips an open epoch, bad <code>coord_sig</code>, or, under <code>Enforce</code>, activated before its opening time.</td></tr>
+<tr><th><code>InvalidEnrollmentSeal</code></th><td data-label="Evidence"><code>log_seq</code>, <code>epoch</code></td><td data-label="Raised when">An <code>EnrollmentSeal</code> leaf is rejected after verifying keys are bound: bad signature, count or digest mismatch, an invalid or replayed join proof, or a rebuilt enrolment root that differs from <code>merkle_root_e</code>.</td></tr>
+<tr><th><code>InvalidPollSeal</code></th><td data-label="Evidence"><code>log_seq</code>, <code>poll_id</code>, <code>epoch</code></td><td data-label="Raised when">A <code>PollSeal</code> leaf is rejected: sealed outside the epoch-close boundary, already sealed, an invalid ballot proof, a blob that differs from the supplied ballot history, or bad signature.</td></tr>
+<tr><th><code>AuditCheckpointMismatch</code></th><td data-label="Evidence"><code>expected</code>, <code>observed</code> roots</td><td data-label="Raised when">A prefix root named by <code>OpenEpoch</code>, <code>SetWitnesses</code> or <code>SetCheckpointKey</code> differs from the replayed prefix root. A verified checkpoint's root differs from the replayed root. A client's pinned audit root differs from the replayed prefix root. At <code>k = 0</code>, the second-host checkpoint's root differs from the replayed prefix at its size.</td></tr>
+<tr><th><code>NonMonotonicAuditCheckpoint</code></th><td data-label="Evidence"><code>prev_size</code>, <code>next_size</code></td><td data-label="Raised when">An <code>OpenEpoch</code> names an audit size not greater than the previous one. A replayed log's audit floor is below the client's pinned audit floor.</td></tr>
+<tr><th><code>ConsistencyProofFailed</code></th><td data-label="Evidence">none</td><td data-label="Raised when">The client's pinned <code>(tree_size, root_hash)</code> is not a prefix of the replayed log: the pin is larger than the log, or the prefix root differs. When the pinned checkpoint identity has been replaced by a rotation, the prefix root is compared only if the pinned size is at or below the rotation leaf's position. In the proof-based verifier, a consistency proof fails.</td></tr>
+<tr><th><code>ContiguousTileReplayFailed</code></th><td data-label="Evidence"><code>at_seq</code></td><td data-label="Raised when">The replayed tree size differs from the checkpoint's tree size, so the served leaves do not form the complete range the checkpoint commits to.</td></tr>
+<tr><th><code>BelowCheckpointWalkFailed</code></th><td data-label="Evidence"><code>log_seq</code></td><td data-label="Raised when">A backward per-type walk is out of order, of the wrong class, not included under the audit root, does not step to the cursor, repeats a class, or stops before the genesis head.</td></tr>
+<tr><th><code>CheckpointKeyRollbackBelowAudit</code></th><td data-label="Evidence"><code>rollback_size</code>, <code>audit_size</code></td><td data-label="Raised when">The rotation that replaces the client's pinned checkpoint identity sits at a position below the client's pinned audit floor.</td></tr>
+<tr><th><code>StaleOpenEpochDeadline</code></th><td data-label="Evidence"><code>epoch</code>, <code>deadline_secs</code>, <code>now_secs</code></td><td data-label="Raised when">The witness threshold is 0 and the current time is past the latest opened epoch's <code>next_open_deadline_secs</code>.</td></tr>
+</tbody></table></div>
+<p>The first six can be raised while applying a single leaf (the fifth and sixth by a governance leaf). All except the three class-specific alarms can be raised when a replayed state is compared against a checkpoint and a client's pin. The reference client can raise every kind except <code>BelowCheckpointWalkFailed</code>, which belongs to the library-only walk verifier. A coordinator that encounters an alarm on its own data answers with HTTP 503. What a client does on an alarm is specified on <a href="client.html">Client verification</a>, and the attacker capabilities each alarm corresponds to are discussed in the <a href="threat-model.html">Threat model</a>.</p>
+</section>
+      <nav class="doc-next" aria-label="Previous and next page"><a href="threat-model.html"><small>Previous</small>Threat model</a><a class="next" href="cryptography.html"><small>Next</small>Cryptography</a></nav>
+    </main>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Overview</a></li><li><a href="#why-one-log">Why a single log</a></li><li><a href="#merkle-tree">Merkle tree</a></li><li><a href="#tiles">Tiles</a></li><li><a href="#leaf-layout">Leaf layout</a></li><li><a href="#leaf-classes">Leaf classes</a></li><li><a href="#companions">Companion blobs and detached evidence</a></li><li><a href="#type-heads">Per-type completeness chain</a></li><li><a href="#sequencing">Sequencing counters</a></li><li><a href="#checkpoints">Checkpoints</a></li><li><a href="#witnesses">Witness cosigning</a></li><li><a href="#durability">Coordinator durability rule</a></li><li><a href="#reducer">Rejection versus alarm</a></li></ul></nav>
+  </div>
+  <footer>
+    <div class="wrap">
+      <span>Proxeny <span class="footer-divider">/</span> protocol profile <code>epoch-derived-v2</code></span>
+      <span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span>
+    </div>
+  </footer>
+</body>
+</html>
