@@ -1,5 +1,7 @@
 # Ubiquitous Language
 
+> **Note:** This glossary documents the foundational identity, commitment, and history terms shared by [EVENT.md](../specs/EVENT.md), [DESIGN.md](../specs/DESIGN.md), and [MODEL.md](../specs/MODEL.md). For the active `epoch-derived-v2` protocol vocabulary (`state_log`, `StateLeaf`, `type_heads_pre`, `EnrollmentSeal`, `PersonaClaim`, `PollSeal`, X-Wing key wrapping, and hybrid `Ed25519 + ML-DSA-65` governance), see [OPERATOR_BLIND_V2.md](../specs/OPERATOR_BLIND_V2.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+
 Shared vocabulary for the specifications; this glossary
 explains terms, while [EVENT.md](../specs/EVENT.md) alone defines the adopted protocol.
 Terms marked **future** describe proposed functionality, not event requirements.

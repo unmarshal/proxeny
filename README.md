@@ -1,8 +1,10 @@
 # Proxeny
 
+[![CI](https://github.com/unmarshal/proxeny/actions/workflows/ci.yml/badge.svg)](https://github.com/unmarshal/proxeny/actions/workflows/ci.yml)
+
 An operator-blind private community protocol (`epoch-derived-v2`). Members use a static, Service-Worker hash-pinned PWA backed by a pure Rust WebAssembly verifier (`proxeny-core-wasm`) and a Rust Coordinator (`proxeny-coordinator serve-v2`). A twelve-word recovery phrase derives deterministic directory, epoch, persona, moderation, and hybrid post-quantum keys on the member's device.
 
-All protocol state lives in one RFC 6962 / C2SP `tlog` transparency log (`state_log`) with content-addressed proof/payload blobs, configurable witness cosigning, and non-circular per-type completeness chains (`type_heads_pre`). Groth16 circuits (`join_gate`, `claim_gate`, `ban_chunk_gate`, and `semaphore-16`) prove enrollment, non-banned standing, and anonymous activity while keeping `@handles`, board threads, replies, polls, and X-Wing direct messages end-to-end encrypted under epoch community keys that the Coordinator never holds.
+All protocol state lives in one RFC 6962 / C2SP `tlog` transparency log (`state_log`) with content-addressed proof/payload blobs, configurable witness cosigning, and non-circular per-type completeness chains (`type_heads_pre`). Groth16 circuits (`join_gate`, `claim_gate`, `ban_chunk_gate`, and `semaphore-16`) prove enrollment, non-banned standing, and anonymous activity while keeping `@handles`, board threads, replies (including optional ephemeral anonymous posts), polls, blind recruiting roles (`features.jobs`), X-Wing direct messages, two-stage escrowed mutual contact exchanges, and steward abuse reports end-to-end encrypted under keys that the Coordinator never holds.
 
 Protocol documentation: [proxeny.net](https://proxeny.net). See the [v2 specification](specs/OPERATOR_BLIND_V2.md), [architecture](docs/ARCHITECTURE.md), and [threat model](docs/THREAT_MODEL.md) for guarantees and limits.
 
@@ -11,7 +13,7 @@ Protocol documentation: [proxeny.net](https://proxeny.net). See the [v2 specific
 | Path | Purpose |
 |---|---|
 | [crates/proxeny-core/](crates/proxeny-core/) | Pure Rust v2 validation, cryptography, state-log engine, and Groth16 verification |
-| [crates/proxeny-core-wasm/](crates/proxeny-core-wasm/) | `wasm32-unknown-unknown` deterministic verifier core pinned by [nix/wasm-core.sha256](nix/wasm-core.sha256) |
+| [crates/proxeny-core-wasm/](crates/proxeny-core-wasm/) | `wasm32-unknown-unknown` deterministic verifier core pinned per host platform in [nix/wasm-core.sha256](nix/wasm-core.sha256) |
 | [crates/proxeny-coordinator/](crates/proxeny-coordinator/) | Axum/SQLite Coordinator binary (`serve-v2`) |
 | [circuits/](circuits/) | Circom circuits (`join_gate`, `claim_gate`, `ban_chunk_gate`) |
 | [sdk/v2/](sdk/v2/) | Shared JS v2 protocol client, WASM facade, transport, sync, and prover glue |
@@ -53,9 +55,9 @@ node scripts/bootstrap-v2.mjs init \
 node scripts/bootstrap-v2.mjs activate --dir ./deploy-out
 ```
 
-- `just wasm-build` compiles `proxeny-core-wasm` deterministically and verifies its SHA-256 against [nix/wasm-core.sha256](nix/wasm-core.sha256).
-- `just web-build` builds the static PWA bundle in `pwa/dist/` with content-addressed, SHA-256-pinned SW shell and ZK circuit artifacts.
-- `nix build .#pwa` produces the self-contained static Member PWA in `result/`; `mkPwa { communityJson = ...; v2Circuits = ...; }` supports custom community configs, themes, and pinned v2 circuit staging.
+- `just wasm-build` compiles `proxeny-core-wasm` deterministically and verifies its SHA-256 against the current host platform's pin in [nix/wasm-core.sha256](nix/wasm-core.sha256) (`aarch64-darwin`, `x86_64-linux`).
+- `just web-build` builds the static PWA bundle in `pwa/dist/` with content-addressed, SHA-256-pinned SW shell and ZK circuit artifacts. `scripts/build.mjs` also supports `--app <dir>` for custom frontends importing `@proxeny/sdk` and `@proxeny/pwa`.
+- `nix build .#pwa` produces the self-contained static Member PWA in `result/`; `mkPwa { app = ...; theme = ...; communityJson = ...; v2Circuits = ...; }` supports custom frontends, themes, community configs, and pinned v2 circuit staging.
 
 ## Verification
 
