@@ -41,6 +41,76 @@ test('postContent checks each proof signal against the signed statement before p
     await v.terminateProver();
   }
 });
+test('postAnonymousContent enforces kind, target, privacy, and proof signal guards', async t => {
+  let corrupt;
+  const state = { deploymentId: d, epochRecord: () => ({ enrollmentMembers: keys.commitmentMembers, sealRoots: [BigInt(keys.commitmentRoot)] }) };
+  t.mock.module('../../sdk/v2/prover.mjs', { exports: { proveJoinGate: v.proveJoinGate, proveClaimGate: v.proveClaimGate,
+    async proveSemaphoreMember(options) {
+      const proof = await v.proveSemaphoreMember(options);
+      return corrupt === undefined ? proof : { ...proof, [corrupt]: '0' };
+    } } });
+  const { postAnonymousContent } = await import('../../sdk/v2/client.mjs?anon-content-signals');
+  try {
+    for (const badKind of ['comments', 'mailbox', 'polls']) {
+      await assert.rejects(
+        postAnonymousContent(badKind, { state, epoch: e, entropy, ciphertext: Uint8Array.of(1), transport: {} }),
+        { message: 'Anonymous content not supported for this kind' },
+      );
+    }
+    await assert.rejects(
+      postAnonymousContent('board', { state, epoch: e, entropy, claimSeq: 4n, ciphertext: Uint8Array.of(1), transport: {} }),
+      { message: 'Anonymous content must not receive claimSeq or personaSeed' },
+    );
+    await assert.rejects(
+      postAnonymousContent('board', { state, epoch: e, entropy, personaSeed: v.wireHex(inputs.personaSeed), ciphertext: Uint8Array.of(1), transport: {} }),
+      { message: 'Anonymous content must not receive claimSeq or personaSeed' },
+    );
+    await assert.rejects(
+      postAnonymousContent('board', { state, epoch: e, entropy, targetHash: 'aa'.repeat(32), ciphertext: Uint8Array.of(1), transport: {} }),
+      { message: 'Unexpected content target' },
+    );
+    await assert.rejects(
+      postAnonymousContent('responses', { state, epoch: e, entropy, targetHash: null, ciphertext: Uint8Array.of(1), transport: {} }),
+      { message: 'Missing content target' },
+    );
+    for (corrupt of ['merkleTreeRoot', 'nullifier']) {
+      await assert.rejects(
+        postAnonymousContent('board', {
+          state,
+          epoch: e,
+          entropy,
+          objectId: '11'.repeat(32),
+          ciphertext: Uint8Array.of(1),
+          transport: { postAnonymousContent() { assert.fail('Posted a mismatched anonymous proof'); } },
+        }),
+        { message: 'Unexpected content proof signals' },
+      );
+    }
+    corrupt = undefined;
+    let submittedKind;
+    let submittedBody;
+    const { objectId } = await postAnonymousContent('board', {
+      state,
+      epoch: e,
+      entropy,
+      ciphertext: Uint8Array.of(9, 8, 7),
+      credential: {},
+      transport: {
+        postAnonymousContent(kind, body) {
+          submittedKind = kind;
+          submittedBody = body;
+        },
+      },
+    });
+    assert.equal(submittedKind, 'board');
+    assert.equal(submittedBody.object_id, objectId);
+    assert.equal(submittedBody.target_hash, null);
+    assert.equal('claim_seq' in submittedBody, false);
+    assert.equal('persona_sig' in submittedBody, false);
+  } finally {
+    await v.terminateProver();
+  }
+});
 test('joinEpoch supplies a fresh proof link nonce for each enrollment', async t => {
   const nonces = [];
   t.mock.module('../../sdk/v2/prover.mjs', { exports: { proveSemaphoreMember: v.proveSemaphoreMember, proveClaimGate: v.proveClaimGate,

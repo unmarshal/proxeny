@@ -46,6 +46,49 @@ impl ContentSubmission<'_> {
     }
 }
 
+pub struct AnonymousContentSubmission<'a> {
+    pub epoch: Epoch,
+    pub object_id: Sha256Digest,
+    pub target_hash: Option<Sha256Digest>,
+    pub ciphertext: &'a [u8],
+    pub merkle_root: Bn254Scalar,
+    pub nullifier: Bn254Scalar,
+    pub proof: &'a V2Groth16Proof,
+}
+
+impl AnonymousContentSubmission<'_> {
+    pub fn signing_value(&self, id: &DeploymentId, kind: ContentKind) -> Result<Value> {
+        Ok(json!([
+            "proxeny-anon-content-v2",
+            id,
+            self.epoch,
+            kind.tag(),
+            self.object_id,
+            self.target_hash,
+            digest(self.ciphertext)?,
+            self.merkle_root,
+            self.nullifier
+        ]))
+    }
+
+    pub fn proof_statement(
+        &self,
+        id: &DeploymentId,
+        kind: ContentKind,
+    ) -> Result<(String, String)> {
+        Ok((
+            signal(&self.signing_value(id, kind)?),
+            signal(&json!([
+                "proxeny-anon-content-scope-v2",
+                id,
+                self.epoch,
+                kind.tag(),
+                self.object_id
+            ])),
+        ))
+    }
+}
+
 pub const MAX_POLLS_PER_PERSONA_PER_EPOCH: usize = 8;
 
 pub(super) fn insert_poll(

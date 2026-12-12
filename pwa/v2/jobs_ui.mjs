@@ -309,6 +309,7 @@ export function mountJobsController({
     const objectId = randomHex32();
     const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
     let sealArgs;
+    const isAnonymousWrite = Boolean((anonymous && op === JobsOp.CreateListing) || anonTargetObjectId);
     if (anonymous && op === JobsOp.CreateListing) {
       const anonEdit = deriveAnonEditKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId });
       const anonKem = deriveAnonReplyKemKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId });
@@ -336,16 +337,27 @@ export function mountJobsController({
       fields,
       ...sealArgs,
     });
-    await ctx.session.postContent(BoardContentKind.Board, {
-      epoch: ep,
-      claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
-      personaSeed: ctx.identity.personaSeed0,
-      entropy,
-      ciphertext,
-      objectId,
-      targetHash: null,
-      credential: makeReadToken(ctx),
-    });
+    if (isAnonymousWrite) {
+      await ctx.session.postAnonymousContent(BoardContentKind.Board, {
+        epoch: ep,
+        entropy,
+        ciphertext,
+        objectId,
+        targetHash: null,
+        credential: makeReadToken(ctx),
+      });
+    } else {
+      await ctx.session.postContent(BoardContentKind.Board, {
+        epoch: ep,
+        claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
+        personaSeed: ctx.identity.personaSeed0,
+        entropy,
+        ciphertext,
+        objectId,
+        targetHash: null,
+        credential: makeReadToken(ctx),
+      });
+    }
     await fetchJobsData({ force: true });
     return objectId;
   }
@@ -390,16 +402,27 @@ export function mountJobsController({
           personaSeed: ctx.identity.personaSeed0,
         }),
     });
-    await ctx.session.postContent(BoardContentKind.Responses, {
-      epoch: ep,
-      claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
-      personaSeed: ctx.identity.personaSeed0,
-      entropy,
-      ciphertext,
-      objectId,
-      targetHash: listing.objectId,
-      credential: makeReadToken(ctx),
-    });
+    if (isAnonSender) {
+      await ctx.session.postAnonymousContent(BoardContentKind.Responses, {
+        epoch: ep,
+        entropy,
+        ciphertext,
+        objectId,
+        targetHash: listing.objectId,
+        credential: makeReadToken(ctx),
+      });
+    } else {
+      await ctx.session.postContent(BoardContentKind.Responses, {
+        epoch: ep,
+        claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
+        personaSeed: ctx.identity.personaSeed0,
+        entropy,
+        ciphertext,
+        objectId,
+        targetHash: listing.objectId,
+        credential: makeReadToken(ctx),
+      });
+    }
     statusMessage = 'Private reply sent (end-to-end encrypted to the listing author).';
   }
 

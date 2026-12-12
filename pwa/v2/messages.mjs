@@ -21,6 +21,11 @@ export const DmOp = Object.freeze({
   DeleteMessage: 'delete_message',
 });
 
+export const DmEnvelopeVersion = Object.freeze({
+  LegacyDeterministic: 1,
+  OpaqueTarget: 2,
+});
+
 function defaultRandomBytes(len) {
   const out = new Uint8Array(len);
   globalThis.crypto.getRandomValues(out);
@@ -28,8 +33,23 @@ function defaultRandomBytes(len) {
 }
 
 /**
- * Computes the deterministic, opaque 32-byte `target_hash` for a two-member conversation
- * within `(deploymentId, epoch)`. Order-independent between the two persona public keys.
+ * Generates an unlinkable, fresh random 32-byte hex `target_hash` for a single
+ * `v2_mailbox` direct message so the Coordinator sees neither the pair graph
+ * nor which messages belong to the same conversation.
+ */
+export function generateDmTargetHash(randomBytesFn = defaultRandomBytes) {
+  const bytes = randomBytesFn(32);
+  if (!(bytes instanceof Uint8Array) || bytes.length !== 32) {
+    throw new Error('Expected 32 random bytes for DM target_hash');
+  }
+  return bytesToHex(bytes);
+}
+
+/**
+ * Computes the deterministic local 32-byte conversation thread hash for a two-member
+ * conversation within `(deploymentId, epoch)`. Order-independent between the two
+ * persona public keys. Computed locally after X-Wing decryption on v2 DMs (never sent
+ * on the wire for new messages).
  */
 export function deriveDmThreadHash(deploymentId, epoch, pkHexA, pkHexB) {
   const a = String(pkHexA).toLowerCase();
@@ -41,13 +61,13 @@ export function deriveDmThreadHash(deploymentId, epoch, pkHexA, pkHexB) {
   return sha256Hex(canonical(['proxeny-dm-thread-v2', deploymentId, String(BigInt(epoch)), pair[0], pair[1]]));
 }
 
-function dmAad({ deploymentId, epoch, objectId, threadHash }) {
+function dmAad({ deploymentId, epoch, objectId, targetHash }) {
   return canonical([
     'proxeny-dm-aead-v2',
     deploymentId,
     String(BigInt(epoch)),
     objectId.toLowerCase(),
-    threadHash.toLowerCase(),
+    targetHash.toLowerCase(),
   ]);
 }
 
@@ -55,7 +75,7 @@ function dmAuthorSigPreimage({
   deploymentId,
   epoch,
   objectId,
-  threadHash,
+  targetHash,
   senderClaimSeq,
   recipientClaimSeq,
   op,
@@ -67,7 +87,7 @@ function dmAuthorSigPreimage({
     deploymentId,
     String(BigInt(epoch)),
     objectId.toLowerCase(),
-    threadHash.toLowerCase(),
+    targetHash.toLowerCase(),
     String(senderClaimSeq),
     String(recipientClaimSeq),
     op,
@@ -83,7 +103,7 @@ async function wrapMsgKeyForSlot({
   deploymentId,
   epoch,
   objectId,
-  threadHash,
+  targetHash,
   subtle,
   randomBytesFn,
 }) {
@@ -93,12 +113,12 @@ async function wrapMsgKeyForSlot({
   const { cipherText: xwingCt, sharedSecret } = xwing.encapsulate(kemPub);
   const wrapKey = deriveHkdf(
     sharedSecret,
-    ['proxeny-dm-wrap-v2', deploymentId, String(BigInt(epoch)), objectId.toLowerCase(), threadHash.toLowerCase(), role],
+    ['proxeny-dm-wrap-v2', deploymentId, String(BigInt(epoch)), objectId.toLowerCase(), targetHash.toLowerCase(), role],
     32,
   );
   const iv = randomBytesFn(12);
   const aesKey = await subtle.importKey('raw', wrapKey, 'AES-GCM', false, ['encrypt']);
-  const aad = canonical(['proxeny-dm-wrap-aad-v2', deploymentId, String(BigInt(epoch)), objectId.toLowerCase(), threadHash.toLowerCase(), role]);
+  const aad = canonical(['proxeny-dm-wrap-aad-v2', deploymentId, String(BigInt(epoch)), objectId.toLowerCase(), targetHash.toLowerCase(), role]);
   const wrapped = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, aesKey, msgKey));
   return concatBytes(xwingCt, iv, wrapped);
 }
@@ -110,7 +130,7 @@ async function tryUnwrapMsgKeyFromSlot({
   deploymentId,
   epoch,
   objectId,
-  threadHash,
+  targetHash,
   subtle,
 }) {
   try {
@@ -120,11 +140,11 @@ async function tryUnwrapMsgKeyFromSlot({
     const sharedSecret = xwing.decapsulate(xwingCt, kemSecretKey);
     const wrapKey = deriveHkdf(
       sharedSecret,
-      ['proxeny-dm-wrap-v2', deploymentId, String(BigInt(epoch)), objectId.toLowerCase(), threadHash.toLowerCase(), role],
+      ['proxeny-dm-wrap-v2', deploymentId, String(BigInt(epoch)), objectId.toLowerCase(), targetHash.toLowerCase(), role],
       32,
     );
     const aesKey = await subtle.importKey('raw', wrapKey, 'AES-GCM', false, ['decrypt']);
-    const aad = canonical(['proxeny-dm-wrap-aad-v2', deploymentId, String(BigInt(epoch)), objectId.toLowerCase(), threadHash.toLowerCase(), role]);
+    const aad = canonical(['proxeny-dm-wrap-aad-v2', deploymentId, String(BigInt(epoch)), objectId.toLowerCase(), targetHash.toLowerCase(), role]);
     const pt = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, aesKey, ct));
     return pt.length === 32 ? pt : null;
   } catch {
@@ -135,6 +155,10 @@ async function tryUnwrapMsgKeyFromSlot({
 /**
  * Dual-recipient post-quantum X-Wing (`ml_kem768_x25519`) encrypted direct message
  * (readable by BOTH recipient and sender across restored devices, opaque to everyone else).
+ *
+ * Defaults to `DmEnvelopeVersion.OpaqueTarget` (`v: 2`), binding a caller-supplied fresh
+ * random 32-byte `targetHash` into the key-wrap KDF/AAD, payload AEAD AAD, and Ed25519
+ * author signature so the Coordinator learns neither the pair graph nor thread clustering.
  */
 export async function sealDirectMessage({
   recipientKemPub,
@@ -142,7 +166,9 @@ export async function sealDirectMessage({
   deploymentId,
   epoch,
   objectId,
-  threadHash,
+  targetHash = null,
+  threadHash = null,
+  version = DmEnvelopeVersion.OpaqueTarget,
   op = DmOp.Message,
   body = '',
   targetMessageId = null,
@@ -153,11 +179,15 @@ export async function sealDirectMessage({
   randomBytesFn = defaultRandomBytes,
 }) {
   if (!subtle) throw new Error('WebCrypto AES-GCM is unavailable');
+  if (version !== DmEnvelopeVersion.LegacyDeterministic && version !== DmEnvelopeVersion.OpaqueTarget) {
+    throw new Error(`Unsupported DM envelope version: ${String(version)}`);
+  }
   if (typeof objectId !== 'string' || !HEX_32B_RE.test(objectId.toLowerCase())) {
     throw new Error('objectId must be 32-byte hex');
   }
-  if (typeof threadHash !== 'string' || !HEX_32B_RE.test(threadHash.toLowerCase())) {
-    throw new Error('threadHash must be 32-byte hex');
+  const wireTargetHash = targetHash ?? threadHash;
+  if (typeof wireTargetHash !== 'string' || !HEX_32B_RE.test(wireTargetHash.toLowerCase())) {
+    throw new Error('targetHash must be 32-byte hex');
   }
   const sClaim = String(senderClaimSeq);
   const rClaim = String(recipientClaimSeq);
@@ -188,7 +218,7 @@ export async function sealDirectMessage({
     deploymentId,
     epoch,
     objectId,
-    threadHash,
+    targetHash: wireTargetHash,
     senderClaimSeq: sClaim,
     recipientClaimSeq: rClaim,
     op,
@@ -198,7 +228,7 @@ export async function sealDirectMessage({
   const sig = ed25519.sign(sigPreimage, personaSeed);
 
   const envelope = {
-    v: 1,
+    v: version,
     op,
     body: cleanBody,
     targetMessageId: cleanTarget,
@@ -216,7 +246,7 @@ export async function sealDirectMessage({
       deploymentId,
       epoch,
       objectId,
-      threadHash,
+      targetHash: wireTargetHash,
       subtle,
       randomBytesFn,
     }),
@@ -227,7 +257,7 @@ export async function sealDirectMessage({
       deploymentId,
       epoch,
       objectId,
-      threadHash,
+      targetHash: wireTargetHash,
       subtle,
       randomBytesFn,
     }),
@@ -235,7 +265,7 @@ export async function sealDirectMessage({
 
   const iv = randomBytesFn(12);
   const aesKey = await subtle.importKey('raw', msgKey, 'AES-GCM', false, ['encrypt']);
-  const aad = dmAad({ deploymentId, epoch, objectId, threadHash });
+  const aad = dmAad({ deploymentId, epoch, objectId, targetHash: wireTargetHash });
   const encrypted = new Uint8Array(await subtle.encrypt(
     { name: 'AES-GCM', iv, additionalData: aad },
     aesKey,
@@ -267,9 +297,9 @@ export async function openAndVerifyDirectMessage({
     return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
   }
   const objectId = typeof rawItem.object_id === 'string' ? rawItem.object_id.toLowerCase() : '';
-  const threadHash = typeof rawItem.target_hash === 'string' ? rawItem.target_hash.toLowerCase() : '';
+  const wireTargetHash = typeof rawItem.target_hash === 'string' ? rawItem.target_hash.toLowerCase() : '';
   const createdAt = Number(rawItem.created_at ?? 0);
-  if (!HEX_32B_RE.test(objectId) || !HEX_32B_RE.test(threadHash)) {
+  if (!HEX_32B_RE.test(objectId) || !HEX_32B_RE.test(wireTargetHash)) {
     return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
   }
   if (typeof rawItem.ciphertext !== 'string' || rawItem.ciphertext.length % 2 !== 0) {
@@ -298,7 +328,7 @@ export async function openAndVerifyDirectMessage({
     deploymentId,
     epoch,
     objectId,
-    threadHash,
+    targetHash: wireTargetHash,
     subtle,
   });
   if (!msgKey) {
@@ -309,7 +339,7 @@ export async function openAndVerifyDirectMessage({
       deploymentId,
       epoch,
       objectId,
-      threadHash,
+      targetHash: wireTargetHash,
       subtle,
     });
   }
@@ -320,17 +350,19 @@ export async function openAndVerifyDirectMessage({
   let envelope;
   try {
     const aesKey = await subtle.importKey('raw', msgKey, 'AES-GCM', false, ['decrypt']);
-    const aad = dmAad({ deploymentId, epoch, objectId, threadHash });
+    const aad = dmAad({ deploymentId, epoch, objectId, targetHash: wireTargetHash });
     const pt = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, aesKey, ct));
     envelope = JSON.parse(new TextDecoder().decode(pt));
   } catch {
     return { ok: false, reason: BoardRejectReason.DecryptFailed };
   }
 
+  const validVersion = envelope?.v === DmEnvelopeVersion.LegacyDeterministic
+    || envelope?.v === DmEnvelopeVersion.OpaqueTarget;
   if (
     !envelope
     || typeof envelope !== 'object'
-    || envelope.v !== 1
+    || !validVersion
     || (envelope.op !== DmOp.Message && envelope.op !== DmOp.DeleteMessage)
     || typeof envelope.senderClaimSeq !== 'string'
     || !DECIMAL_RE.test(envelope.senderClaimSeq)
@@ -373,9 +405,10 @@ export async function openAndVerifyDirectMessage({
   }
   const recipientPkHex = recipientClaim.pk.toLowerCase();
 
-  // Bind verified threadHash to the exact authenticated (sender, recipient) pair.
-  const expectedThreadHash = deriveDmThreadHash(deploymentId, ep, senderPkHex, recipientPkHex);
-  if (expectedThreadHash !== threadHash) {
+  // Compute canonical local threadHash from verified claims.
+  // Legacy v1 envelopes bind wire target_hash === canonical threadHash; v2 uses a fresh random wire target_hash.
+  const canonicalThreadHash = deriveDmThreadHash(deploymentId, ep, senderPkHex, recipientPkHex);
+  if (envelope.v === DmEnvelopeVersion.LegacyDeterministic && canonicalThreadHash !== wireTargetHash) {
     return { ok: false, reason: BoardRejectReason.InvalidPayload };
   }
 
@@ -383,7 +416,7 @@ export async function openAndVerifyDirectMessage({
     deploymentId,
     epoch: ep,
     objectId,
-    threadHash,
+    targetHash: wireTargetHash,
     senderClaimSeq: envelope.senderClaimSeq,
     recipientClaimSeq: envelope.recipientClaimSeq,
     op: envelope.op,
@@ -407,7 +440,8 @@ export async function openAndVerifyDirectMessage({
     ok: true,
     item: {
       objectId,
-      threadHash,
+      threadHash: canonicalThreadHash,
+      wireTargetHash,
       createdAt,
       op: envelope.op,
       body: envelope.body ?? '',

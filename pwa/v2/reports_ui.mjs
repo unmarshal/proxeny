@@ -133,19 +133,31 @@ export async function submitAbuseReport({
     note,
     contactEvidence,
     reporterAttribution: anonymous ? ReportAttribution.Anonymous : ReportAttribution.Handle,
-    reporterClaimSeq: ctx.standing.confirmedClaimSeq,
-    reporterSeed: ctx.identity.personaSeed0,
+    reporterClaimSeq: anonymous ? null : ctx.standing.confirmedClaimSeq,
+    reporterSeed: anonymous ? null : ctx.identity.personaSeed0,
   });
-  await ctx.session.postContent('responses', {
-    epoch: ep,
-    claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
-    personaSeed: ctx.identity.personaSeed0,
-    entropy: hexToBytes(ctx.vaultRecord.entropyHex),
-    ciphertext,
-    objectId,
-    targetHash,
-    credential: makeReadToken(ctx),
-  });
+  if (anonymous) {
+    // Anonymous abuse reports authenticate strictly via Semaphore membership (zero claim_seq on the wire).
+    await ctx.session.postAnonymousContent('responses', {
+      epoch: ep,
+      entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+      ciphertext,
+      objectId,
+      targetHash,
+      credential: makeReadToken(ctx),
+    });
+  } else {
+    await ctx.session.postContent('responses', {
+      epoch: ep,
+      claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
+      personaSeed: ctx.identity.personaSeed0,
+      entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+      ciphertext,
+      objectId,
+      targetHash,
+      credential: makeReadToken(ctx),
+    });
+  }
   return { objectId };
 }
 

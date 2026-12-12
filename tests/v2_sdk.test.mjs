@@ -128,6 +128,11 @@ async function exercise(baseUrl, verifyingKeys) {
       if (init.method === 'POST' && path.endsWith('/wraps') && JSON.parse(body).auth.mode === 'Member') {
         assert.equal(headers.has('X-Proxeny-Checkpoint'), false);
       }
+      if (init.method === 'POST' && /\/content\/[^/]+\/anonymous$/u.test(path)) {
+        const parsed = JSON.parse(body);
+        assert.equal('claim_seq' in parsed, false, 'Anonymous content POST must omit claim_seq');
+        assert.equal('persona_sig' in parsed, false, 'Anonymous content POST must omit persona_sig');
+      }
       paths.add(path);
       return fetch(url, { ...init, headers });
     } });
@@ -214,12 +219,54 @@ async function exercise(baseUrl, verifyingKeys) {
 
   const ciphertext = random(64);
   const { objectId } = await sdk.postContent('board', { transport: recipient.transport, state: member.state, epoch: 1, entropy, ...persona, ciphertext, credential: firstToken });
+  const anonBoardCt = random(64);
+  const { objectId: anonBoardId } = await sdk.postAnonymousContent('board', {
+    transport: recipient.transport,
+    state: member.state,
+    epoch: 1,
+    entropy,
+    ciphertext: anonBoardCt,
+    credential: firstToken,
+  });
+  // Replaying the exact anonymous objectId MUST fail closed with 409 (duplicate nullifier).
+  await assert.rejects(
+    sdk.postAnonymousContent('board', {
+      transport: recipient.transport,
+      state: member.state,
+      epoch: 1,
+      entropy,
+      objectId: anonBoardId,
+      ciphertext: anonBoardCt,
+      credential: firstToken,
+    }),
+    e => e instanceof sdk.V2HttpError && e.status === 409,
+  );
+  const anonRespCt = random(48);
+  const { objectId: anonRespId } = await sdk.postAnonymousContent('responses', {
+    transport: recipient.transport,
+    state: member.state,
+    epoch: 1,
+    entropy,
+    ciphertext: anonRespCt,
+    targetHash: anonBoardId,
+    credential: firstToken,
+  });
   const page = await sdk.readContentPage({ transport: recipient.transport, state: member.state, epoch: 1, kind: 'board', credential: firstToken });
-  assert.equal(page.items.length, 1);
-  const [post] = page.items;
+  assert.equal(page.items.length, 2);
+  const byId = new Map(page.items.map(item => [item.object_id, item]));
+  const post = byId.get(objectId);
+  const anonPost = byId.get(anonBoardId);
   assert.deepEqual(post, { object_id: objectId, ciphertext: bytesToHex(ciphertext), target_hash: null, visibility: 'visible', created_at: post.created_at });
+  assert.deepEqual(anonPost, { object_id: anonBoardId, ciphertext: bytesToHex(anonBoardCt), target_hash: null, visibility: 'visible', created_at: anonPost.created_at });
   assert.ok(Number.isInteger(post.created_at));
-  console.log('6. Submitted semaphore-16 board post and decoded its padded 524288-byte page');
+  const respPage = await sdk.readContentPage({ transport: recipient.transport, state: member.state, epoch: 1, kind: 'responses', credential: firstToken });
+  assert.equal(respPage.items.length, 1);
+  assert.equal(respPage.items[0].object_id, anonRespId);
+  assert.equal(respPage.items[0].target_hash, anonBoardId);
+  assert.equal(respPage.items[0].ciphertext, bytesToHex(anonRespCt));
+  assert.ok(recipient.paths.has('/v2/content/board/anonymous'));
+  assert.ok(recipient.paths.has('/v2/content/responses/anonymous'));
+  console.log('6. Submitted attributed + Semaphore-only anonymous board/responses content and decoded padded pages');
 
   session = await syncAdmin(token(1, firstKey));
   const beforeRollover = member;
@@ -313,6 +360,8 @@ async function exercise(baseUrl, verifyingKeys) {
   assert.equal(reboot.state.liveEpoch, 3n);
   assert.deepEqual(reboot.state.rootHash, member.state.rootHash);
   assert.deepEqual(reboot.state.sealedPolls.get(poll.objectId), member.state.sealedPolls.get(poll.objectId));
+  assert.ok(cold.paths.has('/v2/bootstrap'));
+  assert.ok(await cold.transport.leafEvidence(0n));
   assert.ok(cold.paths.has('/v2/state-log/evidence/0'));
   assert.ok(cold.paths.has('/v2/state-log/evidence/' + moderation.log_seq));
   assert.equal(cold.evidence.size, 0);

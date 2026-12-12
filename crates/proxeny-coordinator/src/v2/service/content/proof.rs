@@ -68,3 +68,33 @@ pub(super) fn verify_content(
         s.proof,
     )
 }
+
+pub(super) fn verify_anonymous_content(
+    state: &V2ProtocolState,
+    kind: ContentKind,
+    s: &AnonymousContentSubmission<'_>,
+) -> Result<()> {
+    if !kind.allows_anonymous() {
+        return Err(invalid("Anonymous content not supported for this kind"));
+    }
+    if s.ciphertext.is_empty() {
+        return Err(invalid("Empty content ciphertext"));
+    }
+    match (kind, s.target_hash) {
+        (ContentKind::Response, None) => {
+            return Err(invalid("Missing content target"));
+        }
+        (ContentKind::BoardPost, Some(_)) => {
+            return Err(invalid("Unexpected content target"));
+        }
+        _ => {}
+    }
+    membership(
+        state,
+        s.epoch,
+        s.merkle_root,
+        s.nullifier,
+        &s.proof_statement(state.deployment_id(), kind)?,
+        s.proof,
+    )
+}

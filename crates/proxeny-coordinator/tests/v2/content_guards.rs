@@ -765,3 +765,108 @@ fn intro_ack_and_cancel_succeed_while_frozen() {
         false
     );
 }
+
+#[test]
+fn anonymous_content_endpoint_enforces_kind_target_privacy_and_proof_guards() {
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    let _seq = enroll_primary(&app, &dir, &g, &TIME);
+    let v = &PROOFS["content"]["post"];
+    let base_anon = |target_hash: Value, ciphertext: &str| {
+        json!({
+            "epoch": epoch(),
+            "object_id": v["id"],
+            "target_hash": target_hash,
+            "ciphertext": ciphertext,
+            "merkle_root": root("commitmentRoot"),
+            "nullifier": v["nullifier"],
+            "proof": v["proof"],
+        })
+    };
+
+    // Unsupported kinds MUST fail closed before accepting anonymous writes.
+    for (route, target) in [
+        ("content/comments/anonymous", json!(hex::encode([0x11; 32]))),
+        ("content/mailbox/anonymous", json!(hex::encode([0x22; 32]))),
+        ("content/polls/anonymous", Value::Null),
+    ] {
+        assert_eq!(
+            app.post(route, &base_anon(target, "0707"), &[TOKEN], 400)["error"],
+            "Anonymous content not supported for this kind"
+        );
+    }
+
+    // Any client accidentally sending claim_seq or persona_sig MUST be rejected fail-closed.
+    let mut leaked_claim = base_anon(Value::Null, "0707");
+    leaked_claim["claim_seq"] = json!("0");
+    assert_eq!(
+        app.post("content/board/anonymous", &leaked_claim, &[TOKEN], 400)["error"],
+        "Anonymous content must not include author claim or signature"
+    );
+    let mut leaked_sig = base_anon(Value::Null, "0707");
+    leaked_sig["persona_sig"] = json!(hex::encode([0u8; 64]));
+    assert_eq!(
+        app.post("content/board/anonymous", &leaked_sig, &[TOKEN], 400)["error"],
+        "Anonymous content must not include author claim or signature"
+    );
+
+    // Target hash and empty ciphertext guards.
+    assert_eq!(
+        app.post(
+            "content/board/anonymous",
+            &base_anon(Value::Null, ""),
+            &[TOKEN],
+            400
+        )["error"],
+        "Empty content ciphertext"
+    );
+    assert_eq!(
+        app.post(
+            "content/board/anonymous",
+            &base_anon(json!(hex::encode([0xaa; 32])), "0707"),
+            &[TOKEN],
+            400
+        )["error"],
+        "Unexpected content target"
+    );
+    assert_eq!(
+        app.post(
+            "content/responses/anonymous",
+            &base_anon(Value::Null, "0707"),
+            &[TOKEN],
+            400
+        )["error"],
+        "Missing content target"
+    );
+
+    // Wrong epoch guard.
+    let mut wrong_epoch = base_anon(Value::Null, "0707");
+    wrong_epoch["epoch"] = json!(Epoch::new(43).unwrap());
+    assert_eq!(
+        app.post("content/board/anonymous", &wrong_epoch, &[TOKEN], 400)["error"],
+        "Wrong content epoch"
+    );
+
+    // Domain-separated Semaphore proof guard: a proof generated for attributed `proxeny-content-v2`
+    // MUST NOT verify against `proxeny-anon-content-v2`.
+    let resp = app.post(
+        "content/board/anonymous",
+        &base_anon(Value::Null, &hex::encode([7u8; 32])),
+        &[TOKEN],
+        400,
+    );
+    assert!(
+        resp["error"].as_str().unwrap_or_default().contains("proof")
+            || resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Semaphore")
+            || resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Invalid"),
+        "Expected Groth16 verification rejection, got: {resp}"
+    );
+}

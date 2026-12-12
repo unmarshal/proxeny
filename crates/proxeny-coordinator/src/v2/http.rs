@@ -211,6 +211,10 @@ fn routes() -> Router<Tenants> {
         .route("/gateway-config", write(governance::gateway))
         .route("/invites", write(admissions::invite))
         .route("/content/{kind}", write(community::create))
+        .route(
+            "/content/{kind}/anonymous",
+            write(community::create_anonymous),
+        )
         .route("/content/polls/vote", write(community::vote))
         .nest("/epochs/{epoch}", epochs)
 }

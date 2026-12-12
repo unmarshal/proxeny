@@ -41,6 +41,20 @@ impl V2Node {
         self.store_content(ContentKind::Poll, s, credential)
     }
 
+    pub fn create_anonymous_content(
+        &self,
+        kind: ContentKind,
+        s: &AnonymousContentSubmission<'_>,
+        credential: CallerCredential<'_>,
+    ) -> Result<()> {
+        gate::cap(
+            RouteBodyClass::Standard,
+            s.ciphertext.len().saturating_add(256 + 32 * 4 + 16),
+        )?;
+        self.reserve_content(s.epoch, s.ciphertext, credential)?
+            .store_anonymous(kind, s)
+    }
+
     fn store_content(
         &self,
         kind: ContentKind,
@@ -129,6 +143,44 @@ impl ContentPermit<'_> {
             if kind == ContentKind::Poll {
                 return submission::insert_poll(db, state, s, time);
             }
+            db.execute(
+                &format!("INSERT INTO {} VALUES(?,?,?,?,?)", kind.table()),
+                params![
+                    s.epoch.get(),
+                    s.object_id.to_hex(),
+                    s.target_hash.map(|h| h.to_hex()),
+                    s.ciphertext,
+                    time
+                ],
+            )?;
+            Ok(())
+        })?;
+        self.rt
+            .bulk_pages
+            .borrow_mut()
+            .invalidate(s.epoch, pages::Collection::Content(kind));
+        Ok(())
+    }
+
+    pub(in crate::v2) fn store_anonymous(
+        self,
+        kind: ContentKind,
+        s: &AnonymousContentSubmission<'_>,
+    ) -> Result<()> {
+        if self.epoch != s.epoch {
+            return Err(invalid("Wrong content epoch"));
+        }
+        if !kind.allows_anonymous() {
+            return Err(invalid("Anonymous content not supported for this kind"));
+        }
+        self.rt.sql(WritePolicy::ActiveOnly, |db, state, now| {
+            let time = quantize_timestamp_60s(now);
+            let (_, scope) = s.proof_statement(state.deployment_id(), kind)?;
+            db.execute(
+                "INSERT INTO v2_content_nullifiers VALUES(?,?,?,?)",
+                params![s.epoch.get(), scope, s.nullifier.to_decimal(), time],
+            )?;
+            verify_anonymous_content(state, kind, s)?;
             db.execute(
                 &format!("INSERT INTO {} VALUES(?,?,?,?,?)", kind.table()),
                 params![

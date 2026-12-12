@@ -576,6 +576,69 @@ export async function postContent(kind, options) {
   return { objectId };
 }
 
+export async function postAnonymousContent(kind, options) {
+  if (kind !== 'board' && kind !== 'responses') {
+    throw new Error('Anonymous content not supported for this kind');
+  }
+  if (options.claimSeq !== undefined || options.personaSeed !== undefined) {
+    throw new Error('Anonymous content must not receive claimSeq or personaSeed');
+  }
+  const {
+    transport,
+    state,
+    epoch,
+    entropy,
+    ciphertext,
+    objectId = bytesToHex(random(32)),
+    targetHash = null,
+  } = options;
+  const normalizedObjectId = bytesToHex(wireHex(objectId, 32));
+  const normalizedTargetHash = targetHash === null ? null : bytesToHex(wireHex(targetHash, 32));
+  if (kind === 'board' && normalizedTargetHash !== null) {
+    throw new Error('Unexpected content target');
+  }
+  if (kind === 'responses' && normalizedTargetHash === null) {
+    throw new Error('Missing content target');
+  }
+  const tag = contentTags.get(kind);
+  const d = state.deploymentId;
+  const scope = signal(['proxeny-anon-content-scope-v2', d, String(epoch), tag, normalizedObjectId]);
+  const scopeField = bytesToNumberBE(keccak_256(numberToBytesBE(BigInt(scope), 32))) >> 8n;
+  const scalar = c.deriveEpochSecretScalar(c.deploymentHash(d), c.deriveRootSecretS(entropy, d), epoch);
+  const nullifier = String(poseidon2([scopeField, scalar]));
+  const root = state.epochRecord(epoch).sealRoots.at(-1);
+  if (root === undefined) throw new Error('Missing enrollment seal');
+  const statement = [
+    'proxeny-anon-content-v2',
+    d,
+    String(epoch),
+    tag,
+    normalizedObjectId,
+    normalizedTargetHash,
+    c.digest(ciphertext),
+    String(root),
+    nullifier,
+  ];
+  const proof = await proveSemaphoreMember({ ...proofContext(options), message: signal(statement), scope });
+  if (proof.nullifier !== nullifier || proof.merkleTreeRoot !== String(root)) {
+    throw new Error('Unexpected content proof signals');
+  }
+  await transport.postAnonymousContent(
+    kind,
+    {
+      epoch: String(epoch),
+      object_id: normalizedObjectId,
+      target_hash: normalizedTargetHash,
+      ciphertext: bytesToHex(ciphertext),
+      merkle_root: String(root),
+      nullifier,
+      proof: proof.proof,
+    },
+    await routeCredential(options, PowScope.BlobUpload),
+  );
+  return { objectId: normalizedObjectId };
+}
+
 export async function votePoll(options) {
   const { state, transport, epoch, pollId, encryptedChoice } = options;
   const [message, scope] = c.pollVoteStatement(state.deploymentId, epoch, wireHex(pollId, 32), encryptedChoice);

@@ -15,6 +15,7 @@ import {
   joinEpoch,
   listIntros,
   openEpoch,
+  postAnonymousContent,
   postContent,
   publishPersonaName,
   readContentPage,
@@ -1682,6 +1683,11 @@ export async function bootV2Session({
     postContent(kind, options) {
       requireReady();
       return withStateLease(liveState => postContent(kind, { transport, state: liveState, artifacts: proverArtifacts, ...options }));
+    },
+
+    postAnonymousContent(kind, options) {
+      requireReady();
+      return withStateLease(liveState => postAnonymousContent(kind, { transport, state: liveState, artifacts: proverArtifacts, ...options }));
     },
 
     readContentPage(options) {

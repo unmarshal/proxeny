@@ -6,7 +6,7 @@ use proxeny_core::v2::{
     tlog,
     types::{Ed25519PubKeyBytes, Ed25519SigBytes, PersonaSlot},
 };
-use service::content::{ContentKind, ContentSubmission};
+use service::content::{AnonymousContentSubmission, ContentKind, ContentSubmission};
 use service::intros::{IntroActionSubmission, IntroDepositSubmission, IntroListRequest};
 
 pub(super) fn pow(n: &V2Node, c: &Call) -> Result<Response> {
@@ -145,6 +145,31 @@ pub(super) fn create(n: &V2Node, c: &Call) -> Result<Response> {
         proof: &from_value(v["proof"].clone())?,
     };
     permit.store(kind, &submission)?;
+    Ok(ok())
+}
+
+pub(super) fn create_anonymous(n: &V2Node, c: &Call) -> Result<Response> {
+    let kind = kind(c)?;
+    let credential = c.credential()?;
+    let permit = n.reserve_live_content(&c.body, credential.borrow())?;
+    let v = c.json()?;
+    if v.get("claim_seq").is_some() || v.get("persona_sig").is_some() {
+        return Err(fail(
+            400,
+            "Anonymous content must not include author claim or signature",
+        ));
+    }
+    let epoch = from_value(v["epoch"].clone())?;
+    let submission = AnonymousContentSubmission {
+        epoch,
+        object_id: from_value(v["object_id"].clone())?,
+        target_hash: from_value(v["target_hash"].clone())?,
+        ciphertext: &wire::bytes(&v["ciphertext"])?,
+        merkle_root: from_value(v["merkle_root"].clone())?,
+        nullifier: from_value(v["nullifier"].clone())?,
+        proof: &from_value(v["proof"].clone())?,
+    };
+    permit.store_anonymous(kind, &submission)?;
     Ok(ok())
 }
 

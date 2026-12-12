@@ -54,6 +54,10 @@ impl ContentKind {
             Self::Mailbox | Self::Response => None,
         }
     }
+
+    pub(super) const fn allows_anonymous(self) -> bool {
+        matches!(self, Self::BoardPost | Self::Response)
+    }
 }
 
 mod close;
@@ -65,5 +69,7 @@ mod submission;
 mod votes;
 mod write;
 
-use proof::{membership, verify_content};
-pub use submission::{ContentSubmission, MAX_POLLS_PER_PERSONA_PER_EPOCH};
+use proof::{membership, verify_anonymous_content, verify_content};
+pub use submission::{
+    AnonymousContentSubmission, ContentSubmission, MAX_POLLS_PER_PERSONA_PER_EPOCH,
+};

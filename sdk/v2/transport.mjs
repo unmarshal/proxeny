@@ -26,6 +26,13 @@ function contentKind(kind) {
   return kind;
 }
 
+function anonymousContentKind(kind) {
+  if (kind !== 'board' && kind !== 'responses') {
+    throw new Error('Anonymous content not supported for this kind');
+  }
+  return kind;
+}
+
 function credentialHeaders(credential) {
   if (credential == null) return {};
   switch (credential.kind) {
@@ -116,6 +123,7 @@ export function createDirectTransport({ baseUrl, deploymentId, fetchImpl = globa
     fetchWrapBitmap: (e, cred) => get(at(e, 'wrap-bitmap'), 'bitmap', cred),
     readContent: (e, kind, page, cred) => get(at(e, 'content/' + contentKind(kind) + '?page=' + integer(page)), 'bytes', cred),
     postContent: (kind, body, cred) => post('content/' + contentKind(kind), body, cred),
+    postAnonymousContent: (kind, body, cred) => post('content/' + anonymousContentKind(kind) + '/anonymous', body, cred),
     votePoll: (body, cred) => post('content/polls/vote', body, cred),
     listIntros: (e, body, cred) => post(at(e, 'intros/list'), body, cred),
     depositIntro: (e, body, cred) => post(at(e, 'intros/deposit'), body, cred),

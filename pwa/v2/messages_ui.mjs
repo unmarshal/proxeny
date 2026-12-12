@@ -22,8 +22,8 @@ import { attachLinkGuard } from './link_guard.mjs';
 import { ReportReason, ReportTargetKind } from './reports.mjs';
 import { buildInlineReportForm, submitAbuseReport } from './reports_ui.mjs';
 import {
-  deriveDmThreadHash,
   DmOp,
+  generateDmTargetHash,
   MAX_DM_BODY_LEN,
   openAndVerifyDirectMessage,
   projectDmConversations,
@@ -1152,14 +1152,15 @@ export function mountMessagesController({
     const senderKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep);
     const recipientKemPub = decodeBase64(peer.kemPubE);
     const objectId = randomHex32();
-    const threadHash = deriveDmThreadHash(ctx.config.deploymentId, ep, ctx.identity.personaPk0Hex, peer.pkHex);
+    // Fresh random 32-byte target_hash per DM hides both the pair graph and thread clustering from the Coordinator.
+    const targetHash = generateDmTargetHash();
     const ciphertext = await sealDirectMessage({
       recipientKemPub,
       senderKemPub: senderKem.publicKey,
       deploymentId: ctx.config.deploymentId,
       epoch: ep,
       objectId,
-      threadHash,
+      targetHash,
       op,
       body,
       targetMessageId,
@@ -1174,7 +1175,7 @@ export function mountMessagesController({
       entropy,
       ciphertext,
       objectId,
-      targetHash: threadHash,
+      targetHash,
       credential: makeReadToken(ctx),
     });
     await fetchMessages({ force: true });

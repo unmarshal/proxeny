@@ -1417,6 +1417,7 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
   );
   await assert.rejects(() => haltedSess.claimPersona({ epoch: e, slot: 0 }), /Session not ready/);
   assert.throws(() => haltedSess.postContent('board', {}), /Session not ready/);
+  assert.throws(() => haltedSess.postAnonymousContent('board', {}), /Session not ready/);
   assert.throws(() => haltedSess.publishPersonaName({}), /Session not ready/);
   assert.throws(() => haltedSess.votePoll({}), /Session not ready/);
   await assert.rejects(() => haltedSess.uploadMemberWrapBatch({ epoch: e, batchSlot: 0n, claimSeqs: [1n] }), /Session not ready/);

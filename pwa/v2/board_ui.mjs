@@ -289,6 +289,7 @@ export function mountBoardController({
     const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
 
     let sealArgs;
+    const isAnonymousWrite = Boolean((anonymous && op === BoardOp.CreatePost) || anonTargetObjectId);
     if (anonymous && op === BoardOp.CreatePost) {
       const anonEdit = deriveAnonEditKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId });
       const anonKem = deriveAnonReplyKemKeypair({ entropy, deploymentId: ctx.config.deploymentId, epoch: ep, objectId });
@@ -319,16 +320,28 @@ export function mountBoardController({
       fields,
       ...sealArgs,
     });
-    await ctx.session.postContent(kind, {
-      epoch: ep,
-      claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
-      personaSeed: ctx.identity.personaSeed0,
-      entropy,
-      ciphertext,
-      objectId,
-      targetHash,
-      credential: makeReadToken(ctx),
-    });
+    if (isAnonymousWrite) {
+      // Anonymous posts/edits/deletes authenticate strictly via Semaphore membership (zero claim_seq on the wire).
+      await ctx.session.postAnonymousContent(kind, {
+        epoch: ep,
+        entropy,
+        ciphertext,
+        objectId,
+        targetHash,
+        credential: makeReadToken(ctx),
+      });
+    } else {
+      await ctx.session.postContent(kind, {
+        epoch: ep,
+        claimSeq: BigInt(ctx.standing.confirmedClaimSeq),
+        personaSeed: ctx.identity.personaSeed0,
+        entropy,
+        ciphertext,
+        objectId,
+        targetHash,
+        credential: makeReadToken(ctx),
+      });
+    }
     await fetchBoardData({ force: true });
     return objectId;
   }
