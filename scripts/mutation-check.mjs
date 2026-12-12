@@ -1332,7 +1332,7 @@ const MUTANTS = [
     id: 'SE30',
     file: 'pwa/v2/session.mjs',
     suite: 'tests/v2/pwa_session.mjs',
-    target: '          await persistProgress(current => {\n            assertRolloverActionAllowed({\n              action: RolloverAction.Join,\n              epoch: targetEpoch,\n              mode: modeOverride,\n              isZeroLeadEpoch,\n              progress: current,\n              sessionId: submitOpenId,\n            });\n            return {\n              ...current,\n              joinedEpoch: epochStr,\n              joinSessionId: submitOpenId,\n              joinStatus: JoinStatus.Posting,\n              joinCommitment,\n              joinPostedAtSec: submitAtSec,\n            };\n          });',
+    target: '          await persistProgress(current => {\n            assertRolloverActionAllowed({\n              action: RolloverAction.Join,\n              epoch: targetEpoch,\n              mode: modeOverride,\n              isZeroLeadEpoch,\n              progress: current,\n              sessionId: submitOpenId,\n              expectedJoinCommitment: joinCommitment ?? expectedJoinCommitment,\n            });\n            return {\n              ...current,\n              joinedEpoch: epochStr,\n              joinSessionId: submitOpenId,\n              joinStatus: JoinStatus.Posting,\n              joinCommitment,\n              joinPostedAtSec: submitAtSec,\n            };\n          });',
     replacement: '',
     description: 'skip pre-POST joinStatus: Posting persistence before transport.joinEpoch',
   },
