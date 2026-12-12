@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { parsePinnedWasmSha256, resolveHostNixSystem } from '../sdk/v2/wasm_pin.mjs';
 
 const MAX_GZIP_BYTES = 550 * 1024;
 const ROOT = resolve(new URL('..', import.meta.url).pathname);
@@ -28,6 +29,17 @@ const remapFlags = [
   `--remap-path-prefix=${cargoHome}=/cargo`,
 ];
 const registrySrc = join(cargoHome, 'registry', 'src');
+// On a cold Cargo cache, populate registry/src before collecting --remap-path-prefix
+// flags so dependency source paths remap to /cargo-vendor on the very first build.
+const hasRegistrySrcDir = existsSync(registrySrc)
+  && readdirSync(registrySrc, { withFileTypes: true }).some(entry => entry.isDirectory());
+if (!hasRegistrySrcDir) {
+  execFileSync(
+    'cargo',
+    ['fetch', '--locked', '--target', 'wasm32-unknown-unknown'],
+    { cwd: ROOT, stdio: 'inherit' },
+  );
+}
 if (existsSync(registrySrc)) {
   for (const entry of readdirSync(registrySrc, { withFileTypes: true })) {
     if (entry.isDirectory()) {
@@ -158,9 +170,11 @@ if (gzipped.length > MAX_GZIP_BYTES) {
 
 const PIN_PATH = resolve(ROOT, 'nix/wasm-core.sha256');
 if (process.env.PROXENY_ALLOW_UNPINNED_WASM !== '1') {
-  const expectedSha256 = (
-    process.env.PROXENY_EXPECTED_WASM_SHA256 ?? readFileSync(PIN_PATH, 'utf8')
-  ).trim();
+  const expectedSha256 = process.env.PROXENY_EXPECTED_WASM_SHA256
+    ? process.env.PROXENY_EXPECTED_WASM_SHA256.trim()
+    : parsePinnedWasmSha256(readFileSync(PIN_PATH, 'utf8'), {
+      hostSystem: resolveHostNixSystem(process),
+    });
   if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
     throw new Error(`Invalid pinned WASM SHA-256 in ${PIN_PATH}: ${expectedSha256}`);
   }

@@ -102,6 +102,11 @@ let
     }
   );
 
+  wasmPins = builtins.fromJSON (builtins.readFile ./wasm-core.sha256);
+  expectedWasmSha256 =
+    wasmPins.${system}
+      or (throw "No pinned WASM SHA-256 for host system '${system}' in nix/wasm-core.sha256");
+
   proxeny-core-wasm = craneLib.buildPackage (
     wasmCommonArgs
     // {
@@ -190,7 +195,7 @@ let
           echo "WASM gzip size $gzip_bytes exceeds 550 KiB cap (563200 bytes)" >&2
           exit 1
         fi
-        expected_sha256=${lib.escapeShellArg (lib.strings.trim (builtins.readFile ./wasm-core.sha256))}
+        expected_sha256=${lib.escapeShellArg expectedWasmSha256}
         actual_sha256=$(sha256sum "$out/proxeny_core_wasm_bg.wasm" | cut -d' ' -f1)
         if [ "$actual_sha256" != "$expected_sha256" ]; then
           echo "WASM SHA-256 mismatch: expected $expected_sha256, got $actual_sha256" >&2
@@ -207,6 +212,7 @@ in
     craneLib
     proxeny-coordinator
     proxeny-core-wasm
+    expectedWasmSha256
     ;
 
   checks = {

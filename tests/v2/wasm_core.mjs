@@ -710,3 +710,58 @@ test('Slice B WASM caps, null/empty guards, optional vkeys, pins, projections, a
   lazyState.free();
   vkeys.free();
 });
+
+test('WASM core per-platform pin parser resolves host systems and fails closed on every invalid input', () => {
+  assert.equal(sdk.resolveHostNixSystem({ platform: 'darwin', arch: 'arm64' }), 'aarch64-darwin');
+  assert.equal(sdk.resolveHostNixSystem({ platform: 'linux', arch: 'x64' }), 'x86_64-linux');
+  assert.equal(sdk.resolveHostNixSystem({ platform: 'linux', arch: 'arm64' }), 'aarch64-linux');
+  assert.throws(
+    () => sdk.resolveHostNixSystem({ platform: 'win32', arch: 'x64' }),
+    /Unsupported host platform for pinned WASM core: win32:x64/u,
+  );
+  assert.throws(
+    () => sdk.resolveHostNixSystem({ platform: 'darwin', arch: 'x64' }),
+    /Unsupported host platform for pinned WASM core: darwin:x64/u,
+  );
+
+  const liveManifest = readFileSync(resolve(ROOT, 'nix/wasm-core.sha256'), 'utf8');
+  const darwinSha = sdk.parsePinnedWasmSha256(liveManifest, { hostSystem: 'aarch64-darwin' });
+  const linuxSha = sdk.parsePinnedWasmSha256(liveManifest, { hostSystem: 'x86_64-linux' });
+  assert.match(darwinSha, /^[0-9a-f]{64}$/u);
+  assert.match(linuxSha, /^[0-9a-f]{64}$/u);
+
+  assert.throws(
+    () => sdk.parsePinnedWasmSha256('', { hostSystem: 'x86_64-linux' }),
+    /Pinned WASM SHA-256 manifest must be a non-empty JSON string/u,
+  );
+  assert.throws(
+    () => sdk.parsePinnedWasmSha256('{not json', { hostSystem: 'x86_64-linux' }),
+    /Invalid JSON in pinned WASM SHA-256 manifest/u,
+  );
+  assert.throws(
+    () => sdk.parsePinnedWasmSha256('[]', { hostSystem: 'x86_64-linux' }),
+    /Pinned WASM SHA-256 manifest must be a JSON object/u,
+  );
+  assert.throws(
+    () => sdk.parsePinnedWasmSha256(liveManifest, { hostSystem: 'riscv64-linux' }),
+    /No pinned WASM SHA-256 for host system 'riscv64-linux'/u,
+  );
+  assert.throws(
+    () => sdk.parsePinnedWasmSha256(liveManifest, { hostSystem: 'toString' }),
+    /No pinned WASM SHA-256 for host system 'toString'/u,
+  );
+  assert.throws(
+    () => sdk.parsePinnedWasmSha256(
+      JSON.stringify({ 'x86_64-linux': 'ABCDEF'.repeat(10) + 'abcd' }),
+      { hostSystem: 'x86_64-linux' },
+    ),
+    /Invalid pinned WASM SHA-256 for host system 'x86_64-linux'/u,
+  );
+  assert.throws(
+    () => sdk.parsePinnedWasmSha256(
+      JSON.stringify({ 'x86_64-linux': 'deadbeef' }),
+      { hostSystem: 'x86_64-linux' },
+    ),
+    /Invalid pinned WASM SHA-256 for host system 'x86_64-linux'/u,
+  );
+});

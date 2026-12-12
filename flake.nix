@@ -23,7 +23,14 @@
         system:
         let
           rust = import ./nix/rust.nix { inherit inputs system; };
-          web = import ./nix/web.nix { inherit (rust) pkgs proxeny-coordinator proxeny-core-wasm; };
+          web = import ./nix/web.nix {
+            inherit (rust)
+              pkgs
+              proxeny-coordinator
+              proxeny-core-wasm
+              expectedWasmSha256
+              ;
+          };
         in
         rust // web // { checks = rust.checks // web.checks; }
       );

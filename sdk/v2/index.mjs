@@ -13,6 +13,8 @@ export {
   WASM_BYTE_CAPS,
   initWasmCore,
   isWasmCoreInitialized,
+  parsePinnedWasmSha256,
+  resolveHostNixSystem,
   wasmGeneration,
 } from './wasm.mjs';
 export * from './types.mjs';

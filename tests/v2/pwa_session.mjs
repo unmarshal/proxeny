@@ -1768,7 +1768,9 @@ function resolveLocalWasmArtifacts() {
     : resolve(repoRoot, process.env.CARGO_TARGET_DIR ?? 'target', 'wasm-pkg');
   const expectedSha256 = (
     process.env.PROXENY_EXPECTED_WASM_SHA256
-    ?? readFileSync(resolve(repoRoot, 'nix/wasm-core.sha256'), 'utf8')
+    ?? v.parsePinnedWasmSha256(readFileSync(resolve(repoRoot, 'nix/wasm-core.sha256'), 'utf8'), {
+      hostSystem: v.resolveHostNixSystem(process),
+    })
   ).trim();
   const wasmBytes = readFileSync(resolve(pkgDir, 'proxeny_core_wasm_bg.wasm'));
   const bindingsUrl = pathToFileURL(resolve(pkgDir, 'proxeny_core_wasm.js')).href;

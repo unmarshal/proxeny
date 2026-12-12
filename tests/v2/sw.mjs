@@ -545,7 +545,10 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
     assert.equal(parsedShellEntries['./'].sha256, parsedShellEntries['./index.html'].sha256);
     assert.ok(Object.hasOwn(parsedShellEntries, './member.js'), 'member.js must be SW-pinned');
     assert.ok(Object.hasOwn(parsedShellEntries, './theme/tokens.css'), 'theme tokens.css must be SW-pinned');
-    const pinnedCoreSha = readFileSync(join(root, 'nix/wasm-core.sha256'), 'utf8').trim();
+    const pinnedCoreSha = v.parsePinnedWasmSha256(
+      readFileSync(join(root, 'nix/wasm-core.sha256'), 'utf8'),
+      { hostSystem: v.resolveHostNixSystem(process) },
+    );
     assert.equal(result.wasmCore.wasmSha256, pinnedCoreSha);
     assert.ok(Object.hasOwn(parsedShellEntries, result.wasmCore.wasmUrl), 'proxeny-core-wasm .wasm must be SW-pinned');
     assert.equal(parsedShellEntries[result.wasmCore.wasmUrl].sha256, pinnedCoreSha);
@@ -1096,7 +1099,10 @@ test('headless Chrome live SW + flagged pwa/v2/session + open-lease heartbeat pr
   const work = mkdtempSync(join(tmpdir(), 'proxeny-v2-live-probe-'));
   const pwaDir = join(work, 'dist');
   const profileDir = join(work, 'chrome-profile');
-  const pinnedCoreSha = readFileSync(join(root, 'nix/wasm-core.sha256'), 'utf8').trim();
+  const pinnedCoreSha = v.parsePinnedWasmSha256(
+    readFileSync(join(root, 'nix/wasm-core.sha256'), 'utf8'),
+    { hostSystem: v.resolveHostNixSystem(process) },
+  );
   const buildResult = await build({ pwaDir, v2CircuitsDir: join(work, 'no-circuits') });
 
   const futureDeadline = Math.floor(Date.now() / 1000) + 86_400;

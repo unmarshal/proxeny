@@ -76,7 +76,10 @@ async function main() {
   let cdp = null;
 
   try {
-    const pinnedCoreSha = readFileSync(resolve(root, 'nix/wasm-core.sha256'), 'utf8').trim();
+    const pinnedCoreSha = sdk.parsePinnedWasmSha256(
+      readFileSync(resolve(root, 'nix/wasm-core.sha256'), 'utf8'),
+      { hostSystem: sdk.resolveHostNixSystem(process) },
+    );
     const buildResult = await build({ pwaDir, v2CircuitsDir: join(work, 'no-circuits') });
 
     // Start PWA first so we know its exact origin for serve-v2 --client-origin CORS allowlist.

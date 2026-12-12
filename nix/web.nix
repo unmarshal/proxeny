@@ -2,6 +2,7 @@
   pkgs,
   proxeny-coordinator,
   proxeny-core-wasm,
+  expectedWasmSha256,
 }:
 let
   inherit (pkgs) lib;
@@ -87,7 +88,7 @@ let
       rolldown
     ];
     PROXENY_WASM_PKG_DIR = proxeny-core-wasm;
-    PROXENY_EXPECTED_WASM_SHA256 = lib.trim (builtins.readFile ./wasm-core.sha256);
+    PROXENY_EXPECTED_WASM_SHA256 = expectedWasmSha256;
     PROXENY_ZK_ARTIFACTS = zkArtifacts;
     ROLLDOWN_BIN = lib.getExe rolldown;
     strictDeps = true;

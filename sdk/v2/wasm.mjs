@@ -1,3 +1,7 @@
+import { parsePinnedWasmSha256, resolveHostNixSystem } from './wasm_pin.mjs';
+
+export { parsePinnedWasmSha256, resolveHostNixSystem };
+
 const ALLOWED_WASM_IMPORTS = Object.freeze([
   /^__wbg_Error_/u,
   /^__wbg___wbindgen_throw_/u,
@@ -1048,9 +1052,11 @@ if (isNodeRuntime && !isWasmCoreInitialized()) {
     ]);
     if (globalThis.process.env.PROXENY_ALLOW_UNPINNED_WASM !== '1') {
       const pinPath = path.join(root, 'nix', 'wasm-core.sha256');
-      const expectedHex = (
-        globalThis.process.env.PROXENY_EXPECTED_WASM_SHA256 ?? fs.readFileSync(pinPath, 'utf8')
-      ).trim();
+      const expectedHex = globalThis.process.env.PROXENY_EXPECTED_WASM_SHA256
+        ? globalThis.process.env.PROXENY_EXPECTED_WASM_SHA256.trim()
+        : parsePinnedWasmSha256(fs.readFileSync(pinPath, 'utf8'), {
+          hostSystem: resolveHostNixSystem(globalThis.process),
+        });
       verifyPinnedWasmSha256(wasmBytes, expectedHex);
     }
     initWasmCore(bindings, wasmBytes);

@@ -6,6 +6,7 @@ import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ArtifactKind, contentAddressedArtifactPath, parseV2CommunityConfig } from '../sdk/v2/config.mjs';
 import { DEFAULT_ARTIFACT_MANIFEST } from '../sdk/v2/prover.mjs';
+import { parsePinnedWasmSha256, resolveHostNixSystem } from '../sdk/v2/wasm_pin.mjs';
 import { renderServiceWorker, validateThemeAssetPath, validateThemeCss } from './theme.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -50,7 +51,9 @@ function resolveWasmCoreArtifacts({ wasmPkgDir, expectedWasmSha256, pwaDir }) {
   const expected = (
     expectedWasmSha256
     ?? process.env.PROXENY_EXPECTED_WASM_SHA256
-    ?? readFileSync(resolve(root, 'nix/wasm-core.sha256'), 'utf8')
+    ?? parsePinnedWasmSha256(readFileSync(resolve(root, 'nix/wasm-core.sha256'), 'utf8'), {
+      hostSystem: resolveHostNixSystem(process),
+    })
   ).trim();
   if (!SHA256_HEX_RE.test(expected)) {
     throw new Error('Invalid pinned WASM core SHA-256: ' + expected);
