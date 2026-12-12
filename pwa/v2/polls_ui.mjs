@@ -132,7 +132,7 @@ export function mountPollsController({
       let anyTruncated = false;
       const verified = [];
       for (const [ep, boardKey] of epochKeyPairs) {
-        const rawPolls = await ctx.session.readAllContent({ epoch: ep, kind: 'polls', credential }).catch(() => []);
+        const rawPolls = await ctx.session.readAllContent({ epoch: ep, kind: 'polls', credential });
         if (rawPolls?.truncated) anyTruncated = true;
         for (const rawItem of rawPolls) {
           const opened = await openAndVerifyPollItem({

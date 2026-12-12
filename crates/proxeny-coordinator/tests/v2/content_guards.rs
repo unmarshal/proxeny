@@ -979,3 +979,74 @@ fn content_records_named_anonymous_and_legacy_null_submission_route() {
     );
     assert_eq!(resp_page.json()["items"][0]["submission_route"], "named");
 }
+
+#[test]
+fn upgrade_relaxes_not_null_submission_route_and_drops_claim_writes() {
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    enroll_primary(&app, &dir, &g, &TIME);
+    drop(app);
+    {
+        let db = dir.db(&g.deployment_id);
+        db.execute_batch(
+            "CREATE TABLE v2_claim_writes(epoch INTEGER NOT NULL, kind TEXT NOT NULL, claim_seq INTEGER NOT NULL, write_count INTEGER NOT NULL, PRIMARY KEY(epoch, kind, claim_seq)) STRICT;
+             DROP TABLE v2_board_posts;
+             CREATE TABLE v2_board_posts (
+                 epoch INTEGER NOT NULL, object_id TEXT NOT NULL, target_hash TEXT,
+                 ciphertext BLOB NOT NULL, created_at INTEGER NOT NULL CHECK(created_at % 60 = 0),
+                 submission_route TEXT NOT NULL DEFAULT 'named' CHECK(submission_route IN ('named', 'anonymous')),
+                 PRIMARY KEY(epoch,object_id)
+             ) STRICT;",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO v2_board_posts(epoch,object_id,target_hash,ciphertext,created_at,submission_route) VALUES(?,?,NULL,X'aa',60,'named')",
+            rusqlite::params![epoch().get(), "aa".repeat(32)],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO v2_board_posts(epoch,object_id,target_hash,ciphertext,created_at,submission_route) VALUES(?,?,NULL,X'bb',120,'anonymous')",
+            rusqlite::params![epoch().get(), "bb".repeat(32)],
+        )
+        .unwrap();
+    }
+    let reopened = Arc::new(
+        V2Node::open(
+            &dir.0,
+            &g.deployment_id,
+            key(2),
+            v2::OpenPolicy::Normal,
+            Arc::clone(&KEYS),
+            || Ok(TIME.load(Ordering::SeqCst)),
+        )
+        .unwrap(),
+    );
+    let reopened_app = Client::new(v2::http::router(reopened, CLIENT.into()).unwrap());
+    let upgraded_page = reopened_app.get(
+        &format!("epochs/{}/content/board", epoch().get()),
+        &[TOKEN],
+        200,
+    );
+    assert_eq!(
+        upgraded_page.json()["items"][0]["submission_route"],
+        Value::Null
+    );
+    assert_eq!(
+        upgraded_page.json()["items"][1]["submission_route"],
+        "anonymous"
+    );
+    let claim_writes_exists: bool = dir
+        .db(&g.deployment_id)
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_claim_writes')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !claim_writes_exists,
+        "v2_claim_writes must be dropped on upgrade"
+    );
+}

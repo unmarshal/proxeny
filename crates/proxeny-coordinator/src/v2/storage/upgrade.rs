@@ -78,6 +78,34 @@ fn ensure_additive_columns(db: &Connection) -> Result<()> {
             [],
         )?;
     }
+    relax_submission_route(db, "v2_board_posts")?;
+    relax_submission_route(db, "v2_responses")?;
+    Ok(())
+}
+
+fn relax_submission_route(db: &Connection, table: &str) -> Result<()> {
+    let required: bool = db.query_row(
+        "SELECT [notnull] FROM pragma_table_info(?) WHERE name='submission_route'",
+        [table],
+        |row| row.get(0),
+    )?;
+    if required {
+        let prior = format!("prior_{table}");
+        db.execute(&format!("ALTER TABLE {table} RENAME TO {prior}"), [])?;
+        db.execute_batch(SCHEMA)?;
+        // Backfilled pre-upgrade rows under NOT NULL DEFAULT 'named' are indistinguishable from
+        // rows written during that window, so clear 'named' to NULL while preserving 'anonymous'.
+        db.execute(
+            &format!(
+                "INSERT INTO {table}(epoch, object_id, target_hash, ciphertext, created_at, submission_route)
+                 SELECT epoch, object_id, target_hash, ciphertext, created_at,
+                        CASE WHEN submission_route='anonymous' THEN 'anonymous' ELSE NULL END
+                 FROM {prior}"
+            ),
+            [],
+        )?;
+        db.execute(&format!("DROP TABLE {prior}"), [])?;
+    }
     Ok(())
 }
 

@@ -3129,10 +3129,14 @@ export function mountOnboardingController({
       : { ...modStatus, actor: null };
     async function recordAnonUsedSlot(epoch, kind, slot) {
       const current = activeVault?.getCached?.();
-      if (!current) return;
-      if (kind !== 'board' && kind !== 'responses') return;
+      if (!current) throw new Error('Cannot record anonymous write slot while membership is locked.');
+      if (kind !== 'board' && kind !== 'responses') {
+        throw new Error(`Unsupported anonymous slot kind: ${String(kind)}`);
+      }
       const slotNum = Number(slot);
-      if (!Number.isSafeInteger(slotNum) || slotNum < 0 || slotNum >= 64) return;
+      if (!Number.isSafeInteger(slotNum) || slotNum < 0 || slotNum >= 64) {
+        throw new RangeError(`Anonymous slot out of range: ${String(slot)}`);
+      }
       const bucketKey = `${String(BigInt(epoch))}:${kind}`;
       const existing = current.anonUsedSlots?.[bucketKey] ?? [];
       if (existing.includes(slotNum)) return;
@@ -3141,7 +3145,10 @@ export function mountOnboardingController({
         ...(current.anonUsedSlots ?? {}),
         [bucketKey]: nextSlots,
       };
-      await activeVault.save({ ...current, anonUsedSlots: nextMap }).catch(() => {});
+      const saved = await activeVault.save({ ...current, anonUsedSlots: nextMap });
+      if (saved.status !== VaultStatus.Saved) {
+        throw new Error(`Could not persist anonymous write slot (${saved.status}).`);
+      }
     }
 
     return {

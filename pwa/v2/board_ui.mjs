@@ -1,5 +1,4 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
-import { pickRandomAnonContentSlot } from '../../sdk/v2/client.mjs';
 import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import {
@@ -199,8 +198,8 @@ export function mountBoardController({
       const fetchedEpochs = [];
       for (const [ep, boardKey] of epochKeyPairs) {
         const [rawPosts, rawComments] = await Promise.all([
-          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }).catch(() => []),
-          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Comments, credential }).catch(() => []),
+          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }),
+          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Comments, credential }),
         ]);
         if (rawPosts?.truncated || rawComments?.truncated) {
           anyTruncated = true;
@@ -334,11 +333,10 @@ export function mountBoardController({
     });
     if (isAnonymousWrite) {
       // Anonymous posts/edits/deletes authenticate strictly via Semaphore membership (zero claim_seq on the wire).
-      // Burn the chosen slot locally BEFORE sending so even a 500 or dropped response never re-draws it.
+      // Persist the chosen slot AFTER proof generation succeeds and BEFORE transmitting over the wire,
+      // failing closed if the vault cannot persist the burned slot.
       const slotBucket = `${String(ep)}:${kind}`;
       const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
-      const anonSlot = pickRandomAnonContentSlot(usedSlots);
-      await ctx.recordAnonUsedSlot?.(ep, kind, anonSlot);
       try {
         await ctx.session.postAnonymousContent(kind, {
           epoch: ep,
@@ -346,7 +344,12 @@ export function mountBoardController({
           ciphertext,
           objectId,
           targetHash,
-          anonSlot,
+          usedSlots,
+          onBeforeSend: async ({ anonSlot }) => {
+            if (typeof ctx.recordAnonUsedSlot === 'function') {
+              await ctx.recordAnonUsedSlot(ep, kind, anonSlot);
+            }
+          },
           credential: makeReadToken(ctx),
         });
       } catch (err) {

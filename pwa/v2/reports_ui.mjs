@@ -1,5 +1,4 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
-import { pickRandomAnonContentSlot } from '../../sdk/v2/client.mjs';
 import {
   deriveAdminKemKeypair,
   deriveEpochKemKeypair,
@@ -141,11 +140,9 @@ export async function submitAbuseReport({
   });
   if (anonymous) {
     // Anonymous abuse reports authenticate strictly via Semaphore membership (zero claim_seq on the wire).
-    // Burn the chosen slot locally BEFORE sending so even a 500 or dropped response never re-draws it.
+    // Persist the chosen slot AFTER proof generation succeeds and BEFORE transmitting over the wire.
     const slotBucket = `${String(ep)}:responses`;
     const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
-    const anonSlot = pickRandomAnonContentSlot(usedSlots);
-    await ctx.recordAnonUsedSlot?.(ep, 'responses', anonSlot);
     try {
       await ctx.session.postAnonymousContent('responses', {
         epoch: ep,
@@ -153,7 +150,12 @@ export async function submitAbuseReport({
         ciphertext,
         objectId,
         targetHash,
-        anonSlot,
+        usedSlots,
+        onBeforeSend: async ({ anonSlot }) => {
+          if (typeof ctx.recordAnonUsedSlot === 'function') {
+            await ctx.recordAnonUsedSlot(ep, 'responses', anonSlot);
+          }
+        },
         credential: makeReadToken(ctx),
       });
     } catch (err) {
@@ -390,7 +392,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
           kind: 'read-token',
           token: deriveReadToken(repBoardKey, ctx.config.deploymentId, repEp),
         };
-        const rawItems = await ctx.session.readAllContent({ epoch: repEp, kind: 'responses', credential: repCred }).catch(() => []);
+        const rawItems = await ctx.session.readAllContent({ epoch: repEp, kind: 'responses', credential: repCred });
         if (rawItems?.truncated) anyTruncated = true;
         const stewardKeys = [];
         if (adminKem && ctx.admin.index >= 0) {
@@ -452,9 +454,9 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
           token: deriveReadToken(targetBoardKey, ctx.config.deploymentId, targetEp),
         };
         const [rawBoard, rawComments, rawPolls] = await Promise.all([
-          ctx.session.readAllContent({ epoch: targetEp, kind: 'board', credential: epCred }).catch(() => []),
-          ctx.session.readAllContent({ epoch: targetEp, kind: 'comments', credential: epCred }).catch(() => []),
-          ctx.session.readAllContent({ epoch: targetEp, kind: 'polls', credential: epCred }).catch(() => []),
+          ctx.session.readAllContent({ epoch: targetEp, kind: 'board', credential: epCred }),
+          ctx.session.readAllContent({ epoch: targetEp, kind: 'comments', credential: epCred }),
+          ctx.session.readAllContent({ epoch: targetEp, kind: 'polls', credential: epCred }),
         ]);
         if (rawBoard?.truncated || rawComments?.truncated || rawPolls?.truncated) {
           anyTruncated = true;

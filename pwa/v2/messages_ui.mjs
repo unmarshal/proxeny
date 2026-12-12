@@ -1049,7 +1049,7 @@ export function mountMessagesController({
               type: 'button',
               className: 'danger compact',
               disabled: writeDisabled,
-              textContent: pendingReportHid === hid ? 'Close report' : `Report ${peerLabel}`,
+              textContent: pendingReportHid === hid ? 'Close report' : 'Report verification failure',
               onClick: () => {
                 pendingReportHid = pendingReportHid === hid ? null : hid;
                 render();
@@ -1096,7 +1096,7 @@ export function mountMessagesController({
         );
         if (pendingReportHid === hid) {
           bodyNodes.push(buildInlineReportForm({
-            targetLabel: `${peerLabel} (invalid contact deposit)`,
+            targetLabel: `${peerLabel} (contact exchange verification failure)`,
             defaultReason: ReportReason.FakeContact,
             allowAnonymous: false,
             hasSignedEvidence: false,
@@ -1107,7 +1107,7 @@ export function mountMessagesController({
             },
             onSubmit: async ({ reason, note }) => {
               await runBusy('Sending encrypted report to moderators…', async () => {
-                const prefix = `Deposited an unreadable/invalid contact exchange packet (${decryptErr.reason}) in Term ${decryptErr.epoch}.`;
+                const prefix = `Contact exchange verification failed (${decryptErr.reason}) in Term ${decryptErr.epoch} — this may reflect an invalid deposit by the peer or server-side wrap alteration.`;
                 const fullNote = note.trim() ? `${prefix}\n${note.trim()}` : prefix;
                 await submitAbuseReport({
                   ctx,

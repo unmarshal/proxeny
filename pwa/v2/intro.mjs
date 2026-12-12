@@ -484,22 +484,25 @@ export async function openAndVerifyIntroContact({
   if (typeof ciphertextHex !== 'string' || !/^[0-9a-f]+$/u.test(ciphertextHex.toLowerCase()) || ciphertextHex.length % 2 !== 0) {
     return { ok: false, reason: IntroRejectReason.InvalidHex };
   }
-  if (typeof keyWrapHex !== 'string' || !/^[0-9a-f]+$/u.test(keyWrapHex.toLowerCase()) || keyWrapHex.length % 2 !== 0) {
-    return { ok: false, reason: IntroRejectReason.InvalidKeyWrap };
-  }
   const bytes = hexToBytes(ciphertextHex.toLowerCase());
+  if (bytes.length > MAX_INTRO_CIPHERTEXT_BYTES) {
+    return { ok: false, reason: IntroRejectReason.TooLarge };
+  }
+  // Check the pinned Accept commitment hash BEFORE length or key-wrap checks so a truncated
+  // ciphertext or altered package from the Coordinator classifies as HashMismatch (ServerTamper)
+  // rather than an ambiguous failure.
+  if (digest(bytes) !== expectedHash) {
+    return { ok: false, reason: IntroRejectReason.HashMismatch };
+  }
   if (bytes.length < MIN_INTRO_CIPHERTEXT_BYTES) {
     return { ok: false, reason: IntroRejectReason.TooShort };
   }
-  if (bytes.length > MAX_INTRO_CIPHERTEXT_BYTES) {
-    return { ok: false, reason: IntroRejectReason.TooLarge };
+  if (typeof keyWrapHex !== 'string' || !/^[0-9a-f]+$/u.test(keyWrapHex.toLowerCase()) || keyWrapHex.length % 2 !== 0) {
+    return { ok: false, reason: IntroRejectReason.InvalidKeyWrap };
   }
   const wrapBytes = hexToBytes(keyWrapHex.toLowerCase());
   if (wrapBytes.length !== INTRO_KEY_WRAP_BYTES) {
     return { ok: false, reason: IntroRejectReason.InvalidKeyWrap };
-  }
-  if (digest(bytes) !== expectedHash) {
-    return { ok: false, reason: IntroRejectReason.HashMismatch };
   }
 
   let depositKey;

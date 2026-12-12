@@ -152,6 +152,34 @@ test('postAnonymousContent enforces kind, target, privacy, and proof signal guar
     assert.equal(attemptCount, 1, 'postAnonymousContent must NEVER automatically retry a 409 under another slot');
     assert.equal(conflictErr.status, 409);
     assert.equal(conflictErr.anonSlot, 63);
+
+    // onBeforeSend runs AFTER proof generation and BEFORE network send, failing closed if persistence fails
+    // (so neither prover errors burn slots nor unrecorded slots reach the Coordinator).
+    let beforeSendCalls = 0;
+    let transportCalls = 0;
+    await assert.rejects(
+      postAnonymousContent('board', {
+        state,
+        epoch: e,
+        entropy,
+        anonSlot: 12,
+        ciphertext: Uint8Array.of(5, 4, 3),
+        credential: {},
+        onBeforeSend: async ({ anonSlot: s }) => {
+          beforeSendCalls += 1;
+          assert.equal(s, 12);
+          throw new Error('Could not persist anonymous write slot (fenced).');
+        },
+        transport: {
+          postAnonymousContent() {
+            transportCalls += 1;
+          },
+        },
+      }),
+      { message: 'Could not persist anonymous write slot (fenced).' },
+    );
+    assert.equal(beforeSendCalls, 1);
+    assert.equal(transportCalls, 0, 'Transport MUST NOT be called when onBeforeSend fails closed');
   } finally {
     await v.terminateProver();
   }

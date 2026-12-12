@@ -1,5 +1,4 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
-import { pickRandomAnonContentSlot } from '../../sdk/v2/client.mjs';
 import { deriveEpochKemKeypair, deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
@@ -210,8 +209,8 @@ export function mountJobsController({
       const hiddenObjects = buildHiddenObjectsSet(ctx.protocolState);
       for (const [ep, boardKey] of epochKeyPairs) {
         const [rawBoard, rawResponses] = await Promise.all([
-          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }).catch(() => []),
-          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Responses, credential }).catch(() => []),
+          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }),
+          ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Responses, credential }),
         ]);
         if (rawBoard?.truncated || rawResponses?.truncated) {
           anyTruncated = true;
@@ -352,11 +351,9 @@ export function mountJobsController({
       ...sealArgs,
     });
     if (isAnonymousWrite) {
-      // Burn the chosen slot locally BEFORE sending so even a 500 or dropped response never re-draws it.
+      // Persist the chosen slot AFTER proof generation succeeds and BEFORE transmitting over the wire.
       const slotBucket = `${String(ep)}:${BoardContentKind.Board}`;
       const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
-      const anonSlot = pickRandomAnonContentSlot(usedSlots);
-      await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Board, anonSlot);
       try {
         await ctx.session.postAnonymousContent(BoardContentKind.Board, {
           epoch: ep,
@@ -364,7 +361,12 @@ export function mountJobsController({
           ciphertext,
           objectId,
           targetHash: null,
-          anonSlot,
+          usedSlots,
+          onBeforeSend: async ({ anonSlot }) => {
+            if (typeof ctx.recordAnonUsedSlot === 'function') {
+              await ctx.recordAnonUsedSlot(ep, BoardContentKind.Board, anonSlot);
+            }
+          },
           credential: makeReadToken(ctx),
         });
       } catch (err) {
@@ -431,11 +433,9 @@ export function mountJobsController({
         }),
     });
     if (isAnonSender) {
-      // Burn the chosen slot locally BEFORE sending so even a 500 or dropped response never re-draws it.
+      // Persist the chosen slot AFTER proof generation succeeds and BEFORE transmitting over the wire.
       const slotBucket = `${String(ep)}:${BoardContentKind.Responses}`;
       const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
-      const anonSlot = pickRandomAnonContentSlot(usedSlots);
-      await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Responses, anonSlot);
       try {
         await ctx.session.postAnonymousContent(BoardContentKind.Responses, {
           epoch: ep,
@@ -443,7 +443,12 @@ export function mountJobsController({
           ciphertext,
           objectId,
           targetHash: listing.objectId,
-          anonSlot,
+          usedSlots,
+          onBeforeSend: async ({ anonSlot }) => {
+            if (typeof ctx.recordAnonUsedSlot === 'function') {
+              await ctx.recordAnonUsedSlot(ep, BoardContentKind.Responses, anonSlot);
+            }
+          },
           credential: makeReadToken(ctx),
         });
       } catch (err) {

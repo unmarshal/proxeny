@@ -264,10 +264,30 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   assert.equal(badHex.ok, false);
   assert.equal(badHex.reason, IntroRejectReason.InvalidHex);
 
-  const tooShort = await openAndVerifyIntroContact({
+  // A truncated package whose hash does NOT match the pinned Accept hash MUST classify as
+  // HashMismatch (ServerTamper), never as an ambiguous TooShort failure.
+  const truncatedServerTamper = await openAndVerifyIntroContact({
     ciphertextHex: 'aa'.repeat(MIN_INTRO_CIPHERTEXT_BYTES - 1),
     keyWrapHex: wrapHex,
     expectedPackageHash: longSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(truncatedServerTamper.ok, false);
+  assert.equal(truncatedServerTamper.reason, IntroRejectReason.HashMismatch);
+  assert.equal(classifyIntroDecryptFailure(truncatedServerTamper.reason), IntroFailureAttribution.ServerTamper);
+
+  // Only when the pinned hash itself matches a too-short deposit does it return TooShort.
+  const { digest } = await import('../../sdk/v2/crypto.mjs');
+  const shortBytes = new Uint8Array(MIN_INTRO_CIPHERTEXT_BYTES - 1).fill(0xaa);
+  const tooShort = await openAndVerifyIntroContact({
+    ciphertextHex: bytesToHex(shortBytes),
+    keyWrapHex: wrapHex,
+    expectedPackageHash: digest(shortBytes),
     recipientSecretKey: actorB.kem.secretKey,
     senderPkHex: actorA.pkHex,
     deploymentId: DEPLOYMENT,

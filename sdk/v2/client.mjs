@@ -601,6 +601,7 @@ export async function postAnonymousContent(kind, options) {
     objectId = bytesToHex(random(32)),
     targetHash = null,
     usedSlots = [],
+    onBeforeSend = null,
   } = options;
   const normalizedObjectId = bytesToHex(wireHex(objectId, 32));
   const normalizedTargetHash = targetHash === null ? null : bytesToHex(wireHex(targetHash, 32));
@@ -638,6 +639,13 @@ export async function postAnonymousContent(kind, options) {
   if (proof.nullifier !== nullifier || proof.merkleTreeRoot !== String(root)) {
     throw new Error('Unexpected content proof signals');
   }
+  const credential = await routeCredential(options, PowScope.BlobUpload);
+  // Persist the chosen slot AFTER proof generation succeeds and BEFORE transmitting over the wire,
+  // failing closed if persistence fails so a local prover error never burns a slot and an unrecorded
+  // slot is never sent.
+  if (typeof onBeforeSend === 'function') {
+    await onBeforeSend({ objectId: normalizedObjectId, anonSlot: slot });
+  }
   // Never automatically re-prove the same objectId/ciphertext under a second slot on HTTP 409:
   // doing so lets an active Coordinator harvest multiple slot nullifiers for the same member.
   try {
@@ -653,7 +661,7 @@ export async function postAnonymousContent(kind, options) {
         nullifier,
         proof: proof.proof,
       },
-      await routeCredential(options, PowScope.BlobUpload),
+      credential,
     );
     return { objectId: normalizedObjectId, anonSlot: slot };
   } catch (err) {

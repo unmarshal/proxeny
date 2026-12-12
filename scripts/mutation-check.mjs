@@ -2611,6 +2611,14 @@ const MUTANTS = [
     replacement: '    if (false) {}',
     description: 'openAndVerifyReportItem accepts anonymous abuse report submitted through the named route',
   },
+  {
+    id: 'SG28',
+    file: 'sdk/v2/client.mjs',
+    suite: 'tests/v2/signals.mjs',
+    target: '  if (typeof onBeforeSend === \'function\') {\n    await onBeforeSend({ objectId: normalizedObjectId, anonSlot: slot });\n  }',
+    replacement: '  if (false) {}',
+    description: 'postAnonymousContent skips fail-closed onBeforeSend slot persistence hook',
+  },
 ];
 
 function createWorkspace() {
