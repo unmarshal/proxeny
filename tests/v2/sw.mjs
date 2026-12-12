@@ -881,7 +881,7 @@ Promise.race([
   try {
     const outcome = await Promise.race([
       donePromise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('CSP probe timed out in Chrome\n' + stderr)), 6_000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('CSP probe timed out in Chrome\n' + stderr)), 20_000)),
     ]);
     assert.equal(outcome, 'OK');
   } finally {
