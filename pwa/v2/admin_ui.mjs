@@ -509,7 +509,7 @@ export function mountAdminController({
       className: 'mono',
       autocomplete: 'off',
       spellcheck: 'false',
-      placeholder: 'Paste Directory ID or scan Direct-Admit QR',
+      placeholder: 'Directory ID or Direct-Admit QR',
     });
     admitInput.value = draftAdmitInput;
     admitInput.addEventListener('input', () => { draftAdmitInput = admitInput.value; });
@@ -1120,12 +1120,12 @@ export function mountAdminController({
     }, [
       el('option', {
         value: PostingPolicy.HandleRequired,
-        textContent: 'Handle required (@handle shown on posts)',
+        textContent: 'Handle required (shown on posts)',
         selected: draftPostingPolicy === PostingPolicy.HandleRequired,
       }),
       el('option', {
         value: PostingPolicy.AllowAnonymous,
-        textContent: 'Allow anonymous ("No handle" option)',
+        textContent: 'Allow anonymous ("No handle")',
         selected: draftPostingPolicy === PostingPolicy.AllowAnonymous,
       }),
     ]);
@@ -1350,9 +1350,16 @@ export function mountAdminController({
         });
       }
 
+      const compactDirId = dirStr.length > 18
+        ? `${dirStr.slice(0, 8)}…${dirStr.slice(-6)}`
+        : dirStr;
       return el('tr', {}, [
         el('td', { className: 'mono', textContent: String(idx + 1) }),
-        el('td', { className: 'mono wrap', textContent: `${dirStr}${isSelfDir ? ' (you)' : ''}` }),
+        el('td', {
+          className: 'mono',
+          title: dirStr,
+          textContent: `${compactDirId}${isSelfDir ? ' (you)' : ''}`,
+        }),
         el('td', {}, [
           el('span', {
             className: isRevokedNext ? 'badge warn' : 'badge standing',
@@ -1386,7 +1393,7 @@ export function mountAdminController({
     const directoryCard = el('section', { className: 'card wide', id: 'admin-directory-card' }, [
       el('div', { className: 'panel-head' }, [
         el('h3', { textContent: 'Verified Directory' }),
-        el('span', { className: 'badge neutral', textContent: `${directory.length} members` }),
+        el('span', { className: 'badge neutral', textContent: `${directory.length} ${directory.length === 1 ? 'member' : 'members'}` }),
       ]),
       el('div', { className: 'panel-body stack' }, [
         directoryConfirmNode,

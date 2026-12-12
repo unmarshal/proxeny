@@ -970,10 +970,6 @@ export function mountOnboardingController({
                   }),
                 ]),
               ]),
-              el('p', {
-                className: 'hint',
-                textContent: 'Useful if an invitation link opened in Safari instead of your installed Home Screen app.',
-              }),
             ])
             : null,
 
@@ -1931,10 +1927,6 @@ export function mountOnboardingController({
                   }),
                 ]),
               ]),
-              el('p', {
-                className: 'hint',
-                textContent: 'Useful if an invitation link opened in Safari instead of your installed Home Screen app.',
-              }),
             ])
             : null,
         );
@@ -2873,7 +2865,7 @@ export function mountOnboardingController({
           spellcheck: 'false',
           minlength: '3',
           maxlength: '24',
-          placeholder: 'e.g. amber-otter-42',
+          placeholder: 'e.g. cedar-finch',
         });
         handleInput.value = draftHandle;
         const validationHint = el('p', { className: 'hint', id: 'handle-validation-hint' });

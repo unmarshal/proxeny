@@ -1263,7 +1263,7 @@ export function mountMessagesController({
     // Collapsible + New message composer
     if (showNewDm) {
       const peerSelect = el('select', { id: 'new-dm-peer' }, [
-        el('option', { value: '', textContent: activePeers.length ? 'Select a member @handle…' : 'No other active handles in this term yet' }),
+        el('option', { value: '', textContent: activePeers.length ? 'Select a member @handle…' : 'No other active handles this term' }),
         ...activePeers.map(peer => {
           const opt = el('option', { value: peer.pkHex, textContent: `@${peer.handle}` });
           if (peer.pkHex === draftNewPeerPk) opt.selected = true;
@@ -1467,7 +1467,7 @@ export function mountMessagesController({
         el('div', { className: 'chat-empty' }, [
           el('p', {
             className: 'hint',
-            textContent: 'Select a conversation on the left, or click "+ New message" to start a private thread. Inside any thread, you can also exchange real contact details via double-opt-in escrow.',
+            textContent: 'Select a conversation, or click "+ New message" to start a private thread. Inside any thread, you can also exchange real contact details via double-opt-in escrow.',
           }),
         ]),
       ];

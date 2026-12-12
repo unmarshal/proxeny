@@ -564,6 +564,9 @@ async function initialize({ bundledWasmBindings = null } = {}) {
       const selected = canShowTabs && activeMemberTab === key;
       btn.setAttribute('aria-selected', selected ? 'true' : 'false');
       btn.tabIndex = selected ? 0 : -1;
+      if (selected && !btn.hidden) {
+        btn.scrollIntoView?.({ behavior: 'auto', inline: 'nearest', block: 'nearest' });
+      }
     }
     const showingBoard = canShowTabs && activeMemberTab === 'board';
     const showingMessages = canShowTabs && activeMemberTab === 'messages';
