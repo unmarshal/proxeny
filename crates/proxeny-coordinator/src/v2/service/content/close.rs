@@ -59,15 +59,10 @@ pub(in crate::v2::service) fn erase_past_poll_authors(
     db: &Connection,
     live: Option<Epoch>,
 ) -> Result<usize> {
-    let polls = db.execute(
+    Ok(db.execute(
         "UPDATE v2_polls SET persona_pk_hash=NULL WHERE epoch<? AND persona_pk_hash IS NOT NULL",
         [live.map(Epoch::get)],
-    )?;
-    let counts = db.execute(
-        "DELETE FROM v2_claim_writes WHERE epoch<?",
-        [live.map(Epoch::get)],
-    )?;
-    Ok(polls + counts)
+    )?)
 }
 
 fn check_activation(state: &V2ProtocolState, epoch: Epoch, now: u64) -> Result<()> {

@@ -57,6 +57,8 @@ pub(in crate::v2) fn upgrade(db: &Connection) -> Result<SchemaUpgrade> {
 }
 
 fn ensure_additive_columns(db: &Connection) -> Result<()> {
+    // Drop transient per-claim counter table if present so no durable per-persona activity log remains.
+    db.execute("DROP TABLE IF EXISTS v2_claim_writes", [])?;
     if !has_column(db, "v2_intros", "req_key_wrap")? {
         db.execute_batch(
             "ALTER TABLE v2_intros ADD COLUMN req_key_wrap BLOB;
@@ -64,14 +66,15 @@ fn ensure_additive_columns(db: &Connection) -> Result<()> {
         )?;
     }
     if !has_column(db, "v2_board_posts", "submission_route")? {
+        // Leave pre-upgrade rows NULL (unlabeled legacy rows) so existing anonymous content stays readable.
         db.execute(
-            "ALTER TABLE v2_board_posts ADD COLUMN submission_route TEXT NOT NULL DEFAULT 'named' CHECK(submission_route IN ('named', 'anonymous'))",
+            "ALTER TABLE v2_board_posts ADD COLUMN submission_route TEXT CHECK(submission_route IS NULL OR submission_route IN ('named', 'anonymous'))",
             [],
         )?;
     }
     if !has_column(db, "v2_responses", "submission_route")? {
         db.execute(
-            "ALTER TABLE v2_responses ADD COLUMN submission_route TEXT NOT NULL DEFAULT 'named' CHECK(submission_route IN ('named', 'anonymous'))",
+            "ALTER TABLE v2_responses ADD COLUMN submission_route TEXT CHECK(submission_route IS NULL OR submission_route IN ('named', 'anonymous'))",
             [],
         )?;
     }

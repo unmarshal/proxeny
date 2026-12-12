@@ -6,6 +6,7 @@ import { digest } from '../../sdk/v2/crypto.mjs';
 import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { decodeBase64, encodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
+import { SubmissionRoute } from './board.mjs';
 import { IntroRole, verifyIntroContactEvidence } from './intro.mjs';
 import { isModeratedAuthor } from './unread.mjs';
 
@@ -79,6 +80,7 @@ export const ReportRejectReason = Object.freeze({
   BadPayload: 'bad_payload',
   UnknownClaim: 'unknown_claim',
   AuthorModerated: 'author_moderated',
+  AnonymousRouteRequired: 'anonymous_route_required',
   InvalidReporterSig: 'invalid_reporter_sig',
   UnauthorizedMod: 'unauthorized_mod',
   InvalidModSig: 'invalid_mod_sig',
@@ -1008,6 +1010,13 @@ export async function openAndVerifyReportItem({
       || !parsed.targetId
     ) {
       return { ok: false, reason: ReportRejectReason.BadPayload };
+    }
+    if (
+      parsed.reporterAttribution === ReportAttribution.Anonymous
+      && rawItem.submission_route != null
+      && rawItem.submission_route !== SubmissionRoute.Anonymous
+    ) {
+      return { ok: false, reason: ReportRejectReason.AnonymousRouteRequired };
     }
     const claimedTargetAuthorPkHex = typeof parsed.targetAuthorPkHex === 'string' && HEX_32B_RE.test(parsed.targetAuthorPkHex.toLowerCase())
       ? parsed.targetAuthorPkHex.toLowerCase()

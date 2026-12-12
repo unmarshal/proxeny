@@ -43,6 +43,30 @@ export const IntroRejectReason = Object.freeze({
   InvalidSenderSig: 'invalid_sender_sig',
 });
 
+export const IntroFailureAttribution = Object.freeze({
+  MissingLocalPin: 'missing_local_pin',
+  ServerTamper: 'server_tamper',
+  UnverifiedFailure: 'unverified_failure',
+});
+
+/**
+ * Pure classification of a post-release contact-exchange verification failure.
+ * Keeps UI attribution honest:
+ * - MissingLocalPin: local device lacks the pin (second device or restored vault) -> never blame peer or clear.
+ * - HashMismatch: server served ciphertext not matching the signed Accept hash -> server substitution/corruption, never offer peer report.
+ * - Other decrypt/wrap/sig failures: could be a bad deposit by the peer OR server wrap tampering -> disclose ambiguity.
+ */
+export function classifyIntroDecryptFailure(reason) {
+  switch (reason) {
+    case IntroRejectReason.MissingLocalPin:
+      return IntroFailureAttribution.MissingLocalPin;
+    case IntroRejectReason.HashMismatch:
+      return IntroFailureAttribution.ServerTamper;
+    default:
+      return IntroFailureAttribution.UnverifiedFailure;
+  }
+}
+
 export const IntroPhase = Object.freeze({
   Idle: 'idle',
   WaitingPeerDeposit: 'waiting_peer_deposit',

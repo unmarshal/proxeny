@@ -4,11 +4,13 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import {
+  classifyIntroDecryptFailure,
   deriveIntroHid,
   deriveIntroView,
   generateIntroDepositKey,
   INTRO_KEY_WRAP_BYTES,
   IntroAction,
+  IntroFailureAttribution,
   IntroPhase,
   IntroRejectReason,
   IntroRole,
@@ -275,6 +277,20 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   });
   assert.equal(tooShort.ok, false);
   assert.equal(tooShort.reason, IntroRejectReason.TooShort);
+
+  // Pure failure-attribution classification must distinguish local-pin absence and server tampering
+  // from ambiguous decrypt/wrap/sig failures so UI never blames the peer for HashMismatch.
+  assert.equal(classifyIntroDecryptFailure(IntroRejectReason.MissingLocalPin), IntroFailureAttribution.MissingLocalPin);
+  assert.equal(classifyIntroDecryptFailure(IntroRejectReason.HashMismatch), IntroFailureAttribution.ServerTamper);
+  for (const ambiguous of [
+    IntroRejectReason.DecryptFailed,
+    IntroRejectReason.InvalidKeyWrap,
+    IntroRejectReason.TooShort,
+    IntroRejectReason.InvalidSenderSig,
+    IntroRejectReason.BadPayload,
+  ]) {
+    assert.equal(classifyIntroDecryptFailure(ambiguous), IntroFailureAttribution.UnverifiedFailure);
+  }
 
   // Action & List signing payloads match canonical Rust v3 format (binding package hashes to prevent replay)
   const acceptVal = introActionSigningValue({

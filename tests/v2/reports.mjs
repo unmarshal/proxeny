@@ -496,8 +496,23 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
     note: 'Fabricated post report',
     reporterAttribution: ReportAttribution.Anonymous,
   });
+  // Anonymous report explicitly tagged submission_route='named' MUST fail closed with AnonymousRouteRequired,
+  // while submission_route='anonymous' and legacy unlabeled null rows are accepted.
+  const wrongRouteReport = await openAndVerifyReportItem({
+    rawItem: { object_id: fakeTargetId, target_hash: targetHash, created_at: 130, ciphertext: bytesToHex(fakeTargetCt), submission_route: 'named' },
+    boardKey: BOARD_KEY,
+    stewardKeys: adminKeys,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    verifiedTargets,
+  });
+  assert.equal(wrongRouteReport.ok, false);
+  assert.equal(wrongRouteReport.reason, ReportRejectReason.AnonymousRouteRequired);
+
   const openedFakeTarget = await openAndVerifyReportItem({
-    rawItem: { object_id: fakeTargetId, target_hash: targetHash, created_at: 130, ciphertext: bytesToHex(fakeTargetCt) },
+    rawItem: { object_id: fakeTargetId, target_hash: targetHash, created_at: 130, ciphertext: bytesToHex(fakeTargetCt), submission_route: 'anonymous' },
     boardKey: BOARD_KEY,
     stewardKeys: adminKeys,
     deploymentId: DEPLOYMENT,

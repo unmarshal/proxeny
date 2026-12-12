@@ -56,7 +56,7 @@ fn entry(
     row: &rusqlite::Row<'_>,
     hidden: &HashSet<Sha256Digest>,
     ciphertext: &str,
-    submission_route: &str,
+    submission_route: Option<&str>,
 ) -> Result<Value> {
     let id = Sha256Digest::from_hex(&row.get::<_, String>(0)?)?;
     Ok(json!({
@@ -118,8 +118,8 @@ pub(in crate::v2::service) fn item_lengths(
 ) -> Result<Vec<usize>> {
     let hidden = std::cell::LazyCell::new(|| hidden_objects(state, epoch, kind));
     read_rows(db, epoch, kind, "length(ciphertext)", None, |row| {
-        let route = row.get::<_, String>(4)?;
-        let fields = entry(row, &hidden, "", &route)?;
+        let route = row.get::<_, Option<String>>(4)?;
+        let fields = entry(row, &hidden, "", route.as_deref())?;
         Ok(canonical_json_bytes(&fields)?.len() + 2 * row.get::<_, usize>(3)?)
     })
 }
@@ -133,12 +133,12 @@ pub(in crate::v2::service) fn entries_range(
 ) -> Result<Vec<Value>> {
     let hidden = std::cell::LazyCell::new(|| hidden_objects(state, epoch, kind));
     read_rows(db, epoch, kind, "ciphertext", Some(range), |row| {
-        let route = row.get::<_, String>(4)?;
+        let route = row.get::<_, Option<String>>(4)?;
         entry(
             row,
             &hidden,
             &hex::encode(row.get::<_, Vec<u8>>(3)?),
-            &route,
+            route.as_deref(),
         )
     })
 }

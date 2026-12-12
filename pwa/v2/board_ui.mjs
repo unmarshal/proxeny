@@ -1,4 +1,5 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { pickRandomAnonContentSlot } from '../../sdk/v2/client.mjs';
 import { deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import {
@@ -333,23 +334,24 @@ export function mountBoardController({
     });
     if (isAnonymousWrite) {
       // Anonymous posts/edits/deletes authenticate strictly via Semaphore membership (zero claim_seq on the wire).
+      // Burn the chosen slot locally BEFORE sending so even a 500 or dropped response never re-draws it.
       const slotBucket = `${String(ep)}:${kind}`;
       const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
+      const anonSlot = pickRandomAnonContentSlot(usedSlots);
+      await ctx.recordAnonUsedSlot?.(ep, kind, anonSlot);
       try {
-        const res = await ctx.session.postAnonymousContent(kind, {
+        await ctx.session.postAnonymousContent(kind, {
           epoch: ep,
           entropy,
           ciphertext,
           objectId,
           targetHash,
-          usedSlots,
+          anonSlot,
           credential: makeReadToken(ctx),
         });
-        await ctx.recordAnonUsedSlot?.(ep, kind, res.anonSlot);
       } catch (err) {
-        if (err?.status === 409 && Number.isSafeInteger(err.anonSlot)) {
-          await ctx.recordAnonUsedSlot?.(ep, kind, err.anonSlot);
-          throw new Error('That anonymous slot was already used (for example on another device). Please submit again to use a fresh slot and message ID.');
+        if (err?.status === 409) {
+          throw new Error('That anonymous slot was already used (for example on another device). You can submit again to try a different slot and fresh message ID.');
         }
         throw err;
       }

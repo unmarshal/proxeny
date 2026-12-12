@@ -68,11 +68,6 @@ impl SubmissionRoute {
 /// anonymous reports share `response`) without requiring `claim_seq` or `persona_sig`.
 pub const MAX_ANON_CONTENT_SLOTS: u16 = 64;
 
-/// Per-persona, per-epoch, per-kind write cap on the named route for non-poll content kinds,
-/// keeping any single member well below the 64-page (32 MiB) bulk read cap while allowing
-/// active named participation (polls still use the tighter `MAX_POLLS_PER_PERSONA_PER_EPOCH`).
-pub const MAX_NAMED_CONTENT_WRITES_PER_CLAIM: u64 = 600;
-
 pub struct AnonymousContentSubmission<'a> {
     pub epoch: Epoch,
     pub object_id: Sha256Digest,

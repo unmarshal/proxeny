@@ -4,9 +4,11 @@ import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import {
+  classifyIntroDecryptFailure,
   deriveIntroHid,
   deriveIntroView,
   IntroAction,
+  IntroFailureAttribution,
   IntroPhase,
   IntroRejectReason,
   MAX_INTRO_CONTACT_LEN,
@@ -971,7 +973,7 @@ export function mountMessagesController({
             },
           }));
         }
-      } else if (decryptErr && decryptErr.reason === IntroRejectReason.MissingLocalPin) {
+      } else if (decryptErr && classifyIntroDecryptFailure(decryptErr.reason) === IntroFailureAttribution.MissingLocalPin) {
         // Missing local pin happens on a second device or restored vault — never blame the peer,
         // never offer an abuse report, and never Ack/erase the package needed by the original device.
         bodyNodes.push(
@@ -982,8 +984,8 @@ export function mountMessagesController({
             textContent: `This contact exchange with ${peerLabel} was confirmed on another device or before a vault restore, so this browser does not hold the local verification pin. Open Messages on the device where you confirmed release to view and save the contact.`,
           }),
         );
-      } else if (decryptErr && decryptErr.reason === IntroRejectReason.PackageHashMismatch) {
-        // PackageHashMismatch means the Coordinator returned ciphertext that does not match the
+      } else if (decryptErr && classifyIntroDecryptFailure(decryptErr.reason) === IntroFailureAttribution.ServerTamper) {
+        // HashMismatch means the Coordinator returned ciphertext that does not match the
         // commitment hash both members signed at Accept — this indicates Coordinator substitution
         // or corruption, NOT fraud by the peer. Never offer a peer abuse report here.
         bodyNodes.push(
@@ -1039,7 +1041,7 @@ export function mountMessagesController({
             id: 'intro-decrypt-error',
             className: 'notice error',
             role: 'alert',
-            textContent: `${peerLabel} deposited an unreadable or invalid contact packet (${decryptErr.reason}). You can report this member to moderators below.`,
+            textContent: `Contact verification with ${peerLabel} failed (${decryptErr.reason}). Either ${peerLabel} deposited an invalid packet or the server altered the release data. You can report this incident to moderators or clear the slot below.`,
           }),
           el('div', { className: 'actions' }, [
             el('button', {

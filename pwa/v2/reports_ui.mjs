@@ -1,4 +1,5 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { pickRandomAnonContentSlot } from '../../sdk/v2/client.mjs';
 import {
   deriveAdminKemKeypair,
   deriveEpochKemKeypair,
@@ -140,23 +141,24 @@ export async function submitAbuseReport({
   });
   if (anonymous) {
     // Anonymous abuse reports authenticate strictly via Semaphore membership (zero claim_seq on the wire).
+    // Burn the chosen slot locally BEFORE sending so even a 500 or dropped response never re-draws it.
     const slotBucket = `${String(ep)}:responses`;
     const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
+    const anonSlot = pickRandomAnonContentSlot(usedSlots);
+    await ctx.recordAnonUsedSlot?.(ep, 'responses', anonSlot);
     try {
-      const res = await ctx.session.postAnonymousContent('responses', {
+      await ctx.session.postAnonymousContent('responses', {
         epoch: ep,
         entropy: hexToBytes(ctx.vaultRecord.entropyHex),
         ciphertext,
         objectId,
         targetHash,
-        usedSlots,
+        anonSlot,
         credential: makeReadToken(ctx),
       });
-      await ctx.recordAnonUsedSlot?.(ep, 'responses', res.anonSlot);
     } catch (err) {
-      if (err?.status === 409 && Number.isSafeInteger(err.anonSlot)) {
-        await ctx.recordAnonUsedSlot?.(ep, 'responses', err.anonSlot);
-        throw new Error('That anonymous slot was already used (for example on another device). Please submit again to use a fresh slot.');
+      if (err?.status === 409) {
+        throw new Error('That anonymous slot was already used (for example on another device). You can submit again to try a different slot.');
       }
       throw err;
     }
@@ -379,6 +381,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
       };
 
       const initialItems = [];
+      let anyTruncated = false;
       const contentEpochs = new Set();
       for (const repEp of reportEpochs) {
         const repBoardKey = keyBytesForEpoch(repEp);
@@ -388,6 +391,7 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
           token: deriveReadToken(repBoardKey, ctx.config.deploymentId, repEp),
         };
         const rawItems = await ctx.session.readAllContent({ epoch: repEp, kind: 'responses', credential: repCred }).catch(() => []);
+        if (rawItems?.truncated) anyTruncated = true;
         const stewardKeys = [];
         if (adminKem && ctx.admin.index >= 0) {
           stewardKeys.push({ id: `admin:${ctx.admin.index}`, secretKey: adminKem.secretKey });
@@ -452,6 +456,9 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
           ctx.session.readAllContent({ epoch: targetEp, kind: 'comments', credential: epCred }).catch(() => []),
           ctx.session.readAllContent({ epoch: targetEp, kind: 'polls', credential: epCred }).catch(() => []),
         ]);
+        if (rawBoard?.truncated || rawComments?.truncated || rawPolls?.truncated) {
+          anyTruncated = true;
+        }
         const hiddenObjects = buildHiddenObjectsSet(ctx.protocolState);
         const openedBoard = [];
         const openedJobs = [];
@@ -562,6 +569,9 @@ export function createReportsQueueController({ getContext, onChange = () => {}, 
         } catch { /* Skip malformed target resolution. */ }
       }
       verifiedItems = openedList;
+      if (anyTruncated) {
+        statusMessage = 'Some report or target pages exceeded the 64-page client fetch limit for this term; newer items past page 64 are not shown.';
+      }
       loadedKey = cacheKey;
     } catch (err) {
       errorMessage = err?.message || String(err);

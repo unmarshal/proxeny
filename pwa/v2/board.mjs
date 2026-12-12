@@ -484,7 +484,10 @@ export async function openAndVerifyBoardItem({
     if (postingPolicy === PostingPolicy.HandleRequired) {
       return { ok: false, reason: BoardRejectReason.AnonymousDisallowed };
     }
-    if (rawItem.submission_route !== SubmissionRoute.Anonymous) {
+    // Coordinator-asserted route guard: reject anon_ephemeral rows tagged with a non-anonymous
+    // route (blocks a malicious member under an honest Coordinator from bypassing the /anonymous
+    // slot budget via the named route, while keeping unlabeled pre-upgrade NULL rows readable).
+    if (rawItem.submission_route != null && rawItem.submission_route !== SubmissionRoute.Anonymous) {
       return { ok: false, reason: BoardRejectReason.AnonymousRouteRequired };
     }
     const anonEditPkHex = typeof envelope.anonEditPk === 'string' ? envelope.anonEditPk.toLowerCase() : '';

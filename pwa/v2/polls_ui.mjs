@@ -129,9 +129,11 @@ export function mountPollsController({
 
       const sealedMap = ctx.protocolState?.sealedPolls instanceof Map ? ctx.protocolState.sealedPolls : new Map();
       const hiddenObjects = buildHiddenObjectsSet(ctx.protocolState);
+      let anyTruncated = false;
       const verified = [];
       for (const [ep, boardKey] of epochKeyPairs) {
         const rawPolls = await ctx.session.readAllContent({ epoch: ep, kind: 'polls', credential }).catch(() => []);
+        if (rawPolls?.truncated) anyTruncated = true;
         for (const rawItem of rawPolls) {
           const opened = await openAndVerifyPollItem({
             rawItem,
@@ -166,6 +168,9 @@ export function mountPollsController({
         }
       }
       polls = verified.sort((a, b) => (b.createdAt - a.createdAt) || b.pollId.localeCompare(a.pollId));
+      if (anyTruncated) {
+        statusMessage = 'Poll pages exceeded the 64-page client fetch limit for this term; newer polls past page 64 are not shown.';
+      }
       loadedKey = cacheKey;
     } catch (err) {
       errorMessage = err?.message || String(err);

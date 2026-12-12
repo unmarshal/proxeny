@@ -1,4 +1,5 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { pickRandomAnonContentSlot } from '../../sdk/v2/client.mjs';
 import { deriveEpochKemKeypair, deriveReadToken } from '../../sdk/v2/crypto.mjs';
 import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
@@ -351,23 +352,24 @@ export function mountJobsController({
       ...sealArgs,
     });
     if (isAnonymousWrite) {
+      // Burn the chosen slot locally BEFORE sending so even a 500 or dropped response never re-draws it.
       const slotBucket = `${String(ep)}:${BoardContentKind.Board}`;
       const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
+      const anonSlot = pickRandomAnonContentSlot(usedSlots);
+      await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Board, anonSlot);
       try {
-        const res = await ctx.session.postAnonymousContent(BoardContentKind.Board, {
+        await ctx.session.postAnonymousContent(BoardContentKind.Board, {
           epoch: ep,
           entropy,
           ciphertext,
           objectId,
           targetHash: null,
-          usedSlots,
+          anonSlot,
           credential: makeReadToken(ctx),
         });
-        await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Board, res.anonSlot);
       } catch (err) {
-        if (err?.status === 409 && Number.isSafeInteger(err.anonSlot)) {
-          await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Board, err.anonSlot);
-          throw new Error('That anonymous slot was already used (for example on another device). Please submit again to use a fresh slot and listing ID.');
+        if (err?.status === 409) {
+          throw new Error('That anonymous slot was already used (for example on another device). You can submit again to try a different slot and fresh listing ID.');
         }
         throw err;
       }
@@ -429,23 +431,24 @@ export function mountJobsController({
         }),
     });
     if (isAnonSender) {
+      // Burn the chosen slot locally BEFORE sending so even a 500 or dropped response never re-draws it.
       const slotBucket = `${String(ep)}:${BoardContentKind.Responses}`;
       const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
+      const anonSlot = pickRandomAnonContentSlot(usedSlots);
+      await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Responses, anonSlot);
       try {
-        const res = await ctx.session.postAnonymousContent(BoardContentKind.Responses, {
+        await ctx.session.postAnonymousContent(BoardContentKind.Responses, {
           epoch: ep,
           entropy,
           ciphertext,
           objectId,
           targetHash: listing.objectId,
-          usedSlots,
+          anonSlot,
           credential: makeReadToken(ctx),
         });
-        await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Responses, res.anonSlot);
       } catch (err) {
-        if (err?.status === 409 && Number.isSafeInteger(err.anonSlot)) {
-          await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Responses, err.anonSlot);
-          throw new Error('That anonymous slot was already used (for example on another device). Please submit again to use a fresh slot and reply ID.');
+        if (err?.status === 409) {
+          throw new Error('That anonymous slot was already used (for example on another device). You can submit again to try a different slot and fresh reply ID.');
         }
         throw err;
       }

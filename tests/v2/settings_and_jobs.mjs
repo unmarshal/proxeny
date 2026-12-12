@@ -946,11 +946,11 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
   assert.equal(post1RawText.includes(alice.pkHex), false, 'Anonymous post ciphertext must NOT contain primary persona_pk');
   assert.equal(post1RawText.includes('alice'), false, 'Anonymous post ciphertext must NOT contain @handle');
 
-  // 3. Open & verify anonymous post + route guard + forged anonSig rejection
-  // Submitting an anon_ephemeral post on the named route (or missing route) MUST fail closed!
-  for (const badRoute of [SubmissionRoute.Named, undefined]) {
+  // 3. Open & verify anonymous post + route guard + legacy NULL compatibility + forged anonSig rejection
+  // Submitting an anon_ephemeral post on the named route (or unknown non-anonymous route) MUST fail closed!
+  for (const badRoute of [SubmissionRoute.Named, 'other']) {
     const wrongRoutePost = await openAndVerifyBoardItem({
-      rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(post1Ct), ...(badRoute ? { submission_route: badRoute } : {}) },
+      rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(post1Ct), submission_route: badRoute },
       kind: BoardContentKind.Board,
       boardKey: BOARD_KEY,
       deploymentId: DEPLOYMENT,
@@ -962,6 +962,18 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     assert.equal(wrongRoutePost.ok, false);
     assert.equal(wrongRoutePost.reason, BoardRejectReason.AnonymousRouteRequired);
   }
+  // Unlabeled pre-upgrade legacy rows (submission_route: null / omitted) MUST remain readable.
+  const legacyNullRoutePost = await openAndVerifyBoardItem({
+    rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(post1Ct), submission_route: null },
+    kind: BoardContentKind.Board,
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
+  });
+  assert.equal(legacyNullRoutePost.ok, true);
 
   const openedPost1 = await openAndVerifyBoardItem({
     rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(post1Ct), submission_route: SubmissionRoute.Anonymous },

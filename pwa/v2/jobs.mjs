@@ -566,7 +566,9 @@ export async function openAndVerifyJobListing({
     if (postingPolicy === PostingPolicy.HandleRequired) {
       return { ok: false, reason: JobsRejectReason.AnonymousDisallowed };
     }
-    if (rawItem.submission_route !== SubmissionRoute.Anonymous) {
+    // Coordinator-asserted route guard: reject anon_ephemeral rows tagged with a non-anonymous
+    // route while keeping unlabeled pre-upgrade NULL rows readable.
+    if (rawItem.submission_route != null && rawItem.submission_route !== SubmissionRoute.Anonymous) {
       return { ok: false, reason: JobsRejectReason.AnonymousRouteRequired };
     }
     const anonEditPkHex = typeof envelope.anonEditPk === 'string' ? envelope.anonEditPk.toLowerCase() : '';
@@ -1100,7 +1102,9 @@ export async function openAndVerifyJobReply({
     if (postingPolicy === PostingPolicy.HandleRequired) {
       return { ok: false, reason: JobsRejectReason.AnonymousDisallowed };
     }
-    if (rawItem.submission_route !== SubmissionRoute.Anonymous) {
+    // Coordinator-asserted route guard: reject anon_ephemeral rows tagged with a non-anonymous
+    // route while keeping unlabeled pre-upgrade NULL rows readable.
+    if (rawItem.submission_route != null && rawItem.submission_route !== SubmissionRoute.Anonymous) {
       return { ok: false, reason: JobsRejectReason.AnonymousRouteRequired };
     }
     const anonSenderPkHex = typeof envelope.anonSenderPk === 'string' ? envelope.anonSenderPk.toLowerCase() : '';
