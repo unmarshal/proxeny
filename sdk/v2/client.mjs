@@ -601,7 +601,6 @@ export async function postAnonymousContent(kind, options) {
     objectId = bytesToHex(random(32)),
     targetHash = null,
     usedSlots = [],
-    maxSlotRetries = 6,
   } = options;
   const normalizedObjectId = bytesToHex(wireHex(objectId, 32));
   const normalizedTargetHash = targetHash === null ? null : bytesToHex(wireHex(targetHash, 32));
@@ -616,57 +615,53 @@ export async function postAnonymousContent(kind, options) {
   const root = state.epochRecord(epoch).sealRoots.at(-1);
   if (root === undefined) throw new Error('Missing enrollment seal');
   const scalar = c.deriveEpochSecretScalar(c.deploymentHash(d), c.deriveRootSecretS(entropy, d), epoch);
-  const fixedSlot = options.anonSlot !== undefined;
-  const tried = new Set(Array.from(usedSlots, slot => Number(unsigned(slot, BigInt(MAX_ANON_CONTENT_SLOTS - 1)))));
-  const attempts = fixedSlot ? 1 : Math.max(1, Number(maxSlotRetries));
-
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const slot = fixedSlot
-      ? Number(unsigned(options.anonSlot, BigInt(MAX_ANON_CONTENT_SLOTS - 1)))
-      : pickRandomAnonContentSlot(tried);
-    const slotStr = String(slot);
-    const scope = signal(['proxeny-anon-content-slot-v2', d, String(epoch), tag, slotStr]);
-    const scopeField = bytesToNumberBE(keccak_256(numberToBytesBE(BigInt(scope), 32))) >> 8n;
-    const nullifier = String(poseidon2([scopeField, scalar]));
-    const statement = [
-      'proxeny-anon-content-v2',
-      d,
-      String(epoch),
-      tag,
-      normalizedObjectId,
-      normalizedTargetHash,
-      c.digest(ciphertext),
-      slotStr,
-      String(root),
-      nullifier,
-    ];
-    const proof = await proveSemaphoreMember({ ...proofContext(options), message: signal(statement), scope });
-    if (proof.nullifier !== nullifier || proof.merkleTreeRoot !== String(root)) {
-      throw new Error('Unexpected content proof signals');
-    }
-    try {
-      await transport.postAnonymousContent(
-        kind,
-        {
-          epoch: String(epoch),
-          object_id: normalizedObjectId,
-          target_hash: normalizedTargetHash,
-          ciphertext: bytesToHex(ciphertext),
-          anon_slot: slotStr,
-          merkle_root: String(root),
-          nullifier,
-          proof: proof.proof,
-        },
-        await routeCredential(options, PowScope.BlobUpload),
-      );
-      return { objectId: normalizedObjectId, anonSlot: slot };
-    } catch (err) {
-      const isConflict = err?.status === 409 && !fixedSlot && attempt + 1 < attempts;
-      if (!isConflict) throw err;
-      tried.add(slot);
-    }
+  const slot = options.anonSlot !== undefined
+    ? Number(unsigned(options.anonSlot, BigInt(MAX_ANON_CONTENT_SLOTS - 1)))
+    : pickRandomAnonContentSlot(usedSlots);
+  const slotStr = String(slot);
+  const scope = signal(['proxeny-anon-content-slot-v2', d, String(epoch), tag, slotStr]);
+  const scopeField = bytesToNumberBE(keccak_256(numberToBytesBE(BigInt(scope), 32))) >> 8n;
+  const nullifier = String(poseidon2([scopeField, scalar]));
+  const statement = [
+    'proxeny-anon-content-v2',
+    d,
+    String(epoch),
+    tag,
+    normalizedObjectId,
+    normalizedTargetHash,
+    c.digest(ciphertext),
+    slotStr,
+    String(root),
+    nullifier,
+  ];
+  const proof = await proveSemaphoreMember({ ...proofContext(options), message: signal(statement), scope });
+  if (proof.nullifier !== nullifier || proof.merkleTreeRoot !== String(root)) {
+    throw new Error('Unexpected content proof signals');
   }
-  throw new Error('Anonymous write limit reached for this term');
+  // Never automatically re-prove the same objectId/ciphertext under a second slot on HTTP 409:
+  // doing so lets an active Coordinator harvest multiple slot nullifiers for the same member.
+  try {
+    await transport.postAnonymousContent(
+      kind,
+      {
+        epoch: String(epoch),
+        object_id: normalizedObjectId,
+        target_hash: normalizedTargetHash,
+        ciphertext: bytesToHex(ciphertext),
+        anon_slot: slotStr,
+        merkle_root: String(root),
+        nullifier,
+        proof: proof.proof,
+      },
+      await routeCredential(options, PowScope.BlobUpload),
+    );
+    return { objectId: normalizedObjectId, anonSlot: slot };
+  } catch (err) {
+    if (err && typeof err === 'object') {
+      err.anonSlot = slot;
+    }
+    throw err;
+  }
 }
 
 export async function votePoll(options) {

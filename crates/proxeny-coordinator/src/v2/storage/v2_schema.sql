@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS v2_migration_wraps (
 CREATE TABLE IF NOT EXISTS v2_board_posts (
     epoch INTEGER NOT NULL, object_id TEXT NOT NULL, target_hash TEXT,
     ciphertext BLOB NOT NULL, created_at INTEGER NOT NULL CHECK(created_at % 60 = 0),
+    submission_route TEXT NOT NULL DEFAULT 'named' CHECK(submission_route IN ('named', 'anonymous')),
     PRIMARY KEY(epoch,object_id)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS v2_board_comments (
@@ -66,6 +67,7 @@ CREATE TABLE IF NOT EXISTS v2_board_comments (
 CREATE TABLE IF NOT EXISTS v2_responses (
     epoch INTEGER NOT NULL, object_id TEXT NOT NULL, target_hash TEXT,
     ciphertext BLOB NOT NULL, created_at INTEGER NOT NULL CHECK(created_at % 60 = 0),
+    submission_route TEXT NOT NULL DEFAULT 'named' CHECK(submission_route IN ('named', 'anonymous')),
     PRIMARY KEY(epoch,object_id)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS v2_mailbox (
@@ -90,6 +92,13 @@ CREATE TABLE IF NOT EXISTS v2_poll_votes (
 CREATE TABLE IF NOT EXISTS v2_content_nullifiers (
     epoch INTEGER NOT NULL, scope TEXT NOT NULL, nullifier TEXT NOT NULL, created_at INTEGER NOT NULL CHECK(created_at % 60 = 0),
     PRIMARY KEY(epoch,scope,nullifier)
+) STRICT;
+CREATE TABLE IF NOT EXISTS v2_claim_writes (
+    epoch INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    claim_seq INTEGER NOT NULL,
+    write_count INTEGER NOT NULL CHECK(write_count >= 0),
+    PRIMARY KEY(epoch, kind, claim_seq)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS v2_intros (
     epoch INTEGER NOT NULL,

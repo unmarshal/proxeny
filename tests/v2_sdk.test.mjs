@@ -258,13 +258,14 @@ async function exercise(baseUrl, verifyingKeys) {
   const byId = new Map(page.items.map(item => [item.object_id, item]));
   const post = byId.get(objectId);
   const anonPost = byId.get(anonBoardId);
-  assert.deepEqual(post, { object_id: objectId, ciphertext: bytesToHex(ciphertext), target_hash: null, visibility: 'visible', created_at: post.created_at });
-  assert.deepEqual(anonPost, { object_id: anonBoardId, ciphertext: bytesToHex(anonBoardCt), target_hash: null, visibility: 'visible', created_at: anonPost.created_at });
+  assert.deepEqual(post, { object_id: objectId, ciphertext: bytesToHex(ciphertext), target_hash: null, visibility: 'visible', submission_route: 'named', created_at: post.created_at });
+  assert.deepEqual(anonPost, { object_id: anonBoardId, ciphertext: bytesToHex(anonBoardCt), target_hash: null, visibility: 'visible', submission_route: 'anonymous', created_at: anonPost.created_at });
   assert.ok(Number.isInteger(post.created_at));
   const respPage = await sdk.readContentPage({ transport: recipient.transport, state: member.state, epoch: 1, kind: 'responses', credential: firstToken });
   assert.equal(respPage.items.length, 1);
   assert.equal(respPage.items[0].object_id, anonRespId);
   assert.equal(respPage.items[0].target_hash, anonBoardId);
+  assert.equal(respPage.items[0].submission_route, 'anonymous');
   assert.equal(respPage.items[0].ciphertext, bytesToHex(anonRespCt));
   assert.ok(recipient.paths.has('/v2/content/board/anonymous'));
   assert.ok(recipient.paths.has('/v2/content/responses/anonymous'));

@@ -72,5 +72,5 @@ mod write;
 use proof::{membership, verify_anonymous_content, verify_content};
 pub use submission::{
     AnonymousContentSubmission, ContentSubmission, MAX_ANON_CONTENT_SLOTS,
-    MAX_POLLS_PER_PERSONA_PER_EPOCH,
+    MAX_NAMED_CONTENT_WRITES_PER_CLAIM, MAX_POLLS_PER_PERSONA_PER_EPOCH, SubmissionRoute,
 };

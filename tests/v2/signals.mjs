@@ -117,28 +117,41 @@ test('postAnonymousContent enforces kind, target, privacy, and proof signal guar
       /out of range|Expected|RangeError/u,
     );
 
-    // Auto-selected slot retries with a fresh slot on 409 conflict.
-    const seenSlots = [];
+    // Exhausting all 64 slots via usedSlots MUST throw the exact budget message before proving.
+    const allSlots = Array.from({ length: 64 }, (_, i) => i);
+    await assert.rejects(
+      postAnonymousContent('board', { state, epoch: e, entropy, usedSlots: allSlots, ciphertext: Uint8Array.of(1), transport: {} }),
+      { message: 'Anonymous write limit reached for this term' },
+    );
+
+    // HTTP 409 MUST fail closed after a single attempt (never re-prove the same objectId under a second slot)
+    // and attach err.anonSlot so callers can persist the burned slot without linking writes.
+    const usedExceptOne = Array.from({ length: 63 }, (_, i) => i); // Only slot 63 is free.
     let attemptCount = 0;
-    const retried = await postAnonymousContent('board', {
-      state,
-      epoch: e,
-      entropy,
-      ciphertext: Uint8Array.of(5, 4, 3),
-      credential: {},
-      transport: {
-        postAnonymousContent(_kind, body) {
-          seenSlots.push(body.anon_slot);
-          attemptCount += 1;
-          if (attemptCount === 1) {
+    let conflictErr = null;
+    try {
+      await postAnonymousContent('board', {
+        state,
+        epoch: e,
+        entropy,
+        usedSlots: usedExceptOne,
+        ciphertext: Uint8Array.of(5, 4, 3),
+        credential: {},
+        transport: {
+          postAnonymousContent(_kind, body) {
+            attemptCount += 1;
+            assert.equal(body.anon_slot, '63');
             throw Object.assign(new Error('Conflict'), { status: 409 });
-          }
+          },
         },
-      },
-    });
-    assert.equal(attemptCount, 2);
-    assert.notEqual(seenSlots[0], seenSlots[1]);
-    assert.equal(String(retried.anonSlot), seenSlots[1]);
+      });
+      assert.fail('Expected 409 conflict to propagate without automatic retry');
+    } catch (err) {
+      conflictErr = err;
+    }
+    assert.equal(attemptCount, 1, 'postAnonymousContent must NEVER automatically retry a 409 under another slot');
+    assert.equal(conflictErr.status, 409);
+    assert.equal(conflictErr.anonSlot, 63);
   } finally {
     await v.terminateProver();
   }

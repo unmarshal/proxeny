@@ -140,14 +140,26 @@ export async function submitAbuseReport({
   });
   if (anonymous) {
     // Anonymous abuse reports authenticate strictly via Semaphore membership (zero claim_seq on the wire).
-    await ctx.session.postAnonymousContent('responses', {
-      epoch: ep,
-      entropy: hexToBytes(ctx.vaultRecord.entropyHex),
-      ciphertext,
-      objectId,
-      targetHash,
-      credential: makeReadToken(ctx),
-    });
+    const slotBucket = `${String(ep)}:responses`;
+    const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
+    try {
+      const res = await ctx.session.postAnonymousContent('responses', {
+        epoch: ep,
+        entropy: hexToBytes(ctx.vaultRecord.entropyHex),
+        ciphertext,
+        objectId,
+        targetHash,
+        usedSlots,
+        credential: makeReadToken(ctx),
+      });
+      await ctx.recordAnonUsedSlot?.(ep, 'responses', res.anonSlot);
+    } catch (err) {
+      if (err?.status === 409 && Number.isSafeInteger(err.anonSlot)) {
+        await ctx.recordAnonUsedSlot?.(ep, 'responses', err.anonSlot);
+        throw new Error('That anonymous slot was already used (for example on another device). Please submit again to use a fresh slot.');
+      }
+      throw err;
+    }
   } else {
     await ctx.session.postContent('responses', {
       epoch: ep,

@@ -3127,6 +3127,23 @@ export function mountOnboardingController({
         actor: deriveModeratorSigningKeypairs(lastView.identity.personaSeed0, config.deploymentId),
       }
       : { ...modStatus, actor: null };
+    async function recordAnonUsedSlot(epoch, kind, slot) {
+      const current = activeVault?.getCached?.();
+      if (!current) return;
+      if (kind !== 'board' && kind !== 'responses') return;
+      const slotNum = Number(slot);
+      if (!Number.isSafeInteger(slotNum) || slotNum < 0 || slotNum >= 64) return;
+      const bucketKey = `${String(BigInt(epoch))}:${kind}`;
+      const existing = current.anonUsedSlots?.[bucketKey] ?? [];
+      if (existing.includes(slotNum)) return;
+      const nextSlots = [...existing, slotNum].sort((a, b) => a - b);
+      const nextMap = {
+        ...(current.anonUsedSlots ?? {}),
+        [bucketKey]: nextSlots,
+      };
+      await activeVault.save({ ...current, anonUsedSlots: nextMap }).catch(() => {});
+    }
+
     return {
       runtime,
       session: runtime?.session ?? null,
@@ -3141,6 +3158,7 @@ export function mountOnboardingController({
       boardKeyHex: lastView?.boardKeyHex ?? null,
       identity: lastView?.identity ?? null,
       standing: lastView?.standing ?? null,
+      recordAnonUsedSlot,
     };
   }
 

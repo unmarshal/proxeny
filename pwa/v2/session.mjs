@@ -1708,10 +1708,12 @@ export async function bootV2Session({
       return withStateLease(liveState => readContentPage({ transport, state: liveState, ...options }));
     },
 
-    async readAllContent({ epoch, kind, credential, maxPages = 64 }) {
+    async readAllContent({ epoch, kind, credential, maxPages = 64, onTruncated = null }) {
       requireReady();
       const allItems = [];
       let page = 0;
+      let truncated = false;
+      let lastTotalPages = 1;
       while (page < maxPages) {
         const res = await withStateLease(liveState => readContentPage({
           transport,
@@ -1723,8 +1725,17 @@ export async function bootV2Session({
         }));
         allItems.push(...(res.items ?? []));
         const totalPages = Number(res.total_pages ?? 1);
+        lastTotalPages = Number.isFinite(totalPages) ? totalPages : 1;
         if (!Number.isFinite(totalPages) || page + 1 >= totalPages) break;
         page += 1;
+        if (page === maxPages) {
+          truncated = true;
+        }
+      }
+      allItems.truncated = truncated;
+      allItems.totalPages = lastTotalPages;
+      if (truncated && typeof onTruncated === 'function') {
+        onTruncated({ epoch, kind, loadedPages: maxPages, totalPages: lastTotalPages });
       }
       return allItems;
     },

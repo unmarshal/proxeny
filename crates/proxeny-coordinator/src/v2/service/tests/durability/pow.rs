@@ -126,7 +126,7 @@ fn bulk_page_cache_bounds_memory_and_packs_single_pages_across_epochs() {
             let id = digest(&[idx]).unwrap().to_hex();
             rt.db
                 .execute(
-                    "INSERT INTO v2_board_posts VALUES(1,?,NULL,?,120)",
+                    "INSERT INTO v2_board_posts(epoch,object_id,target_hash,ciphertext,created_at) VALUES(1,?,NULL,?,120)",
                     params![id, large_cipher],
                 )
                 .unwrap();
@@ -136,7 +136,7 @@ fn bulk_page_cache_bounds_memory_and_packs_single_pages_across_epochs() {
             let id = digest(&ep.to_be_bytes()).unwrap().to_hex();
             rt.db
                 .execute(
-                    "INSERT INTO v2_board_posts VALUES(?,?,NULL,?,120)",
+                    "INSERT INTO v2_board_posts(epoch,object_id,target_hash,ciphertext,created_at) VALUES(?,?,NULL,?,120)",
                     params![ep, id, b"post".as_slice()],
                 )
                 .unwrap();

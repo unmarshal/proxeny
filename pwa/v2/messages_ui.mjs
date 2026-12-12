@@ -336,7 +336,6 @@ export function mountMessagesController({
     }
     const viewerPkHex = ctx.identity.personaPk0Hex.toLowerCase();
     const seenLiveHids = new Set();
-    const polledEpochs = new Set();
     for (const ep of epochsToCheck) {
       const keyBytes = ep === liveEp
         ? hexToBytes(ctx.boardKeyHex)
@@ -356,7 +355,6 @@ export function mountMessagesController({
       } catch {
         continue;
       }
-      polledEpochs.add(String(ep));
       const list = Array.isArray(resp?.intros) ? resp.intros : [];
       for (const status of list) {
         if (!status?.exists || typeof status.hid !== 'string') continue;
@@ -386,12 +384,16 @@ export function mountMessagesController({
         introStatusByHid.delete(cachedHid);
       }
     }
-    // Clear local pending deposit keys K for exchanges that were cancelled by the peer or expired on the server.
+    // Never wipe pendingIntros based on an unauthenticated listIntros omission (a misbehaving or
+    // transient server could omit a row and destroy the local key K / peer hash pin). Only prune
+    // pending entries whose epoch has aged past the rollover retention window (liveEp - 1).
     if (onClearPendingIntro && ctx.vaultRecord?.pendingIntros && typeof ctx.vaultRecord.pendingIntros === 'object') {
       for (const [pendingHid, entry] of Object.entries(ctx.vaultRecord.pendingIntros)) {
-        if (polledEpochs.has(String(entry?.epoch ?? '')) && !seenLiveHids.has(pendingHid.toLowerCase())) {
-          await onClearPendingIntro(pendingHid);
-        }
+        try {
+          if (entry?.epoch && BigInt(entry.epoch) + 1n < liveEp) {
+            await onClearPendingIntro(pendingHid);
+          }
+        } catch { /* Keep malformed-epoch entries intact rather than silently wiping. */ }
       }
     }
   }
@@ -980,6 +982,57 @@ export function mountMessagesController({
             textContent: `This contact exchange with ${peerLabel} was confirmed on another device or before a vault restore, so this browser does not hold the local verification pin. Open Messages on the device where you confirmed release to view and save the contact.`,
           }),
         );
+      } else if (decryptErr && decryptErr.reason === IntroRejectReason.PackageHashMismatch) {
+        // PackageHashMismatch means the Coordinator returned ciphertext that does not match the
+        // commitment hash both members signed at Accept — this indicates Coordinator substitution
+        // or corruption, NOT fraud by the peer. Never offer a peer abuse report here.
+        bodyNodes.push(
+          el('p', {
+            id: 'intro-server-mismatch',
+            className: 'notice error',
+            role: 'alert',
+            textContent: `The server returned a contact package whose hash does not match what you signed with ${peerLabel}. This indicates server-side substitution or corruption rather than fraud by ${peerLabel}. Do not rely on this exchange.`,
+          }),
+          el('div', { className: 'actions' }, [
+            el('button', {
+              id: 'btn-intro-clear-bad',
+              type: 'button',
+              className: 'ghost compact',
+              disabled,
+              textContent: 'Clear from server',
+              onClick: () => void runBusy('Clearing mismatched deposit from server…', async () => {
+                const ep = activeEp;
+                const ackSig = signIntroAction({
+                  deploymentId: ctx.config.deploymentId,
+                  epoch: ep,
+                  hid,
+                  role: roleInfo.role,
+                  action: IntroAction.Ack,
+                  reqPkgHash: view.reqPkgHash,
+                  respPkgHash: view.respPkgHash,
+                  personaSeed: ctx.identity.personaSeed0,
+                });
+                const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
+                const ackCred = epKeyHex
+                  ? { kind: 'read-token', token: deriveReadToken(hexToBytes(epKeyHex), ctx.config.deploymentId, ep) }
+                  : makeReadToken(ctx);
+                await ctx.session.applyIntroAction(IntroAction.Ack, {
+                  epoch: ep,
+                  hid,
+                  role: roleInfo.role,
+                  signature: ackSig,
+                  credential: ackCred,
+                });
+                if (onClearPendingIntro) {
+                  await onClearPendingIntro(hid);
+                }
+                introDecryptErrorByHid.delete(hid);
+                introStatusByHid.delete(hid);
+                statusMessage = 'Cleared mismatched deposit from server.';
+              }),
+            }),
+          ]),
+        );
       } else if (decryptErr) {
         bodyNodes.push(
           el('p', {
@@ -1168,8 +1221,12 @@ export function mountMessagesController({
       }
       const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
       const openedItems = [];
+      let anyTruncated = false;
       for (const ep of epochList) {
         const rawItems = await ctx.session.readAllContent({ epoch: ep, kind: 'mailbox', credential });
+        if (rawItems?.truncated) {
+          anyTruncated = true;
+        }
         if (rawItems.length === 0) continue;
         const viewerKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep);
         for (const rawItem of rawItems) {
@@ -1186,6 +1243,9 @@ export function mountMessagesController({
       }
       await refreshAllIntros(ctx, { unwrappedKeys });
       verifiedItems = openedItems;
+      if (anyTruncated) {
+        statusMessage = 'Mailbox pages exceeded the 64-page client fetch limit for this term; newer messages past page 64 are not shown.';
+      }
       loadedKey = cacheKey;
       const proj = projectDmConversations({
         items: verifiedItems,

@@ -520,6 +520,25 @@ export function normalizeVaultRecord(raw) {
       };
     }
   }
+  const anonUsedSlots = {};
+  if (raw.anonUsedSlots != null) {
+    if (typeof raw.anonUsedSlots !== 'object' || Array.isArray(raw.anonUsedSlots)) {
+      throw new Error('Invalid vault anonUsedSlots map');
+    }
+    for (const [bucketKey, slots] of Object.entries(raw.anonUsedSlots)) {
+      if (!/^[1-9]\d*:(?:board|responses)$/u.test(bucketKey) || !Array.isArray(slots)) {
+        throw new Error('Invalid vault anonUsedSlots entry');
+      }
+      const dedup = new Set();
+      for (const s of slots) {
+        if (!Number.isSafeInteger(s) || s < 0 || s >= 64) {
+          throw new Error('Invalid vault anonUsedSlots slot index');
+        }
+        dedup.add(s);
+      }
+      anonUsedSlots[bucketKey] = [...dedup].sort((a, b) => a - b);
+    }
+  }
   return {
     version: 1,
     entropyHex: raw.entropyHex,
@@ -536,6 +555,7 @@ export function normalizeVaultRecord(raw) {
     seenJobsReplyIds,
     revealedContacts,
     pendingIntros,
+    anonUsedSlots,
   };
 }
 
@@ -837,7 +857,7 @@ export function createProtectedMemberVault({
     return status === PinPersistenceStatus.Fenced ? VaultStatus.Fenced : VaultStatus.Unavailable;
   }
 
-  async function prepareSharedDekForEnable() {
+  async function prepareSharedDekForEnable(targetMethod) {
     if (!hasSharedVaultStore) return null;
     if (rawPasskeyEnv === null && parsedPasskeyWrap === null) {
       rawPasskeyEnv = await readPasskeyEnvelope();
@@ -847,6 +867,9 @@ export function createProtectedMemberVault({
       rawPassphraseEnv = await readPassphraseEnvelope();
       parsedPassphraseWrap = parseEnvelope(rawPassphraseEnv, parsePassphraseWrap);
     }
+    if (rawVaultEnv === null && typeof readVaultEnvelope === 'function') {
+      rawVaultEnv = await readVaultEnvelope();
+    }
     if (masterDekHex && masterDekKey) {
       return {
         dekHex: masterDekHex,
@@ -855,11 +878,25 @@ export function createProtectedMemberVault({
         payloadBytes: utf8ToBytes(JSON.stringify({ v: 2, dekHex: masterDekHex })),
       };
     }
-    // Fail closed if any saved envelope exists whose wrapping key is NOT held in this session
-    // (e.g. a restore-phrase session or dual legacy envelopes), so we never overwrite the shared
-    // vault with a fresh DEK and orphan another unlock method.
     const unheldPasskey = parsedPasskeyWrap !== null && !activePasskeyKey;
     const unheldPassphrase = parsedPassphraseWrap !== null && !activePassphraseKey;
+    // Dual legacy v1 envelopes (no shared vault ciphertext yet): allow rotating the lock method
+    // that is actively held in this session in place, without overwriting or orphaning the other
+    // legacy envelope.
+    const updatingHeldLegacyPasskey = targetMethod === VaultUnlockMethod.Passkey
+      && Boolean(activePasskeyKey)
+      && unheldPassphrase
+      && rawVaultEnv === null;
+    const updatingHeldLegacyPassphrase = targetMethod === VaultUnlockMethod.Passphrase
+      && Boolean(activePassphraseKey)
+      && unheldPasskey
+      && rawVaultEnv === null;
+    if (updatingHeldLegacyPasskey || updatingHeldLegacyPassphrase) {
+      return null;
+    }
+    // Fail closed if any saved envelope exists whose wrapping key is NOT held in this session
+    // (e.g. a restore-phrase session), so we never overwrite the shared vault with a fresh DEK
+    // and orphan another unlock method.
     if (unheldPasskey || unheldPassphrase) {
       throw new Error(
         'An existing device lock is saved on this browser. Unlock with your existing passkey or passphrase first, or remove it before setting up a new lock method.',
@@ -1008,7 +1045,7 @@ export function createProtectedMemberVault({
 
     async enablePasskey({ rpId } = {}) {
       if (!unlockedRecord) throw new Error('Unlock your membership before enabling a passkey.');
-      const prepared = await prepareSharedDekForEnable();
+      const prepared = await prepareSharedDekForEnable(VaultUnlockMethod.Passkey);
       const payloadBytes = prepared ? prepared.payloadBytes : encodeRecord(unlockedRecord);
       // Run WebAuthn creation BEFORE mutating shared vault storage so cancellation leaves zero writes.
       const { record: wrap, aesKey, context } = await createPasskeyWrapImpl({
@@ -1078,7 +1115,7 @@ export function createProtectedMemberVault({
 
     async enablePassphrase(passphrase) {
       if (!unlockedRecord) throw new Error('Unlock your membership before setting a device passphrase.');
-      const prepared = await prepareSharedDekForEnable();
+      const prepared = await prepareSharedDekForEnable(VaultUnlockMethod.Passphrase);
       const payloadBytes = prepared ? prepared.payloadBytes : encodeRecord(unlockedRecord);
       // Run PBKDF2 wrapping BEFORE mutating shared vault storage so validation failures leave zero writes.
       const { record: wrap, aesKey, context } = await wrapPayloadWithPassphrase({

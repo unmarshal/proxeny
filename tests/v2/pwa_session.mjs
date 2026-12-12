@@ -4243,5 +4243,34 @@ test('StaleOpenEpochDeadline is a recoverable liveness halt and witnessed k>=1 f
   });
   assert.equal(wSession.getPosture().gate, SessionGate.Ready);
   assert.equal(bootstrapFetches, 0, 'Witnessed first boot should skip static bootstrap.json fetch');
+
+  // 3. readAllContent signals truncation when total_pages exceeds maxPages.
+  const { packPaddedJsonPage } = await import('../../sdk/v2/wire.mjs');
+  const truncEvents = [];
+  const paddedPage = pageIdx => packPaddedJsonPage(pageIdx, 3, [{ object_id: String(pageIdx).padStart(64, '0') }]);
+  const truncSession = await bootV2Session({
+    config: wConfig,
+    store: createMemoryV2Store(),
+    transport: {
+      bootstrap: async () => ({ genesis: wConfig.genesis, signed_checkpoint: wNote0, governance: [], active_gateway: null }),
+      checkpoint: async () => wNote0,
+      checkpointHead: async () => ({ raw: wNote0, controlSeq: 0n }),
+      readContent: async (_ep, _kind, page) => paddedPage(page),
+    },
+    nowSec: 50,
+    sessionId: 'trunc-test',
+  });
+  const truncItems = await truncSession.readAllContent({
+    epoch: 1n,
+    kind: 'board',
+    credential: { kind: 'read-token', token: new Uint8Array(32) },
+    maxPages: 2,
+    onTruncated: info => truncEvents.push(info),
+  });
+  assert.equal(truncItems.length, 2);
+  assert.equal(truncItems.truncated, true);
+  assert.equal(truncItems.totalPages, 3);
+  assert.deepEqual(truncEvents, [{ epoch: 1n, kind: 'board', loadedPages: 2, totalPages: 3 }]);
+  truncSession.dispose();
   wSession.dispose();
 });

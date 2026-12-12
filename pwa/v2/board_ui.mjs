@@ -194,12 +194,16 @@ export function mountBoardController({
       const nextBatches = [];
       const allSettingsItems = [];
 
+      let anyTruncated = false;
       const fetchedEpochs = [];
       for (const [ep, boardKey] of epochKeyPairs) {
         const [rawPosts, rawComments] = await Promise.all([
           ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }).catch(() => []),
           ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Comments, credential }).catch(() => []),
         ]);
+        if (rawPosts?.truncated || rawComments?.truncated) {
+          anyTruncated = true;
+        }
         for (const rawItem of rawPosts) {
           const openedSetting = await openAndVerifyCommunitySetting({
             rawItem,
@@ -263,6 +267,9 @@ export function mountBoardController({
       }
 
       epochBatches = nextBatches;
+      if (anyTruncated) {
+        statusMessage = 'Some older board pages exceeded the 64-page client fetch limit for this term; newer items past page 64 are not shown.';
+      }
       loadedEpochKey = epochKey;
       onCommunitySettings?.(projectedSettings);
     } catch (err) {
@@ -326,14 +333,26 @@ export function mountBoardController({
     });
     if (isAnonymousWrite) {
       // Anonymous posts/edits/deletes authenticate strictly via Semaphore membership (zero claim_seq on the wire).
-      await ctx.session.postAnonymousContent(kind, {
-        epoch: ep,
-        entropy,
-        ciphertext,
-        objectId,
-        targetHash,
-        credential: makeReadToken(ctx),
-      });
+      const slotBucket = `${String(ep)}:${kind}`;
+      const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
+      try {
+        const res = await ctx.session.postAnonymousContent(kind, {
+          epoch: ep,
+          entropy,
+          ciphertext,
+          objectId,
+          targetHash,
+          usedSlots,
+          credential: makeReadToken(ctx),
+        });
+        await ctx.recordAnonUsedSlot?.(ep, kind, res.anonSlot);
+      } catch (err) {
+        if (err?.status === 409 && Number.isSafeInteger(err.anonSlot)) {
+          await ctx.recordAnonUsedSlot?.(ep, kind, err.anonSlot);
+          throw new Error('That anonymous slot was already used (for example on another device). Please submit again to use a fresh slot and message ID.');
+        }
+        throw err;
+      }
     } else {
       await ctx.session.postContent(kind, {
         epoch: ep,

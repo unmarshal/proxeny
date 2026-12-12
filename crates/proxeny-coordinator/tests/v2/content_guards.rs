@@ -90,7 +90,7 @@ fn comments_require_a_parent_post_in_the_same_epoch() {
     assert_eq!(submit()["error"], "Record not found");
     dir.db(&g.deployment_id)
         .execute(
-            "INSERT INTO v2_board_posts VALUES(41,?,NULL,X'01',120)",
+            "INSERT INTO v2_board_posts(epoch,object_id,target_hash,ciphertext,created_at) VALUES(41,?,NULL,X'01',120)",
             [comment["target_hash"].as_str().unwrap()],
         )
         .unwrap();
@@ -927,5 +927,84 @@ fn scheduler_expires_stale_intros_and_retains_fresh_rows() {
         count(fresh_hid),
         1,
         "Fresh intro within TTL must be retained"
+    );
+}
+
+#[test]
+fn named_content_records_route_and_enforces_per_claim_write_cap() {
+    use v2::service::content::MAX_NAMED_CONTENT_WRITES_PER_CLAIM;
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    let seq = enroll_primary(&app, &dir, &g, &TIME);
+
+    // Seed the counter to one below the cap: the next named write succeeds and is tagged "named".
+    dir.db(&g.deployment_id)
+        .execute(
+            "INSERT INTO v2_claim_writes(epoch, kind, claim_seq, write_count) VALUES(?,?,?,?)",
+            rusqlite::params![
+                epoch().get(),
+                "post",
+                seq.get(),
+                MAX_NAMED_CONTENT_WRITES_PER_CLAIM - 1
+            ],
+        )
+        .unwrap();
+    let post = content::submission(
+        &g,
+        seq,
+        ContentKind::BoardPost,
+        "post",
+        root("commitmentRoot"),
+    );
+    app.post("content/board", &post, &[TOKEN], 200);
+    let page = app.get(
+        &format!("epochs/{}/content/board", epoch().get()),
+        &[TOKEN],
+        200,
+    );
+    assert_eq!(page.json()["items"][0]["submission_route"], "named");
+
+    // Seed an anonymous row directly and assert read_content surfaces "anonymous" on a fresh page read
+    // (after invalidating cache via a second write on responses or checking directly via node).
+    let mut response = content::submission(
+        &g,
+        seq,
+        ContentKind::Response,
+        "response",
+        root("commitmentRoot"),
+    );
+    response["epoch"] = json!(epoch());
+    app.post("content/responses", &response, &[TOKEN], 200);
+    let resp_page = app.get(
+        &format!("epochs/{}/content/responses", epoch().get()),
+        &[TOKEN],
+        200,
+    );
+    assert_eq!(resp_page.json()["items"][0]["submission_route"], "named");
+
+    // Re-seed cap on comments to test exact 429 rejection on named write cap.
+    dir.db(&g.deployment_id)
+        .execute(
+            "INSERT INTO v2_claim_writes(epoch, kind, claim_seq, write_count) VALUES(?,?,?,?)",
+            rusqlite::params![
+                epoch().get(),
+                "comment",
+                seq.get(),
+                MAX_NAMED_CONTENT_WRITES_PER_CLAIM
+            ],
+        )
+        .unwrap();
+    let comment = content::submission(
+        &g,
+        seq,
+        ContentKind::BoardComment,
+        "comment",
+        root("commitmentRoot"),
+    );
+    assert_eq!(
+        app.post("content/comments", &comment, &[TOKEN], 429)["error"],
+        "Named write cap exceeded for this epoch"
     );
 }

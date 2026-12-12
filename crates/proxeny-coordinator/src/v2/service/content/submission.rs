@@ -46,11 +46,32 @@ impl ContentSubmission<'_> {
     }
 }
 
-/// Hard per-member, per-epoch, per-kind anonymous content budget enforced via bounded
-/// Semaphore nullifier slots (`anon_slot ∈ [0, MAX_ANON_CONTENT_SLOTS)`). Prevents a single
-/// enrolled or muted/banned member from flooding the 64-page bulk read cap while keeping writes
-/// unlinkable to `claim_seq` and across slots.
+/// Route through which a content item was admitted by the Coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmissionRoute {
+    Named,
+    Anonymous,
+}
+
+impl SubmissionRoute {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Named => "named",
+            Self::Anonymous => "anonymous",
+        }
+    }
+}
+
+/// Hard per-member, per-epoch, per-kind anonymous-route budget enforced via bounded
+/// Semaphore nullifier slots (`anon_slot ∈ [0, MAX_ANON_CONTENT_SLOTS)`). Bounds writes on
+/// `/v2/content/{kind}/anonymous` (posts/listings + edits/deletes share `post`; replies +
+/// anonymous reports share `response`) without requiring `claim_seq` or `persona_sig`.
 pub const MAX_ANON_CONTENT_SLOTS: u16 = 64;
+
+/// Per-persona, per-epoch, per-kind write cap on the named route for non-poll content kinds,
+/// keeping any single member well below the 64-page (32 MiB) bulk read cap while allowing
+/// active named participation (polls still use the tighter `MAX_POLLS_PER_PERSONA_PER_EPOCH`).
+pub const MAX_NAMED_CONTENT_WRITES_PER_CLAIM: u64 = 600;
 
 pub struct AnonymousContentSubmission<'a> {
     pub epoch: Epoch,

@@ -25,6 +25,11 @@ export const PostingPolicy = Object.freeze({
   AllowAnonymous: 'allow_anonymous',
 });
 
+export const SubmissionRoute = Object.freeze({
+  Named: 'named',
+  Anonymous: 'anonymous',
+});
+
 export const BoardContentKind = Object.freeze({
   Board: 'board',
   Comments: 'comments',
@@ -74,6 +79,7 @@ export const BoardRejectReason = Object.freeze({
   UnknownAuthorClaim: 'unknown_author_claim',
   AuthorModerated: 'author_moderated',
   AnonymousDisallowed: 'anonymous_disallowed',
+  AnonymousRouteRequired: 'anonymous_route_required',
   InvalidAuthorSig: 'invalid_author_sig',
 });
 
@@ -470,12 +476,16 @@ export async function openAndVerifyBoardItem({
 
   // Ephemeral anonymous envelope (v2): zero claimSeq, zero primary persona_pk.
   // Comments are strictly named (reject v2 on Comments to prevent null-authorPk edit/delete takeover).
+  // Fail closed unless the Coordinator tagged the row as arriving on the budgeted /anonymous route.
   if (envelope.v === 2 && envelope.authorMode === 'anon_ephemeral') {
     if (kind !== BoardContentKind.Board) {
       return { ok: false, reason: BoardRejectReason.InvalidPayload };
     }
     if (postingPolicy === PostingPolicy.HandleRequired) {
       return { ok: false, reason: BoardRejectReason.AnonymousDisallowed };
+    }
+    if (rawItem.submission_route !== SubmissionRoute.Anonymous) {
+      return { ok: false, reason: BoardRejectReason.AnonymousRouteRequired };
     }
     const anonEditPkHex = typeof envelope.anonEditPk === 'string' ? envelope.anonEditPk.toLowerCase() : '';
     const anonSigHex = typeof envelope.anonSig === 'string' ? envelope.anonSig.toLowerCase() : '';

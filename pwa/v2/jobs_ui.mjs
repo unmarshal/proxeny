@@ -183,7 +183,10 @@ export function mountJobsController({
       render();
       return;
     }
-    const epochKey = `${ctx.config.deploymentId}:${ctx.targetEpoch}:${String(ctx.protocolState?.treeSize ?? 0)}`;
+    const settings = getCommunitySettings();
+    const effectivePostingPolicy = settings?.postingPolicy ?? PostingPolicy.HandleRequired;
+    const settingsUpdatedAt = settings?.updatedAtMs ?? 0;
+    const epochKey = `${ctx.config.deploymentId}:${ctx.targetEpoch}:${String(ctx.protocolState?.treeSize ?? 0)}:${effectivePostingPolicy}:${String(settingsUpdatedAt)}`;
     if (!force && loadedEpochKey === epochKey) {
       render();
       return;
@@ -202,13 +205,16 @@ export function mountJobsController({
         [ctx.identity?.personaPk0Hex, ctx.identity?.persistentPersonaPk0Hex].filter(Boolean),
       );
 
-      const effectivePostingPolicy = getCommunitySettings()?.postingPolicy ?? PostingPolicy.HandleRequired;
+      let anyTruncated = false;
       const hiddenObjects = buildHiddenObjectsSet(ctx.protocolState);
       for (const [ep, boardKey] of epochKeyPairs) {
         const [rawBoard, rawResponses] = await Promise.all([
           ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }).catch(() => []),
           ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Responses, credential }).catch(() => []),
         ]);
+        if (rawBoard?.truncated || rawResponses?.truncated) {
+          anyTruncated = true;
+        }
 
         const epochOwnListingIds = new Set();
         const epochOwnAnonListingIds = new Set();
@@ -279,6 +285,9 @@ export function mountJobsController({
 
       verifiedItems = allListings;
       jobReplies = allReplies.sort((a, b) => (b.createdAt - a.createdAt) || b.objectId.localeCompare(a.objectId));
+      if (anyTruncated) {
+        statusMessage = 'Some Roles pages exceeded the 64-page client fetch limit for this term; newer listings or replies past page 64 are not shown.';
+      }
       loadedEpochKey = epochKey;
       updateJobsBadge();
     } catch (err) {
@@ -342,14 +351,26 @@ export function mountJobsController({
       ...sealArgs,
     });
     if (isAnonymousWrite) {
-      await ctx.session.postAnonymousContent(BoardContentKind.Board, {
-        epoch: ep,
-        entropy,
-        ciphertext,
-        objectId,
-        targetHash: null,
-        credential: makeReadToken(ctx),
-      });
+      const slotBucket = `${String(ep)}:${BoardContentKind.Board}`;
+      const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
+      try {
+        const res = await ctx.session.postAnonymousContent(BoardContentKind.Board, {
+          epoch: ep,
+          entropy,
+          ciphertext,
+          objectId,
+          targetHash: null,
+          usedSlots,
+          credential: makeReadToken(ctx),
+        });
+        await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Board, res.anonSlot);
+      } catch (err) {
+        if (err?.status === 409 && Number.isSafeInteger(err.anonSlot)) {
+          await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Board, err.anonSlot);
+          throw new Error('That anonymous slot was already used (for example on another device). Please submit again to use a fresh slot and listing ID.');
+        }
+        throw err;
+      }
     } else {
       await ctx.session.postContent(BoardContentKind.Board, {
         epoch: ep,
@@ -408,14 +429,26 @@ export function mountJobsController({
         }),
     });
     if (isAnonSender) {
-      await ctx.session.postAnonymousContent(BoardContentKind.Responses, {
-        epoch: ep,
-        entropy,
-        ciphertext,
-        objectId,
-        targetHash: listing.objectId,
-        credential: makeReadToken(ctx),
-      });
+      const slotBucket = `${String(ep)}:${BoardContentKind.Responses}`;
+      const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];
+      try {
+        const res = await ctx.session.postAnonymousContent(BoardContentKind.Responses, {
+          epoch: ep,
+          entropy,
+          ciphertext,
+          objectId,
+          targetHash: listing.objectId,
+          usedSlots,
+          credential: makeReadToken(ctx),
+        });
+        await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Responses, res.anonSlot);
+      } catch (err) {
+        if (err?.status === 409 && Number.isSafeInteger(err.anonSlot)) {
+          await ctx.recordAnonUsedSlot?.(ep, BoardContentKind.Responses, err.anonSlot);
+          throw new Error('That anonymous slot was already used (for example on another device). Please submit again to use a fresh slot and reply ID.');
+        }
+        throw err;
+      }
     } else {
       await ctx.session.postContent(BoardContentKind.Responses, {
         epoch: ep,

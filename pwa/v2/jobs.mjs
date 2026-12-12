@@ -14,6 +14,7 @@ import {
   deriveBoardContentKey,
   MAX_CONTENT_CIPHERTEXT_BYTES,
   PostingPolicy,
+  SubmissionRoute,
   XWING_CIPHERTEXT_BYTES,
   XWING_PUBKEY_BYTES,
 } from './board.mjs';
@@ -79,6 +80,7 @@ export const JobsRejectReason = Object.freeze({
   UnknownAuthorClaim: 'unknown_author_claim',
   AuthorModerated: 'author_moderated',
   AnonymousDisallowed: 'anonymous_disallowed',
+  AnonymousRouteRequired: 'anonymous_route_required',
   InvalidAuthorSig: 'invalid_author_sig',
 });
 
@@ -559,9 +561,13 @@ export async function openAndVerifyJobListing({
   const ep = BigInt(epoch);
 
   // Ephemeral anonymous listing (v2): zero authorClaimSeq, zero primary persona_pk.
+  // Fail closed unless the Coordinator tagged the row as arriving on the budgeted /anonymous route.
   if (envelope.v === 2 && envelope.authorMode === 'anon_ephemeral') {
     if (postingPolicy === PostingPolicy.HandleRequired) {
       return { ok: false, reason: JobsRejectReason.AnonymousDisallowed };
+    }
+    if (rawItem.submission_route !== SubmissionRoute.Anonymous) {
+      return { ok: false, reason: JobsRejectReason.AnonymousRouteRequired };
     }
     const anonEditPkHex = typeof envelope.anonEditPk === 'string' ? envelope.anonEditPk.toLowerCase() : '';
     const anonSigHex = typeof envelope.anonSig === 'string' ? envelope.anonSig.toLowerCase() : '';
@@ -1019,28 +1025,35 @@ export async function openAndVerifyJobReply({
   } catch {
     return { ok: false, reason: JobsRejectReason.MalformedEnvelope };
   }
-  if (rawBytes.length < 28 + XWING_CIPHERTEXT_BYTES + 28) {
+  if (rawBytes.length < XWING_CIPHERTEXT_BYTES + 28) {
     return { ok: false, reason: JobsRejectReason.MalformedEnvelope };
   }
 
-  let innerBytes;
-  try {
-    const outerKeyBytes = deriveJobReplyBoardKey(boardKey, deploymentId, epoch);
-    const outerKey = await subtle.importKey('raw', outerKeyBytes, 'AES-GCM', false, ['decrypt']);
-    innerBytes = new Uint8Array(await subtle.decrypt(
-      {
-        name: 'AES-GCM',
-        iv: rawBytes.slice(0, 12),
-        additionalData: jobReplyOuterAad({ deploymentId, epoch, objectId, listingObjectId }),
-      },
-      outerKey,
-      rawBytes.slice(12),
-    ));
-  } catch {
-    return { ok: false, reason: JobsRejectReason.DecryptFailed };
+  let innerBytes = null;
+  let hasOuterBoardLayer = false;
+  if (rawBytes.length >= 28 + XWING_CIPHERTEXT_BYTES + 28) {
+    try {
+      const outerKeyBytes = deriveJobReplyBoardKey(boardKey, deploymentId, epoch);
+      const outerKey = await subtle.importKey('raw', outerKeyBytes, 'AES-GCM', false, ['decrypt']);
+      const unwrapped = new Uint8Array(await subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: rawBytes.slice(0, 12),
+          additionalData: jobReplyOuterAad({ deploymentId, epoch, objectId, listingObjectId }),
+        },
+        outerKey,
+        rawBytes.slice(12),
+      ));
+      if (unwrapped.length >= XWING_CIPHERTEXT_BYTES + 28) {
+        innerBytes = unwrapped;
+        hasOuterBoardLayer = true;
+      }
+    } catch {
+      // Fall through to read-only legacy fallback (strictly limited to named Ed25519-verified replies).
+    }
   }
-  if (innerBytes.length < XWING_CIPHERTEXT_BYTES + 28) {
-    return { ok: false, reason: JobsRejectReason.MalformedEnvelope };
+  if (!innerBytes) {
+    innerBytes = rawBytes;
   }
 
   let envelope;
@@ -1078,9 +1091,17 @@ export async function openAndVerifyJobReply({
   const ep = BigInt(epoch);
 
   // Ephemeral anonymous job reply (v2): zero senderClaimSeq, zero primary persona_pk.
+  // Strictly requires BOTH the outer boardKey AEAD layer (defeating Coordinator fabrication without
+  // board_key) AND submission_route === 'anonymous' (enforcing the per-member slot budget).
   if (envelope.v === 2 && envelope.senderMode === 'anon_ephemeral') {
+    if (!hasOuterBoardLayer) {
+      return { ok: false, reason: JobsRejectReason.DecryptFailed };
+    }
     if (postingPolicy === PostingPolicy.HandleRequired) {
       return { ok: false, reason: JobsRejectReason.AnonymousDisallowed };
+    }
+    if (rawItem.submission_route !== SubmissionRoute.Anonymous) {
+      return { ok: false, reason: JobsRejectReason.AnonymousRouteRequired };
     }
     const anonSenderPkHex = typeof envelope.anonSenderPk === 'string' ? envelope.anonSenderPk.toLowerCase() : '';
     const anonSigHex = typeof envelope.anonSig === 'string' ? envelope.anonSig.toLowerCase() : '';

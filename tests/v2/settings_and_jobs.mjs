@@ -23,6 +23,7 @@ import {
   projectBoardThreads,
   sealBoardPayload,
   sealPrivateReply,
+  SubmissionRoute,
 } from '../../pwa/v2/board.mjs';
 import {
   CommunitySettingsOp,
@@ -945,9 +946,25 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
   assert.equal(post1RawText.includes(alice.pkHex), false, 'Anonymous post ciphertext must NOT contain primary persona_pk');
   assert.equal(post1RawText.includes('alice'), false, 'Anonymous post ciphertext must NOT contain @handle');
 
-  // 3. Open & verify anonymous post + forged anonSig rejection
+  // 3. Open & verify anonymous post + route guard + forged anonSig rejection
+  // Submitting an anon_ephemeral post on the named route (or missing route) MUST fail closed!
+  for (const badRoute of [SubmissionRoute.Named, undefined]) {
+    const wrongRoutePost = await openAndVerifyBoardItem({
+      rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(post1Ct), ...(badRoute ? { submission_route: badRoute } : {}) },
+      kind: BoardContentKind.Board,
+      boardKey: BOARD_KEY,
+      deploymentId: DEPLOYMENT,
+      epoch: 1n,
+      protocolState,
+      resolvedHandles,
+      postingPolicy: PostingPolicy.AllowAnonymous,
+    });
+    assert.equal(wrongRoutePost.ok, false);
+    assert.equal(wrongRoutePost.reason, BoardRejectReason.AnonymousRouteRequired);
+  }
+
   const openedPost1 = await openAndVerifyBoardItem({
-    rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(post1Ct) },
+    rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(post1Ct), submission_route: SubmissionRoute.Anonymous },
     kind: BoardContentKind.Board,
     boardKey: BOARD_KEY,
     deploymentId: DEPLOYMENT,
@@ -972,7 +989,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     utf8ToBytes(JSON.stringify(forgedPostPlain)),
   ));
   const forgedPostRes = await openAndVerifyBoardItem({
-    rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(new Uint8Array([...post1Ct.slice(0, 12), ...forgedPostCt])) },
+    rawItem: { object_id: postId1, created_at: 400, ciphertext: bytesToHex(new Uint8Array([...post1Ct.slice(0, 12), ...forgedPostCt])), submission_route: SubmissionRoute.Anonymous },
     kind: BoardContentKind.Board,
     boardKey: BOARD_KEY,
     deploymentId: DEPLOYMENT,
@@ -998,7 +1015,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     anonEditSeed: bobAnonEditKey.seed,
   });
   const bobEditOpened = await openAndVerifyBoardItem({
-    rawItem: { object_id: bobEditId, created_at: 410, ciphertext: bytesToHex(bobEditCt) },
+    rawItem: { object_id: bobEditId, created_at: 410, ciphertext: bytesToHex(bobEditCt), submission_route: SubmissionRoute.Anonymous },
     kind: BoardContentKind.Board,
     boardKey: BOARD_KEY,
     deploymentId: DEPLOYMENT,
@@ -1022,7 +1039,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     anonEditSeed: edit1.seed,
   });
   const aliceEditOpened = await openAndVerifyBoardItem({
-    rawItem: { object_id: aliceEditId, created_at: 420, ciphertext: bytesToHex(aliceEditCt) },
+    rawItem: { object_id: aliceEditId, created_at: 420, ciphertext: bytesToHex(aliceEditCt), submission_route: SubmissionRoute.Anonymous },
     kind: BoardContentKind.Board,
     boardKey: BOARD_KEY,
     deploymentId: DEPLOYMENT,
@@ -1113,7 +1130,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
   });
   // Ephemeral anonymous job listing MUST be rejected under default HandleRequired posting policy!
   const blockedAnonJob = await openAndVerifyJobListing({
-    rawItem: { object_id: jobId, created_at: 440, ciphertext: bytesToHex(jobCt) },
+    rawItem: { object_id: jobId, created_at: 440, ciphertext: bytesToHex(jobCt), submission_route: SubmissionRoute.Anonymous },
     boardKey: BOARD_KEY,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -1123,8 +1140,21 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
   assert.equal(blockedAnonJob.ok, false);
   assert.equal(blockedAnonJob.reason, JobsRejectReason.AnonymousDisallowed);
 
+  // Ephemeral anonymous job listing on the named route MUST fail closed with AnonymousRouteRequired!
+  const wrongRouteJob = await openAndVerifyJobListing({
+    rawItem: { object_id: jobId, created_at: 440, ciphertext: bytesToHex(jobCt), submission_route: SubmissionRoute.Named },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
+  });
+  assert.equal(wrongRouteJob.ok, false);
+  assert.equal(wrongRouteJob.reason, JobsRejectReason.AnonymousRouteRequired);
+
   const openedJob = await openAndVerifyJobListing({
-    rawItem: { object_id: jobId, created_at: 440, ciphertext: bytesToHex(jobCt) },
+    rawItem: { object_id: jobId, created_at: 440, ciphertext: bytesToHex(jobCt), submission_route: SubmissionRoute.Anonymous },
     boardKey: BOARD_KEY,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -1154,7 +1184,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
     anonEditSeed: bobJobEditKey.seed,
   });
   const bobJobEdit = await openAndVerifyJobListing({
-    rawItem: { object_id: bobJobEditId, created_at: 445, ciphertext: bytesToHex(bobJobEditCt) },
+    rawItem: { object_id: bobJobEditId, created_at: 445, ciphertext: bytesToHex(bobJobEditCt), submission_route: SubmissionRoute.Anonymous },
     boardKey: BOARD_KEY,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -1180,7 +1210,7 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
   });
   // Ephemeral anonymous job reply MUST also be rejected under HandleRequired!
   const blockedAnonJobReply = await openAndVerifyJobReply({
-    rawItem: { object_id: jobReplyId, target_hash: jobId, created_at: 450, ciphertext: bytesToHex(jobReplyCt) },
+    rawItem: { object_id: jobReplyId, target_hash: jobId, created_at: 450, ciphertext: bytesToHex(jobReplyCt), submission_route: SubmissionRoute.Anonymous },
     boardKey: BOARD_KEY,
     recipientSecretKey: jobKem.secretKey,
     deploymentId: DEPLOYMENT,
@@ -1192,8 +1222,22 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
   assert.equal(blockedAnonJobReply.ok, false);
   assert.equal(blockedAnonJobReply.reason, JobsRejectReason.AnonymousDisallowed);
 
+  // Ephemeral anonymous job reply on the named route MUST fail closed with AnonymousRouteRequired!
+  const wrongRouteJobReply = await openAndVerifyJobReply({
+    rawItem: { object_id: jobReplyId, target_hash: jobId, created_at: 450, ciphertext: bytesToHex(jobReplyCt), submission_route: SubmissionRoute.Named },
+    boardKey: BOARD_KEY,
+    recipientSecretKey: jobKem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
+  });
+  assert.equal(wrongRouteJobReply.ok, false);
+  assert.equal(wrongRouteJobReply.reason, JobsRejectReason.AnonymousRouteRequired);
+
   const openedJobReply = await openAndVerifyJobReply({
-    rawItem: { object_id: jobReplyId, target_hash: jobId, created_at: 450, ciphertext: bytesToHex(jobReplyCt) },
+    rawItem: { object_id: jobReplyId, target_hash: jobId, created_at: 450, ciphertext: bytesToHex(jobReplyCt), submission_route: SubmissionRoute.Anonymous },
     boardKey: BOARD_KEY,
     recipientSecretKey: jobKem.secretKey,
     deploymentId: DEPLOYMENT,
@@ -1206,6 +1250,72 @@ test('ephemeral anonymous posts, listings, and replies leak zero claimSeq/person
   assert.equal(openedJobReply.reply.attribution, 'anonymous');
   assert.equal(openedJobReply.reply.senderClaimSeq, null);
   assert.equal(openedJobReply.reply.senderPkHex, null);
+
+  // Legacy (pre-outer-layer) private replies: named Ed25519-verified replies remain readable,
+  // while unwrapped anon_ephemeral replies MUST still fail closed (defeating Coordinator fabrication).
+  const { deriveHkdf } = await import('../../sdk/v2/crypto.mjs');
+  const legacyNamedId = '7a'.repeat(32);
+  const legacyAnonId = '7b'.repeat(32);
+  const buildLegacyReplyCt = async (replyId, payloadObj) => {
+    const { cipherText: xwingCt, sharedSecret } = xwing.encapsulate(jobKem.publicKey);
+    const replyKey = deriveHkdf(sharedSecret, ['proxeny-jobs-reply-aead-v2', DEPLOYMENT, '1', jobId], 32);
+    const aesKey = await crypto.subtle.importKey('raw', replyKey, 'AES-GCM', false, ['encrypt']);
+    const iv = new Uint8Array(12).fill(0x55);
+    const aad = canonical(['proxeny-jobs-reply-v2', DEPLOYMENT, '1', replyId, jobId]);
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, aesKey, utf8ToBytes(JSON.stringify(payloadObj))));
+    return new Uint8Array([...xwingCt, ...iv, ...ct]);
+  };
+  const legacyNamedSig = bytesToHex(ed25519.sign(
+    canonical(['proxeny-jobs-reply-sig-v2', DEPLOYMENT, '1', legacyNamedId, jobId, '31', 'Legacy named reply', '', 'handle']),
+    bob.seed,
+  ));
+  const legacyNamedCt = await buildLegacyReplyCt(legacyNamedId, {
+    v: 1,
+    body: 'Legacy named reply',
+    reveal: '',
+    attribution: 'handle',
+    senderClaimSeq: '31',
+    senderSig: legacyNamedSig,
+  });
+  const openedLegacyNamed = await openAndVerifyJobReply({
+    rawItem: { object_id: legacyNamedId, target_hash: jobId, created_at: 451, ciphertext: bytesToHex(legacyNamedCt), submission_route: SubmissionRoute.Named },
+    boardKey: BOARD_KEY,
+    recipientSecretKey: jobKem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    postingPolicy: PostingPolicy.HandleRequired,
+  });
+  assert.equal(openedLegacyNamed.ok, true);
+  assert.equal(openedLegacyNamed.reply.body, 'Legacy named reply');
+  assert.equal(openedLegacyNamed.reply.senderHandle, 'bob');
+
+  const legacyAnonSender = deriveAnonEditKeypair({ entropy: bobEntropy, deploymentId: DEPLOYMENT, epoch: 1n, objectId: legacyAnonId });
+  const legacyAnonSig = bytesToHex(ed25519.sign(
+    canonical(['proxeny-jobs-reply-anon-sig-v2', DEPLOYMENT, '1', legacyAnonId, jobId, legacyAnonSender.publicKeyHex, 'Forged unwrapped anon reply', '']),
+    legacyAnonSender.seed,
+  ));
+  const legacyAnonCt = await buildLegacyReplyCt(legacyAnonId, {
+    v: 2,
+    senderMode: 'anon_ephemeral',
+    body: 'Forged unwrapped anon reply',
+    reveal: '',
+    anonSenderPk: legacyAnonSender.publicKeyHex,
+    anonSig: legacyAnonSig,
+  });
+  const blockedLegacyAnon = await openAndVerifyJobReply({
+    rawItem: { object_id: legacyAnonId, target_hash: jobId, created_at: 452, ciphertext: bytesToHex(legacyAnonCt), submission_route: SubmissionRoute.Anonymous },
+    boardKey: BOARD_KEY,
+    recipientSecretKey: jobKem.secretKey,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    postingPolicy: PostingPolicy.AllowAnonymous,
+  });
+  assert.equal(blockedLegacyAnon.ok, false);
+  assert.equal(blockedLegacyAnon.reason, JobsRejectReason.DecryptFailed);
 
   // sealJobListing UTF-8 wire-size cap guard (<= 4000 UTF-16 chars + anonKemPub exceeds 14,000 B encrypted wire cap)
   await assert.rejects(

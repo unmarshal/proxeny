@@ -41,14 +41,9 @@ pub(in crate::v2) fn upgrade(db: &Connection) -> Result<SchemaUpgrade> {
             )?;
         }
         relax_poll_author(db)?;
-        // Ensure newer additive v2 tables & columns (e.g. v2_intros key wraps) exist on existing databases.
+        // Ensure newer additive v2 tables & columns exist on existing databases.
         db.execute_batch(SCHEMA)?;
-        if !has_column(db, "v2_intros", "req_key_wrap")? {
-            db.execute_batch(
-                "ALTER TABLE v2_intros ADD COLUMN req_key_wrap BLOB;
-                 ALTER TABLE v2_intros ADD COLUMN resp_key_wrap BLOB;",
-            )?;
-        }
+        ensure_additive_columns(db)?;
         return Ok(SchemaUpgrade::Current);
     }
 
@@ -57,7 +52,30 @@ pub(in crate::v2) fn upgrade(db: &Connection) -> Result<SchemaUpgrade> {
     db.execute_batch(SCHEMA)?;
     db.execute_batch(include_str!("upgrade_copy.sql"))?;
     relax_poll_author(db)?;
+    ensure_additive_columns(db)?;
     Ok(SchemaUpgrade::RebuildCheckpointWitnesses)
+}
+
+fn ensure_additive_columns(db: &Connection) -> Result<()> {
+    if !has_column(db, "v2_intros", "req_key_wrap")? {
+        db.execute_batch(
+            "ALTER TABLE v2_intros ADD COLUMN req_key_wrap BLOB;
+             ALTER TABLE v2_intros ADD COLUMN resp_key_wrap BLOB;",
+        )?;
+    }
+    if !has_column(db, "v2_board_posts", "submission_route")? {
+        db.execute(
+            "ALTER TABLE v2_board_posts ADD COLUMN submission_route TEXT NOT NULL DEFAULT 'named' CHECK(submission_route IN ('named', 'anonymous'))",
+            [],
+        )?;
+    }
+    if !has_column(db, "v2_responses", "submission_route")? {
+        db.execute(
+            "ALTER TABLE v2_responses ADD COLUMN submission_route TEXT NOT NULL DEFAULT 'named' CHECK(submission_route IN ('named', 'anonymous'))",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn relax_poll_author(db: &Connection) -> Result<()> {

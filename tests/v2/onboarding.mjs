@@ -168,6 +168,7 @@ test('encrypted member vault uses non-extractable WebCrypto AES-GCM with deploym
     seenJobsReplyIds: [],
     revealedContacts: {},
     pendingIntros: {},
+    anonUsedSlots: {},
   };
   const sealed = await sealVaultRecord({ record, deploymentId: d, key });
   assert.equal(sealed.includes(inputs.entropy), false, 'Ciphertext must never contain plaintext entropy');
@@ -930,6 +931,79 @@ test('passkey PRF wrap, PBKDF2-600k passphrase wrap, protected vault lock/fencin
   // Stale ownerEpoch is fenced out on passkey/passphrase writes.
   await store.advanceOwnerEpoch();
   assert.equal((await v2Reopen.save({ ...v2Reopen.getCached(), handle: 'stale' })).status, VaultStatus.Fenced);
+
+  // 3b. Dual legacy v1 lock envelopes (no shared vault ciphertext) allow updating the actively held
+  // lock method in place without orphaning the unheld legacy envelope, while still failing closed on
+  // cross-method overwrite. Also verify anonUsedSlots persistence and validation.
+  const legacyStore = createMemoryV2Store();
+  const legAdv = await legacyStore.advanceOwnerEpoch();
+  const legacyOwnerEpoch = legAdv.ownerEpoch;
+  const legacyPassRec = await wrapPayloadWithPassphrase({
+    payloadBytes: new TextEncoder().encode(JSON.stringify({
+      version: 1,
+      entropyHex: inputs.entropy,
+      backedUp: true,
+      boardKeys: { '1': '11'.repeat(32) },
+      handle: 'legacy-alice',
+      anonUsedSlots: { '1:board': [4, 2, 4] },
+    })),
+    passphrase: 'old-legacy-passphrase-123',
+    deploymentId: mockConfig.deploymentId,
+    origin: mockConfig.anchor.origin,
+  });
+  await legacyStore.saveOriginBinding(
+    VAULT_PASSPHRASE_PREFIX + d,
+    null,
+    JSON.stringify(legacyPassRec.record),
+    { expectedOwnerEpoch: legacyOwnerEpoch },
+  );
+  const legacyPasskeyStub = JSON.stringify(wrappedPrf.record);
+  await legacyStore.saveOriginBinding(
+    VAULT_PASSKEY_PREFIX + d,
+    null,
+    legacyPasskeyStub,
+    { expectedOwnerEpoch: legacyOwnerEpoch },
+  );
+  const legacyVault = createProtectedMemberVault({
+    config: mockConfig,
+    readPasskeyEnvelope: () => legacyStore.readOriginBinding(VAULT_PASSKEY_PREFIX + d),
+    savePasskeyEnvelope: (prev, next) => legacyStore.saveOriginBinding(VAULT_PASSKEY_PREFIX + d, prev, next, { expectedOwnerEpoch: legacyOwnerEpoch }),
+    readPassphraseEnvelope: () => legacyStore.readOriginBinding(VAULT_PASSPHRASE_PREFIX + d),
+    savePassphraseEnvelope: (prev, next) => legacyStore.saveOriginBinding(VAULT_PASSPHRASE_PREFIX + d, prev, next, { expectedOwnerEpoch: legacyOwnerEpoch }),
+    readVaultEnvelope: () => legacyStore.readOriginBinding(VAULT_ENTRY_PREFIX + d),
+    saveVaultEnvelope: (prev, next) => legacyStore.saveOriginBinding(VAULT_ENTRY_PREFIX + d, prev, next, { expectedOwnerEpoch: legacyOwnerEpoch }),
+    createPasskeyWrapImpl: async ({ payloadBytes }) => wrapPayloadWithPrf({
+      payloadBytes,
+      prfOutput,
+      deploymentId: d,
+      origin,
+      credentialIdHex: credIdHex,
+      prfSalt,
+    }),
+    unlockPasskeyWrapImpl: async ({ record }) => unwrapPayloadWithPrf({
+      record,
+      prfOutput,
+      deploymentId: d,
+      origin,
+    }),
+  });
+  const unlockedLegacy = await legacyVault.unlockWithPassphrase('old-legacy-passphrase-123');
+  assert.deepEqual(unlockedLegacy.anonUsedSlots, { '1:board': [2, 4] });
+  // Rotating the held legacy passphrase succeeds and preserves the untouched legacy passkey envelope!
+  const rotatedRes = await legacyVault.enablePassphrase('new-legacy-passphrase-456');
+  assert.equal(rotatedRes.status, VaultStatus.Saved);
+  assert.equal(await legacyStore.readOriginBinding(VAULT_PASSKEY_PREFIX + d), legacyPasskeyStub);
+  assert.equal(await legacyStore.readOriginBinding(VAULT_ENTRY_PREFIX + d), null);
+  // Attempting to overwrite the unheld legacy passkey still fails closed!
+  await assert.rejects(
+    () => legacyVault.enablePasskey(),
+    /An existing device lock is saved on this browser/u,
+  );
+  // Verify the rotated legacy passphrase unlocks cleanly.
+  legacyVault.lock();
+  const unlockedRotated = await legacyVault.unlockWithPassphrase('new-legacy-passphrase-456');
+  assert.equal(unlockedRotated.handle, 'legacy-alice');
+  assert.deepEqual(unlockedRotated.anonUsedSlots, { '1:board': [2, 4] });
 
   // 4. Pure v1 UX helper checks.
   assert.equal(inspectPrfExtensionResult({ prf: { results: { first: prfOutput.buffer } } }).state, PasskeyPrfState.OutputReady);

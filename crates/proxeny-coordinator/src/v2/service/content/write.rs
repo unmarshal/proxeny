@@ -1,4 +1,5 @@
 use super::*;
+use rusqlite::OptionalExtension;
 
 impl V2Node {
     pub fn create_board_post(
@@ -143,16 +144,52 @@ impl ContentPermit<'_> {
             if kind == ContentKind::Poll {
                 return submission::insert_poll(db, state, s, time);
             }
+            let prev_count: u64 = db
+                .query_row(
+                    "SELECT write_count FROM v2_claim_writes WHERE epoch=? AND kind=? AND claim_seq=?",
+                    params![s.epoch.get(), kind.tag(), s.claim_seq.get()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if prev_count >= MAX_NAMED_CONTENT_WRITES_PER_CLAIM {
+                return Err(Rejection::new(429, "Named write cap exceeded for this epoch").into());
+            }
             db.execute(
-                &format!("INSERT INTO {} VALUES(?,?,?,?,?)", kind.table()),
-                params![
-                    s.epoch.get(),
-                    s.object_id.to_hex(),
-                    s.target_hash.map(|h| h.to_hex()),
-                    s.ciphertext,
-                    time
-                ],
+                "INSERT INTO v2_claim_writes(epoch, kind, claim_seq, write_count) VALUES(?,?,?,1)
+                 ON CONFLICT(epoch, kind, claim_seq) DO UPDATE SET write_count = write_count + 1",
+                params![s.epoch.get(), kind.tag(), s.claim_seq.get()],
             )?;
+            if kind.allows_anonymous() {
+                db.execute(
+                    &format!(
+                        "INSERT INTO {}(epoch, object_id, target_hash, ciphertext, created_at, submission_route) VALUES(?,?,?,?,?,?)",
+                        kind.table()
+                    ),
+                    params![
+                        s.epoch.get(),
+                        s.object_id.to_hex(),
+                        s.target_hash.map(|h| h.to_hex()),
+                        s.ciphertext,
+                        time,
+                        SubmissionRoute::Named.as_str()
+                    ],
+                )?;
+            } else {
+                db.execute(
+                    &format!(
+                        "INSERT INTO {}(epoch, object_id, target_hash, ciphertext, created_at) VALUES(?,?,?,?,?)",
+                        kind.table()
+                    ),
+                    params![
+                        s.epoch.get(),
+                        s.object_id.to_hex(),
+                        s.target_hash.map(|h| h.to_hex()),
+                        s.ciphertext,
+                        time
+                    ],
+                )?;
+            }
             Ok(())
         })?;
         self.rt
@@ -179,13 +216,17 @@ impl ContentPermit<'_> {
                 params![s.epoch.get(), scope, s.nullifier.to_decimal(), time],
             )?;
             db.execute(
-                &format!("INSERT INTO {} VALUES(?,?,?,?,?)", kind.table()),
+                &format!(
+                    "INSERT INTO {}(epoch, object_id, target_hash, ciphertext, created_at, submission_route) VALUES(?,?,?,?,?,?)",
+                    kind.table()
+                ),
                 params![
                     s.epoch.get(),
                     s.object_id.to_hex(),
                     s.target_hash.map(|h| h.to_hex()),
                     s.ciphertext,
-                    time
+                    time,
+                    SubmissionRoute::Anonymous.as_str()
                 ],
             )?;
             Ok(())
