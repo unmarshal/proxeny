@@ -1,12 +1,12 @@
 # Ubiquitous Language
 
-> **Note:** This glossary documents the foundational identity, commitment, and history terms shared by [EVENT.md](../specs/EVENT.md), [DESIGN.md](../specs/DESIGN.md), and [MODEL.md](../specs/MODEL.md). For the active `epoch-derived-v2` protocol vocabulary (`state_log`, `StateLeaf`, `type_heads_pre`, `EnrollmentSeal`, `PersonaClaim`, `PollSeal`, X-Wing key wrapping, and hybrid `Ed25519 + ML-DSA-65` governance), see [OPERATOR_BLIND_V2.md](../specs/OPERATOR_BLIND_V2.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Note:** This glossary documents the legacy `v1` identity, commitment, and history terms shared by [EVENT.md](../specs/EVENT.md), [DESIGN.md](../specs/DESIGN.md), and [MODEL.md](../specs/MODEL.md). For the active `epoch-derived-v2` protocol vocabulary (`state_log`, `StateLeaf`, `type_heads_pre`, `EnrollmentSeal`, `PersonaClaim`, `PollSeal`, X-Wing key wrapping, and hybrid `Ed25519 + ML-DSA-65` governance), see [OPERATOR_BLIND_V2.md](../specs/OPERATOR_BLIND_V2.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Shared vocabulary for the specifications; this glossary
-explains terms, while [EVENT.md](../specs/EVENT.md) alone defines the adopted protocol.
-Terms marked **future** describe proposed functionality, not event requirements.
+Within the legacy `v1` specification set, this glossary explains shared terms while
+[EVENT.md](../specs/EVENT.md) defines the `v1` event contract.
+Terms marked **future** describe proposed `v1` functionality, not event requirements.
 Model-checking terms are defined in [MODEL.md](../specs/MODEL.md#reading-the-model).
-Cryptographic profiles are described in [ARCHITECTURE.md](ARCHITECTURE.md) and the
+Current `v2` cryptographic profiles are described in [ARCHITECTURE.md](ARCHITECTURE.md) and the
 [interop profile](../interop/README.md).
 
 ## Actors and boundaries

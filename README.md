@@ -55,7 +55,7 @@ node scripts/bootstrap-v2.mjs init \
 node scripts/bootstrap-v2.mjs activate --dir ./deploy-out
 ```
 
-- `just wasm-build` compiles `proxeny-core-wasm` deterministically and verifies its SHA-256 against the current host platform's pin in [nix/wasm-core.sha256](nix/wasm-core.sha256) (`aarch64-darwin`, `x86_64-linux`).
+- `just wasm-build` compiles `proxeny-core-wasm` reproducibly per host platform (`aarch64-darwin`, `x86_64-linux`) and verifies its SHA-256 against that platform's entry in [nix/wasm-core.sha256](nix/wasm-core.sha256) (macOS and Linux toolchains currently emit distinct binaries, while each host reproduces its own pinned hash identically between `just wasm-build` and `nix build .#proxeny-core-wasm`).
 - `just web-build` builds the static PWA bundle in `pwa/dist/` with content-addressed, SHA-256-pinned SW shell and ZK circuit artifacts. `scripts/build.mjs` also supports `--app <dir>` for custom frontends importing `@proxeny/sdk` and `@proxeny/pwa`.
 - `nix build .#pwa` produces the self-contained static Member PWA in `result/`; `mkPwa { app = ...; theme = ...; communityJson = ...; v2Circuits = ...; }` supports custom frontends, themes, community configs, and pinned v2 circuit staging.
 

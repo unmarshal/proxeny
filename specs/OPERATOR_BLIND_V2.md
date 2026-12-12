@@ -2,10 +2,18 @@
 
 **2-Boundary Blind Coordination Node, Unified Witnessed Transparency Log, Optional OHTTP Transport, Anti-Lurker Re-Registration, and Cryptographic Read/Write Ban Eviction**
 
-- **Status:** Revision 9.3 — Frozen Protocol Baseline (Option A `SetAdminSet` Open-Epoch Wraps & Exact `f < 2M - N` Quorum)
+- **Status:** Revision 9.3 — Protocol Baseline (with Reference Implementation Alignment Notes below)
 - **Target Profile:** `epoch-derived-v2` (replacing `epoch-derived-v1`)
 - **Scope:** Unifying Transparency Log Norm, Completeness Index, Configurable Witness Tiers, Topology & OHTTP Policy, Key Hierarchy, Governance & Moderation State Machines, Circuits, TLA+ Safety & Liveness, Migration, Performance & Download Budget, and Phase 0 Gates
 - **Audience:** Protocol engineers, zero-knowledge cryptographers, and security auditors
+
+> **Reference Implementation Alignment Notes (current codebase vs. Rev 9.3 baseline):**
+> - **Transport modes:** Only `Direct` transport is implemented today; the Coordinator returns `501` for `Ohttp` and the reference PWA halts on non-`Direct` transport policies.
+> - **Lead window (`OpenEpoch`):** Enforced strictly by `policy.open_epoch_lead_secs_min` / `open_epoch_lead_secs_max` (defaulting to `0..=604800` in `scripts/bootstrap-v2.mjs`, with `"emergency"` waiving the minimum), rather than a hard-coded 3–7 day rule.
+> - **Exact governance payload schemas:** `SetAdminSet` carries an absolute `new_admin_set` plus `open_epoch_key_wraps` (not `add`/`remove` deltas); `SetCheckpointKey` carries `{ new_coord_checkpoint_pk, audited_prefix_size, audited_prefix_root, migration_reason }` with any new origin carried in the detached `["migration", cert, origin, origin_cert]` authorization; `OpenEpoch` carries `epoch_key_commit`, `prev_key_wrap`, `admin_key_wraps`, `audit_checkpoint_size`, `audit_checkpoint_root`, `audit_note_digest`, `ban_entries`, and `read_token_hash` (see §9 precision pins and `crates/proxeny-core/src/v2/payloads.rs`).
+> - **Keys & certificates:** Direct messages wrap to the claim's `kem_pub_e` (no separate `dm_kem` key); `admin_notes_key_version` and `admin_notes_key_hash` are tracked in `AdminSetConfig` without an encrypted admin-notes payload yet; `AdmissionCertPayload` currently verifies classical Ed25519 only (all other Admin/Moderator authority leaves are hybrid `Ed25519 + ML-DSA-65`).
+> - **Client sync & proofs:** The reference client (`sdk/v2/sync.mjs`) fetches contiguous data tiles and replays from genesis, comparing recomputed Merkle roots (proof-based `verify_client_sync` and `verify_below_checkpoint_walks` exist in `proxeny-core` for future fast-path sync). `POST /v2/state-log/reseed` requires `X-Proxeny-Operator-Sig` over `operator_control_statement(..., ["reseed"])`.
+> - **Circuits & witnesses:** Pinned `join_gate`, `claim_gate`, and `ban_chunk_gate` keys currently come from a single-contributor dev Phase-2 setup pending an MPC ceremony; C2SP witness verification and `/v2/state-log/cosign` are implemented (up to 64 witnesses + 1 Coordinator = 65 note signatures), while an external witness daemon is not bundled in this repository.
 
 ---
 
