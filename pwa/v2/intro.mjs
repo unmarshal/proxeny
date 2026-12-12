@@ -1,8 +1,7 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
-import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
-import { digest } from '../../sdk/v2/crypto.mjs';
+import { deriveHkdf, digest } from '../../sdk/v2/crypto.mjs';
 import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { canonical } from '../../sdk/v2/types.mjs';
 
@@ -13,7 +12,8 @@ const GCM_IV_LEN = 12;
 const GCM_TAG_LEN = 16;
 
 export const INTRO_PADDED_PLAINTEXT_BYTES = 2048;
-export const MIN_INTRO_CIPHERTEXT_BYTES = XWING_CT_LEN + GCM_IV_LEN + GCM_TAG_LEN + 1;
+// Matches proxeny_core::v2::intro::MIN_INTRO_CIPHERTEXT_BYTES (12B IV + >=1B plaintext + 16B tag).
+export const MIN_INTRO_CIPHERTEXT_BYTES = GCM_IV_LEN + GCM_TAG_LEN + 1;
 export const MAX_INTRO_CIPHERTEXT_BYTES = 8192;
 export const INTRO_KEY_WRAP_BYTES = XWING_CT_LEN + GCM_IV_LEN + 32 + GCM_TAG_LEN;
 export const MAX_INTRO_NAME_LEN = 120;
@@ -129,28 +129,17 @@ export function deriveIntroHid({ deploymentId, epoch, reqPkHex, respPkHex }) {
 }
 
 /**
- * Derives the depositor's per-handshake 32-byte symmetric key `K` from their private `personaSeed`.
- * Because `K` is NOT wrapped to the peer until `Accept`, cancelling a deposit is cryptographically
- * enforced even against a Coordinator colluding with the peer. Deterministic derivation ensures
- * the depositor can still complete `Accept` after refreshing or switching devices.
+ * Generates a fresh per-deposit random 32-byte symmetric key `K` for stage-1 contact escrow.
+ * Because `K` is unique per deposit (never reused across Cancel + retry in the same term) and
+ * is NOT wrapped to the peer until `Accept`, cancelling a deposit permanently prevents decryption
+ * even if the Coordinator colludes with the peer or a later exchange succeeds.
  */
-export function deriveIntroDepositKey({ personaSeed, deploymentId, epoch, hid, role }) {
-  assertRole(role);
-  const normHid = normalizePkHex(hid, 'hid');
-  if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
-    throw new Error('Expected 32-byte personaSeed');
+export function generateIntroDepositKey(randomBytesFn = randomBytes) {
+  const key = randomBytesFn(32);
+  if (!(key instanceof Uint8Array) || key.length !== 32) {
+    throw new Error('Expected 32-byte random intro deposit key');
   }
-  const domain = canonical([
-    'proxeny-intro-deposit-key-v3',
-    deploymentId,
-    String(BigInt(epoch)),
-    normHid,
-    role,
-  ]);
-  const combined = new Uint8Array(personaSeed.length + domain.length);
-  combined.set(personaSeed, 0);
-  combined.set(domain, personaSeed.length);
-  return sha256(combined);
+  return key;
 }
 
 /**
@@ -202,10 +191,16 @@ export function introActionSigningValue({
       const wrapHash = normalizePkHex(keyWrapHash, 'keyWrapHash');
       return ['proxeny-intro-accept-v3', deploymentId, epStr, normHid, role, reqHash, respHash, wrapHash];
     }
-    case IntroAction.Ack:
-      return ['proxeny-intro-ack-v2', deploymentId, epStr, normHid, role];
-    case IntroAction.Cancel:
-      return ['proxeny-intro-cancel-v2', deploymentId, epStr, normHid, role];
+    case IntroAction.Ack: {
+      const reqHash = normalizePkHex(reqPkgHash, 'reqPkgHash');
+      const respHash = normalizePkHex(respPkgHash, 'respPkgHash');
+      return ['proxeny-intro-ack-v3', deploymentId, epStr, normHid, role, reqHash, respHash];
+    }
+    case IntroAction.Cancel: {
+      const reqHash = reqPkgHash ? normalizePkHex(reqPkgHash, 'reqPkgHash') : '';
+      const respHash = respPkgHash ? normalizePkHex(respPkgHash, 'respPkgHash') : '';
+      return ['proxeny-intro-cancel-v3', deploymentId, epStr, normHid, role, reqHash, respHash];
+    }
     default:
       throw new Error(`Invalid IntroAction: ${String(action)}`);
   }
@@ -239,17 +234,11 @@ export function signIntroAction({
 }
 
 function introKeyWrapKdf(sharedSecret, { deploymentId, epoch, hid, role }) {
-  const domain = canonical([
-    'proxeny-intro-keywrap-kdf-v3',
-    deploymentId,
-    String(BigInt(epoch)),
-    hid.toLowerCase(),
-    role,
-  ]);
-  const combined = new Uint8Array(sharedSecret.length + domain.length);
-  combined.set(sharedSecret, 0);
-  combined.set(domain, sharedSecret.length);
-  return sha256(combined);
+  return deriveHkdf(
+    sharedSecret,
+    ['proxeny-intro-keywrap-kdf-v3', deploymentId, String(BigInt(epoch)), hid.toLowerCase(), role],
+    32,
+  );
 }
 
 function introKeyWrapAad({ deploymentId, epoch, hid, role }) {
@@ -343,19 +332,14 @@ export async function sealIntroContact({
   personaSeed,
   depositKey = null,
   nonce = null,
+  randomBytesFn = randomBytes,
 }) {
   assertRole(role);
   const normHid = normalizePkHex(hid, 'hid');
   if (!(personaSeed instanceof Uint8Array) || personaSeed.length !== 32) {
     throw new Error('Expected 32-byte personaSeed');
   }
-  const keyBytes = depositKey ?? deriveIntroDepositKey({
-    personaSeed,
-    deploymentId,
-    epoch,
-    hid: normHid,
-    role,
-  });
+  const keyBytes = depositKey ?? generateIntroDepositKey(randomBytesFn);
   if (!(keyBytes instanceof Uint8Array) || keyBytes.length !== 32) {
     throw new Error('Expected 32-byte intro depositKey');
   }

@@ -245,6 +245,9 @@ pub fn verify_client_sync_replay(
             }
             .into());
         }
+        if pin.tree_size <= seq.get() && state.prefix_root(pin.tree_size)? != pin.root_hash {
+            return Err(AuditAlarm::ConsistencyProofFailed.into());
+        }
         seq.get()
     } else {
         if pin.tree_size > state.tree_size() || state.prefix_root(pin.tree_size)? != pin.root_hash {
@@ -816,7 +819,10 @@ pub fn evaluate_wrap_batch(
     state.check_proof_keys(vkeys)?;
     let upload = authenticate_wrap_batch(state, &batch, actor, seen_wrap_nullifiers)?;
     for r in &batch.records {
-        recipient(state, r.epoch, r.claim_seq, r.kem_pub_field)?;
+        let claim = recipient(state, r.epoch, r.claim_seq, r.kem_pub_field)?;
+        if state.is_suspended_persona(&claim.persona_pk) {
+            return Err(Rejection::bad("Wrap recipient is suspended"));
+        }
     }
     // All fallible record checks precede replay-table and slot writes.
     let role = match upload {

@@ -162,6 +162,14 @@ fn verify_intro_deposit(
     if claim.persona_pk != keys[s.role.index()] {
         return Err(invalid("Introduction role key does not match author claim"));
     }
+    let peer_pk = keys[s.role.peer().index()];
+    let peer_claimed = state
+        .claims()
+        .values()
+        .any(|c| c.epoch == s.epoch && c.slot == PersonaSlot::Primary && c.persona_pk == peer_pk);
+    if !peer_claimed {
+        return Err(invalid("Unknown peer claim"));
+    }
 
     let binding = IntroDepositBinding {
         deployment_id: state.deployment_id(),
@@ -375,6 +383,12 @@ impl V2Node {
     ) -> super::Result<Value> {
         gate::cap(RouteBodyClass::Standard, body.len())?;
         let mut rt = self.lock();
+        // Both Ack and Cancel perform local erasure and remain permitted after epoch rollover
+        // and while the state log is frozen.
+        let write_policy = match action {
+            IntroAction::Ack | IntroAction::Cancel => WritePolicy::LocalErasure,
+            IntroAction::Accept => WritePolicy::ActiveOnly,
+        };
         Gate {
             epoch: s.epoch,
             scope: PowScope::BlobUpload,
@@ -382,13 +396,8 @@ impl V2Node {
             body,
             credential,
         }
-        .reserve_verification(&mut rt)?;
+        .reserve_verification_with_policy(&mut rt, write_policy)?;
 
-        // Both Ack and Cancel perform local erasure and remain permitted after epoch rollover.
-        let write_policy = match action {
-            IntroAction::Ack | IntroAction::Cancel => WritePolicy::LocalErasure,
-            IntroAction::Accept => WritePolicy::ActiveOnly,
-        };
         let status = rt.sql(write_policy, |db, state, _| {
             if action == IntroAction::Accept && state.live_epoch() != Some(s.epoch) {
                 return Err(invalid("Epoch is not live"));
@@ -434,4 +443,21 @@ impl V2Node {
         }
         Ok(status)
     }
+}
+
+const INTRO_TTL_SECS: u64 = 30 * 86_400;
+
+/// Deletes abandoned or expired `v2_intros` rows older than the 4-epoch read window or `INTRO_TTL_SECS`.
+pub(super) fn expire_stale_intros(
+    db: &Connection,
+    state: &proxeny_core::v2::state::V2ProtocolState,
+    now_secs: u64,
+) -> super::Result<bool> {
+    let min_epoch = state.live_epoch().map_or(0, |e| e.get().saturating_sub(3));
+    let cutoff = now_secs.saturating_sub(INTRO_TTL_SECS);
+    let deleted = db.execute(
+        "DELETE FROM v2_intros WHERE epoch < ?1 OR created_at <= ?2",
+        params![min_epoch, cutoff],
+    )?;
+    Ok(deleted > 0)
 }

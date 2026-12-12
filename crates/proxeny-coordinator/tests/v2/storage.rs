@@ -114,7 +114,11 @@ fn cors_caps_and_error_responses() {
         "epochs/1/migration-wraps",
     ] {
         app.request("POST", path, &headers, vec![0; 1024 * 1024 + 1], 413);
-        let expected = if path.ends_with("/wraps") { 403 } else { 400 };
+        let expected = if path.ends_with("/wraps") || path == "state-log/reseed" {
+            403
+        } else {
+            400
+        };
         app.request("POST", path, &headers, vec![0; 32769], expected);
     }
 }

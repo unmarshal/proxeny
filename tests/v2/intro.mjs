@@ -4,9 +4,9 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import {
-  deriveIntroDepositKey,
   deriveIntroHid,
   deriveIntroView,
+  generateIntroDepositKey,
   INTRO_KEY_WRAP_BYTES,
   IntroAction,
   IntroPhase,
@@ -14,6 +14,7 @@ import {
   IntroRole,
   introActionSigningValue,
   introListSigningValue,
+  MIN_INTRO_CIPHERTEXT_BYTES,
   openAndVerifyIntroContact,
   resolveIntroRoleAndKeys,
   sealIntroContact,
@@ -89,17 +90,18 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   assert.equal(shortSealed.ciphertext.length, longSealed.ciphertext.length, 'Padded escrow ciphertexts must be identical size');
   assert.equal(shortSealed.ciphertext.length, 12 + 2048 + 16);
 
-  // Stage 2 (Accept): deterministically re-derive K and wrap it to actorB's X-Wing key.
-  const rederivedK = deriveIntroDepositKey({
-    personaSeed: actorA.seed,
-    deploymentId: DEPLOYMENT,
-    epoch: 1n,
-    hid: hidA,
-    role: fromA.role,
-  });
-  assert.deepEqual(rederivedK, longSealed.depositKey);
+  // Each deposit MUST generate a fresh random 32-byte key K so cancelling Deposit #1 and
+  // accepting Deposit #2 later in the same epoch can NEVER make Deposit #1 decryptable!
+  assert.notEqual(
+    bytesToHex(shortSealed.depositKey),
+    bytesToHex(longSealed.depositKey),
+    'Per-deposit intro key K must be fresh and random across deposits',
+  );
+  assert.equal(generateIntroDepositKey().length, 32);
+
+  // Stage 2 (Accept): wrap ONLY longSealed's fresh key K2 to actorB's X-Wing key.
   const { keyWrap, keyWrapHash } = await wrapIntroDepositKey({
-    depositKey: rederivedK,
+    depositKey: longSealed.depositKey,
     recipientKemPub: actorB.kem.publicKey,
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -107,6 +109,21 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
     role: fromA.role,
   });
   assert.equal(keyWrap.length, INTRO_KEY_WRAP_BYTES);
+
+  // Wrapped K2 from Deposit #2 MUST NOT decrypt cancelled Deposit #1 (encrypted under fresh K1)!
+  const cannotDecryptCancelled = await openAndVerifyIntroContact({
+    ciphertextHex: bytesToHex(shortSealed.ciphertext),
+    keyWrapHex: bytesToHex(keyWrap),
+    expectedPackageHash: shortSealed.packageHash,
+    recipientSecretKey: actorB.kem.secretKey,
+    senderPkHex: actorA.pkHex,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    hid: hidA,
+    senderRole: fromA.role,
+  });
+  assert.equal(cannotDecryptCancelled.ok, false);
+  assert.equal(cannotDecryptCancelled.reason, IntroRejectReason.DecryptFailed);
 
   const ctHex = bytesToHex(longSealed.ciphertext);
   const wrapHex = bytesToHex(keyWrap);
@@ -246,7 +263,7 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   assert.equal(badHex.reason, IntroRejectReason.InvalidHex);
 
   const tooShort = await openAndVerifyIntroContact({
-    ciphertextHex: 'aa'.repeat(32),
+    ciphertextHex: 'aa'.repeat(MIN_INTRO_CIPHERTEXT_BYTES - 1),
     keyWrapHex: wrapHex,
     expectedPackageHash: longSealed.packageHash,
     recipientSecretKey: actorB.kem.secretKey,
@@ -259,7 +276,7 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
   assert.equal(tooShort.ok, false);
   assert.equal(tooShort.reason, IntroRejectReason.TooShort);
 
-  // Action & List signing payloads match canonical Rust format
+  // Action & List signing payloads match canonical Rust v3 format (binding package hashes to prevent replay)
   const acceptVal = introActionSigningValue({
     deploymentId: DEPLOYMENT,
     epoch: 1n,
@@ -280,6 +297,40 @@ test('intro: canonical role/hid derivation, fixed-size X-Wing sealing, and stric
     longSealed.packageHash,
     keyWrapHash,
   ]);
+  assert.deepEqual(
+    introActionSigningValue({
+      deploymentId: DEPLOYMENT,
+      epoch: 1n,
+      hid: hidA,
+      role: IntroRole.Requester,
+      action: IntroAction.Ack,
+      reqPkgHash: shortSealed.packageHash,
+      respPkgHash: longSealed.packageHash,
+    }),
+    ['proxeny-intro-ack-v3', DEPLOYMENT, '1', hidA, 'requester', shortSealed.packageHash, longSealed.packageHash],
+  );
+  assert.throws(
+    () => introActionSigningValue({
+      deploymentId: DEPLOYMENT,
+      epoch: 1n,
+      hid: hidA,
+      role: IntroRole.Requester,
+      action: IntroAction.Ack,
+    }),
+    /Expected reqPkgHash hex/u,
+  );
+  assert.deepEqual(
+    introActionSigningValue({
+      deploymentId: DEPLOYMENT,
+      epoch: 1n,
+      hid: hidA,
+      role: IntroRole.Requester,
+      action: IntroAction.Cancel,
+      reqPkgHash: shortSealed.packageHash,
+      respPkgHash: null,
+    }),
+    ['proxeny-intro-cancel-v3', DEPLOYMENT, '1', hidA, 'requester', shortSealed.packageHash, ''],
+  );
   assert.deepEqual(
     introListSigningValue({ deploymentId: DEPLOYMENT, epoch: 1n, personaPkHex: actorA.pkHex, timestamp: 120 }),
     ['proxeny-intro-list-v3', DEPLOYMENT, '1', actorA.pkHex, 120],
@@ -374,11 +425,30 @@ test('intro: deriveIntroView projects all 6 phases, vault persists revealedConta
       revealedContacts: {
         [hid]: { peerPkHex, epoch: '1', name: 'Bob', contact: 'bob@example.org', note: 'Hi!' },
       },
+      pendingIntros: {
+        [hid]: { epoch: '1', depositKeyHex: '77'.repeat(32), ownPkgHash: reqHash, acceptedPeerPkgHash: respHash },
+      },
     },
   });
   const loaded = await openVaultRecord({ rawEnvelope: env, deploymentId: DEPLOYMENT, key });
   assert.equal(loaded.revealedContacts[hid].name, 'Bob');
   assert.equal(loaded.revealedContacts[hid].contact, 'bob@example.org');
+  assert.equal(loaded.pendingIntros[hid].depositKeyHex, '77'.repeat(32));
+  assert.equal(loaded.pendingIntros[hid].acceptedPeerPkgHash, respHash);
+
+  await assert.rejects(
+    () => sealVaultRecord({
+      deploymentId: DEPLOYMENT,
+      key,
+      record: {
+        version: 1,
+        entropyHex: '12'.repeat(16),
+        backedUp: true,
+        pendingIntros: { [hid]: { epoch: '1', depositKeyHex: 'bad', ownPkgHash: reqHash } },
+      },
+    }),
+    /Invalid vault pendingIntros entry/u,
+  );
 
   await assert.rejects(
     () => sealVaultRecord({

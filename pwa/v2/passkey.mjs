@@ -7,6 +7,7 @@ const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const HEX_EVEN_RE = /^(?:[0-9a-f]{2})+$/u;
 
 export const PBKDF2_ITERATIONS = 600_000;
+export const MIN_PBKDF2_ITERATIONS = 600_000;
 export const MIN_PASSPHRASE_LENGTH = 8;
 
 export const PasskeyPrfState = Object.freeze({
@@ -130,7 +131,7 @@ export function parsePassphraseWrap(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   if (raw.v !== 1) return null;
   if (
-    !Number.isSafeInteger(raw.iterations) || raw.iterations < 100_000
+    !Number.isSafeInteger(raw.iterations) || raw.iterations < MIN_PBKDF2_ITERATIONS
     || typeof raw.salt !== 'string' || !HEX_16B_RE.test(raw.salt)
     || typeof raw.iv !== 'string' || !HEX_12B_RE.test(raw.iv)
     || typeof raw.ct !== 'string' || raw.ct.length < 32 || !HEX_EVEN_RE.test(raw.ct)
@@ -194,7 +195,7 @@ export async function derivePassphraseAesKey(
   if (!(salt instanceof Uint8Array) || salt.length !== 16) {
     throw new Error('Invalid PBKDF2 salt');
   }
-  if (!Number.isSafeInteger(iterations) || iterations < 100_000) {
+  if (!Number.isSafeInteger(iterations) || iterations < MIN_PBKDF2_ITERATIONS) {
     throw new Error('PBKDF2 iterations below minimum security floor');
   }
   const material = await subtle.importKey('raw', utf8ToBytes(passphrase), 'PBKDF2', false, ['deriveKey']);

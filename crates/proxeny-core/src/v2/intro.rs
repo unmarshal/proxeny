@@ -13,8 +13,9 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
-/// Minimum size for an AES-256-GCM padded escrowed contact packet ciphertext.
-pub const MIN_INTRO_CIPHERTEXT_BYTES: usize = 1120 + 12 + 16 + 1;
+/// Minimum size for a stage-1 AES-256-GCM padded escrowed contact packet ciphertext
+/// (`12B IV + >=1B plaintext + 16B tag`; X-Wing wrapping happens at stage-2 `Accept`).
+pub const MIN_INTRO_CIPHERTEXT_BYTES: usize = 12 + 16 + 1;
 
 /// Maximum size for a padded escrowed contact packet ciphertext.
 pub const MAX_INTRO_CIPHERTEXT_BYTES: usize = 8192;
@@ -286,20 +287,40 @@ pub fn intro_action_signing_value(
                 wrap_hash,
             ]))
         }
-        IntroAction::Ack => Ok(json!([
-            "proxeny-intro-ack-v2",
-            deployment_id,
-            row.epoch,
-            row.hid,
-            role.label(),
-        ])),
-        IntroAction::Cancel => Ok(json!([
-            "proxeny-intro-cancel-v2",
-            deployment_id,
-            row.epoch,
-            row.hid,
-            role.label(),
-        ])),
+        IntroAction::Ack => {
+            let req_hash = row.parties[0]
+                .package_hash
+                .ok_or_else(|| Rejection::new(409, "Both parties must accept first"))?;
+            let resp_hash = row.parties[1]
+                .package_hash
+                .ok_or_else(|| Rejection::new(409, "Both parties must accept first"))?;
+            Ok(json!([
+                "proxeny-intro-ack-v3",
+                deployment_id,
+                row.epoch,
+                row.hid,
+                role.label(),
+                req_hash,
+                resp_hash,
+            ]))
+        }
+        IntroAction::Cancel => {
+            let req_hash = row.parties[0]
+                .package_hash
+                .map_or_else(String::new, |h| h.to_hex());
+            let resp_hash = row.parties[1]
+                .package_hash
+                .map_or_else(String::new, |h| h.to_hex());
+            Ok(json!([
+                "proxeny-intro-cancel-v3",
+                deployment_id,
+                row.epoch,
+                row.hid,
+                role.label(),
+                req_hash,
+                resp_hash,
+            ]))
+        }
     }
 }
 
@@ -555,7 +576,7 @@ mod tests {
         assert_eq!(validate_intro_list_timestamp(1000, 1060), Ok(()));
 
         assert_eq!(
-            hash_intro_ciphertext(&vec![1; MIN_INTRO_CIPHERTEXT_BYTES - 1]),
+            hash_intro_ciphertext(&[1; MIN_INTRO_CIPHERTEXT_BYTES - 1]),
             Err(Rejection::bad("Introduction ciphertext too short"))
         );
         assert_eq!(
@@ -765,7 +786,7 @@ mod tests {
         // Responder Ack -> both acked -> Erased (entire row deleted + WAL scrubbed)!
         assert_eq!(
             decide_intro_action(
-                Some(rec),
+                Some(rec.clone()),
                 IntroRole::Responder,
                 IntroAction::Ack,
                 None,
@@ -773,5 +794,35 @@ mod tests {
             ),
             Ok(IntroActionOutcome::Erased)
         );
+
+        // Ack and Cancel v3 signing payloads MUST bind both package hashes so signatures
+        // cannot be replayed against a later retry between the same pair in the same epoch.
+        let dep: DeploymentId = "test".parse().unwrap();
+        let ack_a =
+            intro_action_signing_value(&dep, IntroRole::Requester, IntroAction::Ack, &rec, None)
+                .unwrap();
+        let cancel_a =
+            intro_action_signing_value(&dep, IntroRole::Requester, IntroAction::Cancel, &rec, None)
+                .unwrap();
+        let mut retry_rec = rec;
+        retry_rec.parties[0].package_hash = Some(Sha256Digest::from_bytes([0xee; 32]));
+        let ack_b = intro_action_signing_value(
+            &dep,
+            IntroRole::Requester,
+            IntroAction::Ack,
+            &retry_rec,
+            None,
+        )
+        .unwrap();
+        let cancel_b = intro_action_signing_value(
+            &dep,
+            IntroRole::Requester,
+            IntroAction::Cancel,
+            &retry_rec,
+            None,
+        )
+        .unwrap();
+        assert_ne!(ack_a, ack_b);
+        assert_ne!(cancel_a, cancel_b);
     }
 }

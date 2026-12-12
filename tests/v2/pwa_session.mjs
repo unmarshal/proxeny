@@ -4151,3 +4151,71 @@ test('ownerEpoch fencing, lock steal + AbortController, fail-closed missing Web 
     prodTab1.dispose();
   }
 });
+
+test('StaleOpenEpochDeadline is a recoverable liveness halt and witnessed k>=1 first boot skips bootstrap.json', async () => {
+  // 1. StaleOpenEpochDeadline halts the live session WITHOUT persisting ORIGIN_ALARM_KEY,
+  //    so reloading once a fresh epoch opens recovers cleanly!
+  const k0Config = makeV2Config();
+  const s0 = v.V2ClientState.fromGenesis(k0Config.genesis);
+  const pItem = policy(s0);
+  const s1 = apply(s0, pItem);
+  const oItem = open(s1);
+  const mockStale = makeMockTransport({ logEntries: [pItem, oItem], stateGenesis: k0Config.genesis });
+  const store = createMemoryV2Store();
+
+  // Boot past the open epoch deadline (nowSec = 101 > deadline 100): halts with StaleLog, does NOT persist alarm!
+  const staleSession = await bootV2Session({
+    config: k0Config,
+    store,
+    transport: mockStale.transport,
+    nowSec: 101,
+    sessionId: 'stale-boot-1',
+    fetchBootstrap: async () => ({ signed_checkpoint: mockStale.signedCheckpoint }),
+  });
+  assert.equal(staleSession.getPosture().gate, SessionGate.HaltedCompromise);
+  assert.equal(staleSession.getPosture().banners.some(b => b.kind === UiBannerKind.StaleLog), true);
+  assert.equal(await store.readAlarm(ORIGIN_ALARM_KEY), null, 'StaleOpenEpochDeadline MUST NOT permanently brick storage');
+  staleSession.dispose();
+
+  // Reloading when clock/epoch is healthy (nowSec = 50 <= deadline 100) recovers cleanly!
+  const recovered = await bootV2Session({
+    config: k0Config,
+    store,
+    transport: mockStale.transport,
+    nowSec: 50,
+    sessionId: 'stale-boot-2',
+    fetchBootstrap: async () => ({ signed_checkpoint: mockStale.signedCheckpoint }),
+  });
+  assert.equal(recovered.getPosture().gate, SessionGate.Ready);
+  recovered.dispose();
+
+  // 2. Witnessed mode (k >= 1) first boot MUST NOT require fetching static bootstrap.json!
+  const witness = { name: 'witness', seed: fill(32, 6) };
+  const witnessPubHex = hex(ed25519.getPublicKey(witness.seed));
+  const wConfig = makeV2Config({
+    k: 1,
+    trustMode: v.WitnessTrustMode.Witnessed,
+    witnesses: [{ name: witness.name, pub_key: witnessPubHex }],
+  });
+  const wState0 = v.V2ClientState.fromGenesis(wConfig.genesis);
+  const wNote0 = checkpoint(wState0, { witnesses: [witness] });
+  let bootstrapFetches = 0;
+  const wSession = await bootV2Session({
+    config: wConfig,
+    store: createMemoryV2Store(),
+    transport: {
+      bootstrap: async () => ({ genesis: wConfig.genesis, signed_checkpoint: wNote0, governance: [], active_gateway: null }),
+      checkpoint: async () => wNote0,
+      checkpointHead: async () => ({ raw: wNote0, controlSeq: 0n }),
+    },
+    nowSec: 50,
+    sessionId: 'witnessed-first-boot',
+    fetchBootstrap: async () => {
+      bootstrapFetches += 1;
+      throw new Error('Witnessed first boot must not depend on static bootstrap.json');
+    },
+  });
+  assert.equal(wSession.getPosture().gate, SessionGate.Ready);
+  assert.equal(bootstrapFetches, 0, 'Witnessed first boot should skip static bootstrap.json fetch');
+  wSession.dispose();
+});

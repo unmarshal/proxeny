@@ -4,11 +4,11 @@ import { LinkPolicy, LinkSurface } from '../../sdk/v2/links.mjs';
 import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { buildInlineConfirmCard, ConfirmTone } from './confirm.mjs';
 import {
-  deriveIntroDepositKey,
   deriveIntroHid,
   deriveIntroView,
   IntroAction,
   IntroPhase,
+  IntroRejectReason,
   MAX_INTRO_CONTACT_LEN,
   MAX_INTRO_NAME_LEN,
   MAX_INTRO_NOTE_LEN,
@@ -122,6 +122,8 @@ export function mountMessagesController({
   onToggleIgnoredPeer,
   onMarkDmsSeen = null,
   onSaveRevealedContact = null,
+  onSavePendingIntro = null,
+  onClearPendingIntro = null,
   onSelectPeer = null,
 }) {
   let active = false;
@@ -220,14 +222,23 @@ export function mountMessagesController({
       introDecryptErrorByHid.delete(hid);
     }
     const savedContact = ctx.vaultRecord?.revealedContacts?.[hid] ?? null;
+    const pendingIntro = ctx.vaultRecord?.pendingIntros?.[hid] ?? null;
     const view = deriveIntroView({ status, role: roleInfo.role, savedContact });
-    if (view.needsDecrypt && view.peerCiphertextHex && view.peerKeyWrapHex && view.peerPkgHash) {
+    if (view.needsDecrypt && view.peerCiphertextHex && view.peerKeyWrapHex) {
+      // Pin expectedPackageHash strictly to the client-persisted hash signed at Accept
+      // (never trust a server-supplied peerPkgHash at release time).
+      const pinnedPeerHash = pendingIntro?.acceptedPeerPkgHash ?? null;
+      if (!pinnedPeerHash) {
+        introDecryptErrorByHid.set(hid, { reason: IntroRejectReason.HashMismatch, peerPkHex, epoch: String(ep) });
+        introOpenHids.add(hid);
+        return;
+      }
       const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
       const viewerKem = deriveEpochKemKeypair(entropy, ctx.config.deploymentId, ep);
       const opened = await openAndVerifyIntroContact({
         ciphertextHex: view.peerCiphertextHex,
         keyWrapHex: view.peerKeyWrapHex,
-        expectedPackageHash: view.peerPkgHash,
+        expectedPackageHash: pinnedPeerHash,
         recipientSecretKey: viewerKem.secretKey,
         senderPkHex: peerPkHex,
         deploymentId: ctx.config.deploymentId,
@@ -256,6 +267,8 @@ export function mountMessagesController({
           hid,
           role: roleInfo.role,
           action: IntroAction.Ack,
+          reqPkgHash: view.reqPkgHash,
+          respPkgHash: view.respPkgHash,
           personaSeed: ctx.identity.personaSeed0,
         });
         const epKeyHex = String(ep) === String(ctx.targetEpoch)
@@ -271,6 +284,9 @@ export function mountMessagesController({
           signature: ackSig,
           credential: ackCred,
         });
+        if (onClearPendingIntro) {
+          await onClearPendingIntro(hid);
+        }
         if (acked?.exists) {
           introStatusByHid.set(hid, acked);
         } else {
@@ -458,8 +474,8 @@ export function mountMessagesController({
           onClick: () => void runBusy('Encrypting & sealing your contact details in escrow…', async () => {
             const ep = liveEp;
             const entropy = hexToBytes(ctx.vaultRecord.entropyHex);
-            // Stage 1 (Deposit): seal under depositor's private handshake key K (not yet wrapped to peer).
-            const { ciphertext } = await sealIntroContact({
+            // Stage 1 (Deposit): seal under a fresh per-deposit random 32-byte key K (not yet wrapped to peer).
+            const { ciphertext, packageHash, depositKey } = await sealIntroContact({
               deploymentId: ctx.config.deploymentId,
               epoch: ep,
               hid: liveHid,
@@ -471,6 +487,14 @@ export function mountMessagesController({
               },
               personaSeed: ctx.identity.personaSeed0,
             });
+            if (onSavePendingIntro) {
+              await onSavePendingIntro(liveHid, {
+                epoch: String(ep),
+                depositKeyHex: bytesToHex(depositKey),
+                ownPkgHash: packageHash,
+                acceptedPeerPkgHash: null,
+              });
+            }
             const nextStatus = await ctx.session.depositIntro({
               epoch: ep,
               hid: liveHid,
@@ -485,7 +509,7 @@ export function mountMessagesController({
             });
             introDraft = { name: '', contact: '', note: '' };
             introOpenHids.add(liveHid);
-            await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid: liveHid, status: nextStatus });
+            await processIntroStatus({ ctx: getContext() ?? ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid: liveHid, status: nextStatus });
             statusMessage = `Encrypted contact details deposited in escrow for ${peerLabel}.`;
           }),
         }),
@@ -511,6 +535,8 @@ export function mountMessagesController({
                     hid,
                     role: roleInfo.role,
                     action: IntroAction.Cancel,
+                    reqPkgHash: view.reqPkgHash,
+                    respPkgHash: view.respPkgHash,
                     personaSeed: ctx.identity.personaSeed0,
                   });
                   const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
@@ -524,7 +550,10 @@ export function mountMessagesController({
                     signature: sig,
                     credential: cred,
                   });
-                  await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
+                  if (onClearPendingIntro) {
+                    await onClearPendingIntro(hid);
+                  }
+                  await processIntroStatus({ ctx: getContext() ?? ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
                   statusMessage = 'Pending contact exchange canceled and erased from escrow.';
                 }),
               };
@@ -584,6 +613,8 @@ export function mountMessagesController({
                     hid,
                     role: roleInfo.role,
                     action: IntroAction.Cancel,
+                    reqPkgHash: view.reqPkgHash,
+                    respPkgHash: view.respPkgHash,
                     personaSeed: ctx.identity.personaSeed0,
                   });
                   const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
@@ -597,7 +628,10 @@ export function mountMessagesController({
                     signature: sig,
                     credential: cred,
                   });
-                  await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
+                  if (onClearPendingIntro) {
+                    await onClearPendingIntro(hid);
+                  }
+                  await processIntroStatus({ ctx: getContext() ?? ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
                   statusMessage = 'Contact exchange canceled and escrowed ciphertext erased.';
                 }),
               };
@@ -630,14 +664,21 @@ export function mountMessagesController({
                 tone: ConfirmTone.Normal,
                 run: () => runBusy('Wrapping decryption key & signing mutual release…', async () => {
                   const ep = activeEp;
-                  // Stage 2 (Accept): wrap the depositor's private handshake key K to the peer's X-Wing key.
-                  const depositKey = deriveIntroDepositKey({
-                    personaSeed: ctx.identity.personaSeed0,
-                    deploymentId: ctx.config.deploymentId,
-                    epoch: ep,
-                    hid,
-                    role: roleInfo.role,
-                  });
+                  // Stage 2 (Accept): load the fresh per-deposit key K persisted on Deposit, pin the
+                  // peer's committed package hash before releasing K, and wrap K to the peer's X-Wing key.
+                  const pending = ctx.vaultRecord?.pendingIntros?.[hid] ?? null;
+                  if (!pending?.depositKeyHex) {
+                    throw new Error('This pending deposit was created on another device or cleared locally. Cancel and deposit again from this device.');
+                  }
+                  const depositKey = hexToBytes(pending.depositKeyHex);
+                  if (onSavePendingIntro) {
+                    await onSavePendingIntro(hid, {
+                      epoch: String(ep),
+                      depositKeyHex: pending.depositKeyHex,
+                      ownPkgHash: pending.ownPkgHash,
+                      acceptedPeerPkgHash: view.peerPkgHash,
+                    });
+                  }
                   const { keyWrap, keyWrapHash } = await wrapIntroDepositKey({
                     depositKey,
                     recipientKemPub: decodeBase64(activePeer.kemPubE),
@@ -666,7 +707,7 @@ export function mountMessagesController({
                     credential: makeReadToken(ctx),
                   });
                   introOpenHids.add(hid);
-                  await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
+                  await processIntroStatus({ ctx: getContext() ?? ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
                   statusMessage = nextStatus.committed
                     ? `Mutual reveal committed! ${peerLabel}'s verified contact details are unlocked below.`
                     : `Release confirmed. Waiting for ${peerLabel} to confirm.`;
@@ -696,6 +737,8 @@ export function mountMessagesController({
                     hid,
                     role: roleInfo.role,
                     action: IntroAction.Cancel,
+                    reqPkgHash: view.reqPkgHash,
+                    respPkgHash: view.respPkgHash,
                     personaSeed: ctx.identity.personaSeed0,
                   });
                   const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
@@ -709,7 +752,10 @@ export function mountMessagesController({
                     signature: sig,
                     credential: cred,
                   });
-                  await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
+                  if (onClearPendingIntro) {
+                    await onClearPendingIntro(hid);
+                  }
+                  await processIntroStatus({ ctx: getContext() ?? ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
                   statusMessage = 'Contact exchange canceled and escrowed deposits erased.';
                 }),
               };
@@ -757,6 +803,8 @@ export function mountMessagesController({
                     hid,
                     role: roleInfo.role,
                     action: IntroAction.Cancel,
+                    reqPkgHash: view.reqPkgHash,
+                    respPkgHash: view.respPkgHash,
                     personaSeed: ctx.identity.personaSeed0,
                   });
                   const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
@@ -770,7 +818,10 @@ export function mountMessagesController({
                     signature: sig,
                     credential: cred,
                   });
-                  await processIntroStatus({ ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
+                  if (onClearPendingIntro) {
+                    await onClearPendingIntro(hid);
+                  }
+                  await processIntroStatus({ ctx: getContext() ?? ctx, epoch: ep, peerPkHex: activePeer.pkHex, roleInfo, hid, status: nextStatus });
                   statusMessage = 'Contact exchange canceled before commit and erased from escrow.';
                 }),
               };
@@ -902,6 +953,8 @@ export function mountMessagesController({
                   hid,
                   role: roleInfo.role,
                   action: IntroAction.Ack,
+                  reqPkgHash: view.reqPkgHash,
+                  respPkgHash: view.respPkgHash,
                   personaSeed: ctx.identity.personaSeed0,
                 });
                 const epKeyHex = ep === liveEp ? ctx.boardKeyHex : ctx.vaultRecord?.boardKeys?.[String(ep)];
@@ -915,6 +968,9 @@ export function mountMessagesController({
                   signature: ackSig,
                   credential: ackCred,
                 });
+                if (onClearPendingIntro) {
+                  await onClearPendingIntro(hid);
+                }
                 introDecryptErrorByHid.delete(hid);
                 introStatusByHid.delete(hid);
                 statusMessage = 'Cleared unreadable deposit from server.';

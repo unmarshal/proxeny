@@ -48,15 +48,11 @@ impl V2Node {
                     payload_digest,
                     ..
                 } => {
-                    if !matches!(
+                    // Include every auth_seq-advancing governance leaf (plus RecoveryExecute) so
+                    // bootstrap_checkpoint_authority never hits an auth_seq gap across OpenEpoch/SetPolicy.
+                    if matches!(
                         kind,
-                        AuthorityGovKind::SetAdminSet
-                            | AuthorityGovKind::SetWitnesses
-                            | AuthorityGovKind::SetCheckpointKey
-                            | AuthorityGovKind::SetRecoveryRoot
-                            | AuthorityGovKind::RecoveryPropose
-                            | AuthorityGovKind::RecoveryCancel
-                            | AuthorityGovKind::RecoveryExecute
+                        AuthorityGovKind::RecoveryPropose | AuthorityGovKind::RecoveryCancel
                     ) {
                         continue;
                     }

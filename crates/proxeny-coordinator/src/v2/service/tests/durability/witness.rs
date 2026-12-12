@@ -68,13 +68,65 @@ fn zero_threshold_serves_the_latest_signed_head_and_filters_bootstrap() {
     let record = AuthorityGovRecord {
         nonce: [1; 16],
         expected_auth_seq: AuthSeq::new(0),
-        payload: AuthorityGovPayload::SetPolicy(g.policy),
+        payload: AuthorityGovPayload::SetPolicy(g.policy.clone()),
     };
     n.submit_governance(&record, GovAuthorization::Quorum(&quorum(&n, &record)))
         .unwrap();
     let bundle = n.bootstrap_bundle().unwrap();
     assert_eq!(bundle.signed_checkpoint, n.checkpoint_at(1).unwrap());
-    assert!(bundle.governance.is_empty());
+    // Bootstrap includes all auth_seq-advancing AuthorityGov leaves so checkpoint
+    // authority replay never hits an auth_seq gap across SetPolicy/OpenEpoch.
+    assert_eq!(bundle.governance.len(), 1);
+
+    let after_policy = head(&n);
+    let rotate = AuthorityGovRecord {
+        nonce: [2; 16],
+        expected_auth_seq: AuthSeq::new(1),
+        payload: AuthorityGovPayload::SetWitnesses {
+            new_witnesses: WitnessSetPayload::new(
+                vec![WitnessEntry {
+                    name: "replacement".into(),
+                    pub_key: pk(4),
+                }],
+                0,
+            )
+            .unwrap(),
+            freeze_tree_size: after_policy.tree_size,
+            prev_checkpoint_root: after_policy.root_hash,
+        },
+    };
+    n.submit_governance(&rotate, GovAuthorization::Quorum(&quorum(&n, &rotate)))
+        .unwrap();
+    let rotated_bundle = n.bootstrap_bundle().unwrap();
+    assert_eq!(rotated_bundle.governance.len(), 2);
+    let decoded = rotated_bundle
+        .governance
+        .iter()
+        .map(|item| {
+            (
+                state_log::decode_state_leaf(&item.leaf.raw_leaf).unwrap(),
+                item.payload.as_slice(),
+                item.leaf.aux_json.as_ref().expect("bootstrap aux json"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let steps = decoded
+        .iter()
+        .map(
+            |(leaf, raw_payload, aux)| proxeny_core::v2::state::BootstrapAuthorityRecord {
+                leaf,
+                raw_payload,
+                aux,
+            },
+        )
+        .collect::<Vec<_>>();
+    let authority = V2ProtocolState::new(g)
+        .unwrap()
+        .bootstrap_checkpoint_authority(&steps)
+        .unwrap()
+        .expect("bootstrap authority should advance across SetPolicy");
+    assert_eq!(authority.witnesses.witnesses().len(), 1);
+    assert_eq!(authority.witnesses.witnesses()[0].name, "replacement");
 }
 
 #[test]

@@ -232,4 +232,22 @@ test('dual-recipient X-Wing direct messages verify sender/recipient, reject eave
   });
   assert.equal(shownIgnored.conversations.length, 1);
   assert.equal(shownIgnored.conversations[0].ignored, true);
+
+  // Multi-byte UTF-8 DM exceeding 32 KiB wire cap MUST fail cleanly before POSTing!
+  await assert.rejects(
+    () => sealDirectMessage({
+      recipientKemPub: bob.kem.publicKey,
+      senderKemPub: alice.kem.publicKey,
+      deploymentId: d,
+      epoch: e,
+      objectId: '77'.repeat(32),
+      threadHash: threadAB,
+      op: DmOp.Message,
+      body: '世'.repeat(4000),
+      senderClaimSeq: alice.claimSeq,
+      recipientClaimSeq: bob.claimSeq,
+      personaSeed: alice.seed,
+    }),
+    /maximum encrypted wire size/u,
+  );
 });

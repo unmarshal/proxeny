@@ -127,7 +127,7 @@ export async function runInit(flags) {
       mod_mute_cap: '10',
       mod_badge_cap: '5',
       pow_bits_default: '18',
-      recovery_lock_secs: '86400',
+      recovery_lock_secs: '1209600',
       open_epoch_lead_secs_min: String(flags['lead-min'] ?? '0'),
       open_epoch_lead_secs_max: String(flags['lead-max'] ?? '604800'),
     },

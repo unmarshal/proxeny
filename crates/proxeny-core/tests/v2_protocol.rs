@@ -4722,6 +4722,63 @@ fn wrap_batch_record_shape_and_authenticated_recipient_are_bound() {
             Err(Rejection::bad(msg))
         );
     }
+    assert_suspended_wrap_recipient_rejected(&mut r, member_batch());
+}
+
+fn assert_suspended_wrap_recipient_rejected(r: &mut Replay, base_batch: WrapBatchBlob) {
+    // Mid-term banned / suspended persona claims must be rejected as wrap recipients.
+    let claim = r.state.claims().get(&n(8)).unwrap();
+    let target_tag = claim.ban_entry.banned_tag;
+    let target_pk_hash = hash(claim.persona_pk.as_bytes());
+    let ban_index = r.state.global_bans().len() as u64;
+    let ban_payload = ModerationPayload::BanHandleTag {
+        epoch: e(42),
+        target_claim_log_seq: n(8),
+        target_tag,
+        target_persona_pk_hash: target_pk_hash,
+        ban_cert_sig: sig(
+            1,
+            &ban_cert_preimage(&d(), e(42), n(8), target_tag, target_pk_hash, ban_index),
+        ),
+        reason: "wrap suspension test".to_owned().try_into().unwrap(),
+    };
+    let ban_leaf = StateLeaf::Moderation {
+        header: r.state.next_header(),
+        epoch: e(42),
+        kind: ban_payload.kind(),
+        payload_digest: canonical_json_digest(&ban_payload).unwrap(),
+        nonce: [0x66; 16],
+    };
+    let ban_msg = ban_payload
+        .signing_value(&d(), &ban_leaf, e(42), ModerationActorRole::Admin)
+        .unwrap();
+    let ban_raw = canonical_json_bytes(&ban_payload).unwrap();
+    let ban_sig = indexed(0, 1, &ban_msg);
+    r.state
+        .apply(
+            &ban_leaf,
+            LeafEvidence::Moderation(&ban_raw, ModerationAuthorization::Admin(&ban_sig)),
+            TimeCheck::HistoricalReplay,
+            &keys(),
+        )
+        .unwrap();
+    let head_after_ban = note(&r.state, "old", 0x44, None);
+    let suspended_batch = admin_batch(base_batch, 1, r.state.auth_seq(), [2; 16]);
+    let raw_suspended = canonical_json_bytes(&suspended_batch).unwrap();
+    assert_eq!(
+        evaluate_wrap_batch(
+            &r.state,
+            &raw_suspended,
+            WrapUploader::Admin {
+                checkpoint: &head_after_ban,
+            },
+            &mut BTreeSet::new(),
+            &mut BTreeSet::new(),
+            &mut BTreeMap::new(),
+            &keys(),
+        ),
+        Err(Rejection::bad("Wrap recipient is suspended"))
+    );
 }
 
 #[test]
@@ -5041,7 +5098,7 @@ fn verify_client_sync_replay_guards_migration() {
         .unwrap();
     rm.now = 2;
     rm.activate(e(42)).unwrap();
-    let mut rm_pin = verify_client_sync_replay(
+    let rm_pin = verify_client_sync_replay(
         &genesis_pin(0),
         &rm.state,
         &note(&rm.state, "old", 0x44, None),
@@ -5113,13 +5170,38 @@ fn verify_client_sync_replay_guards_migration() {
         .latest_audit_tree_size,
         3
     );
-    rm_pin.latest_audit_tree_size = 4;
+    assert_migrated_pin_guards(&rm_pin, &rm.state, &migrated_note, &migrated_anchor);
+}
+
+fn assert_migrated_pin_guards(
+    pin: &ClientSyncPin,
+    state: &V2ProtocolState,
+    migrated_note: &tlog::SignedNote,
+    migrated_anchor: &ClientTrustAnchor,
+) {
+    let mut tampered_root_pin = pin.clone();
+    tampered_root_pin.root_hash = Sha256Digest::from_bytes([0xaa; 32]);
     assert_eq!(
         verify_client_sync_replay(
-            &rm_pin,
-            &rm.state,
-            &migrated_note,
-            &migrated_anchor,
+            &tampered_root_pin,
+            state,
+            migrated_note,
+            migrated_anchor,
+            5,
+            None,
+        ),
+        Err(ApplyError::CompromiseAlarm(
+            AuditAlarm::ConsistencyProofFailed
+        ))
+    );
+    let mut rollback_pin = pin.clone();
+    rollback_pin.latest_audit_tree_size = 4;
+    assert_eq!(
+        verify_client_sync_replay(
+            &rollback_pin,
+            state,
+            migrated_note,
+            migrated_anchor,
             5,
             None,
         ),

@@ -2409,11 +2409,10 @@ impl V2ProtocolState {
             if *kind == AuthorityGovKind::RecoveryExecute {
                 return Ok(None);
             }
-            if !matches!(
+            // RecoveryPropose and RecoveryCancel do not advance auth_seq.
+            if matches!(
                 kind,
-                AuthorityGovKind::SetCheckpointKey
-                    | AuthorityGovKind::SetWitnesses
-                    | AuthorityGovKind::SetAdminSet
+                AuthorityGovKind::RecoveryPropose | AuthorityGovKind::RecoveryCancel
             ) {
                 continue;
             }
@@ -2515,6 +2514,16 @@ impl V2ProtocolState {
                 origin.clone_into(&mut self.origin);
                 Ok(())
             }
+            (
+                P::SetPolicy { .. }
+                | P::OpenEpoch { .. }
+                | P::SetModeratorRoster { .. }
+                | P::RevokeMember { .. }
+                | P::UnrevokeMember { .. }
+                | P::SetTransport { .. }
+                | P::SetRecoveryRoot { .. },
+                GovAuthorization::Quorum(cert),
+            ) => verify_admin_quorum_cert(cert, &self.admin_set, &value),
             _ => Err(Rejection::bad("Incorrect governance authorization")),
         })
     }

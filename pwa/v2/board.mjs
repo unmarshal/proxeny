@@ -6,7 +6,7 @@ import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { decodeBase64, encodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
-import { isModeratedAuthor } from './unread.mjs';
+import { isModeratedAuthor, isObjectHiddenByModeration } from './unread.mjs';
 
 const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const HEX_64B_RE = /^[0-9a-f]{128}$/u;
@@ -17,6 +17,13 @@ export const MAX_SUBJECT_LEN = 140;
 export const MAX_BODY_LEN = 8000;
 export const MAX_CATEGORY_LEN = 48;
 export const MAX_COMMENT_DEPTH = 6;
+// Hex-encoded ciphertext + JSON/proof overhead must stay safely under Coordinator STANDARD_BODY_CAP_BYTES (32 KiB).
+export const MAX_CONTENT_CIPHERTEXT_BYTES = 14_000;
+
+export const PostingPolicy = Object.freeze({
+  HandleRequired: 'handle_required',
+  AllowAnonymous: 'allow_anonymous',
+});
 
 export const BoardContentKind = Object.freeze({
   Board: 'board',
@@ -66,6 +73,7 @@ export const BoardRejectReason = Object.freeze({
   InvalidPayload: 'invalid_payload',
   UnknownAuthorClaim: 'unknown_author_claim',
   AuthorModerated: 'author_moderated',
+  AnonymousDisallowed: 'anonymous_disallowed',
   InvalidAuthorSig: 'invalid_author_sig',
 });
 
@@ -377,7 +385,11 @@ export async function sealBoardPayload({
     aesKey,
     utf8ToBytes(JSON.stringify(envelope)),
   ));
-  return concatBytes(iv, ciphertext);
+  const out = concatBytes(iv, ciphertext);
+  if (out.length > MAX_CONTENT_CIPHERTEXT_BYTES) {
+    throw new Error('Post or reply exceeds the maximum encrypted wire size (try shortening multi-byte text)');
+  }
+  return out;
 }
 
 export const AuthorModerationPolicy = Object.freeze({
@@ -398,6 +410,7 @@ export async function openAndVerifyBoardItem({
   protocolState,
   resolvedHandles = null,
   authorModerationPolicy = AuthorModerationPolicy.DropModerated,
+  postingPolicy = PostingPolicy.AllowAnonymous,
   subtle = globalThis.crypto?.subtle,
 }) {
   if (!rawItem || typeof rawItem !== 'object') {
@@ -408,7 +421,13 @@ export async function openAndVerifyBoardItem({
     ? null
     : (typeof rawItem.target_hash === 'string' ? rawItem.target_hash.toLowerCase() : '');
   const createdAt = Number(rawItem.created_at ?? 0);
-  const modHidden = rawItem.visibility === 'hidden';
+  // Derive moderator visibility strictly from the verified state log (never rawItem.visibility).
+  const modHidden = isObjectHiddenByModeration({
+    protocolState,
+    epoch,
+    objectKind: kind === BoardContentKind.Comments ? 'Comment' : 'Post',
+    objectId,
+  });
   if (!HEX_32B_RE.test(objectId)) {
     return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
   }
@@ -456,7 +475,14 @@ export async function openAndVerifyBoardItem({
   const ep = BigInt(epoch);
 
   // Ephemeral anonymous envelope (v2): zero claimSeq, zero primary persona_pk.
+  // Comments are strictly named (reject v2 on Comments to prevent null-authorPk edit/delete takeover).
   if (envelope.v === 2 && envelope.authorMode === 'anon_ephemeral') {
+    if (kind !== BoardContentKind.Board) {
+      return { ok: false, reason: BoardRejectReason.InvalidPayload };
+    }
+    if (postingPolicy === PostingPolicy.HandleRequired) {
+      return { ok: false, reason: BoardRejectReason.AnonymousDisallowed };
+    }
     const anonEditPkHex = typeof envelope.anonEditPk === 'string' ? envelope.anonEditPk.toLowerCase() : '';
     const anonSigHex = typeof envelope.anonSig === 'string' ? envelope.anonSig.toLowerCase() : '';
     if (!HEX_32B_RE.test(anonEditPkHex) || !HEX_64B_RE.test(anonSigHex)) {
@@ -564,6 +590,12 @@ export async function openAndVerifyBoardItem({
   }
 
   const owned = findOwnedHandle({ resolvedHandles, personaPkHex: authorPkHex });
+  const attribution = fields.attribution === AttributionMode.Anonymous
+    ? AttributionMode.Anonymous
+    : AttributionMode.Handle;
+  if (attribution === AttributionMode.Anonymous && postingPolicy === PostingPolicy.HandleRequired) {
+    return { ok: false, reason: BoardRejectReason.AnonymousDisallowed };
+  }
   return {
     ok: true,
     item: {
@@ -573,9 +605,7 @@ export async function openAndVerifyBoardItem({
       modHidden,
       op: envelope.op,
       fields,
-      attribution: fields.attribution === AttributionMode.Anonymous
-        ? AttributionMode.Anonymous
-        : AttributionMode.Handle,
+      attribution,
       authorClaimSeq: envelope.authorClaimSeq,
       authorPkHex,
       authorHandle: owned?.handle ?? null,
@@ -689,13 +719,13 @@ export function projectBoardThreads({
     } else if (item.op === BoardOp.EditComment) {
       const target = post.commentsById.get(item.fields.targetObjectId);
       if (!target || target.deleted) continue;
-      if (target.authorPkHex !== item.authorPkHex) continue;
+      if (!target.authorPkHex || !item.authorPkHex || target.authorPkHex !== item.authorPkHex) continue;
       target.body = item.fields.body;
       target.editedAt = item.createdAt;
     } else if (item.op === BoardOp.DeleteComment) {
       const target = post.commentsById.get(item.fields.targetObjectId);
       if (!target) continue;
-      if (target.authorPkHex !== item.authorPkHex) continue;
+      if (!target.authorPkHex || !item.authorPkHex || target.authorPkHex !== item.authorPkHex) continue;
       target.deleted = true;
     }
   }

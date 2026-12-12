@@ -164,8 +164,10 @@ function defaultStaticFetchBootstrap(url) {
   });
 }
 
-async function resolveStaticBootstrapSth({ config, fetchBootstrap, pin, bootstrapSth, fOrOriginChanged }) {
-  const needsStaticCheck = config.anchor.thresholdK === 0 || pin === null || fOrOriginChanged;
+async function resolveStaticBootstrapSth({ config, fetchBootstrap, bootstrapSth, fOrOriginChanged }) {
+  // Witnessed mode (k >= 1) verifies first-boot checkpoints via external witness cosignatures
+  // and only needs static bootstrap cross-checking when k === 0 or across a key/origin rotation.
+  const needsStaticCheck = config.anchor.thresholdK === 0 || fOrOriginChanged;
   if (!needsStaticCheck && bootstrapSth !== undefined) {
     return bootstrapSth;
   }
@@ -269,7 +271,11 @@ export async function bootV2Session({
   const storagePersistence = await store.requestPersistentStorage();
   const proverArtifacts = artifacts ?? toProverArtifacts(config);
 
-  const initialStoredAlarm = loadStoredAlarm(await store.readAlarm(ORIGIN_ALARM_KEY));
+  const rawInitialStoredAlarm = loadStoredAlarm(await store.readAlarm(ORIGIN_ALARM_KEY));
+  // StaleOpenEpochDeadline is a recoverable liveness halt, never a permanent device brick.
+  const initialStoredAlarm = rawInitialStoredAlarm?.kind === AuditAlarmKind.StaleOpenEpochDeadline
+    ? null
+    : rawInitialStoredAlarm;
   let storedPinText = await store.readPin(config.deploymentId);
   let pin = loadStrictPin(storedPinText);
   let progress = loadStrictProgress(await store.readProgress(config.deploymentId));
@@ -766,7 +772,7 @@ export async function bootV2Session({
         return;
       }
       let alarmRecord = null;
-      if (err instanceof V2AuditAlarm) {
+      if (err instanceof V2AuditAlarm && err.kind !== AuditAlarmKind.StaleOpenEpochDeadline) {
         alarmRecord = await persistAlarmRecord(err, { notify });
       } else if (err instanceof WasmTrapResetError && previousState && syncResult?.state === previousState) {
         releaseSyncHandle();

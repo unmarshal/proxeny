@@ -92,13 +92,43 @@ fn verified_tiles_and_blobs_reseed_a_rolled_back_database() {
         "blobs": [{"digest": digest, "payload": record["payload"]}],
         "signed_checkpoint": bundle["signed_checkpoint"]
     });
-    let mut bad = recovery.clone();
-    bad["blobs"][0]["payload"] = json!("ff");
-    app.post("state-log/reseed", &bad, &[], 400);
-    app.get("health", &[], 503);
-    app.post("state-log/reseed", &recovery, &[], 200);
+    assert_reseed_auth_and_apply(&app, &g, &bundle, &recovery);
     drop(app);
     assert_eq!(dir.open(&g.deployment_id, || Ok(120)).note(), pin);
+}
+
+fn assert_reseed_auth_and_apply(app: &Client, g: &GenesisConfig, bundle: &Value, recovery: &Value) {
+    let mut bad = recovery.clone();
+    bad["blobs"][0]["payload"] = json!("ff");
+    let ckpt = bundle["signed_checkpoint"].as_str().unwrap();
+    let op_sig = reseed_sig(&g.deployment_id, ckpt, 2);
+    let wrong_sig = reseed_sig(&g.deployment_id, ckpt, 9);
+    assert_eq!(
+        app.post("state-log/reseed", recovery, &[], 403)["error"],
+        "Operator signature required"
+    );
+    assert_eq!(
+        app.post(
+            "state-log/reseed",
+            recovery,
+            &[("x-proxeny-operator-sig", wrong_sig.as_str())],
+            403
+        )["error"],
+        "Invalid operator authorization"
+    );
+    app.post(
+        "state-log/reseed",
+        &bad,
+        &[("x-proxeny-operator-sig", op_sig.as_str())],
+        400,
+    );
+    app.get("health", &[], 503);
+    app.post(
+        "state-log/reseed",
+        recovery,
+        &[("x-proxeny-operator-sig", op_sig.as_str())],
+        200,
+    );
 }
 
 fn verify_sync(
@@ -415,11 +445,16 @@ fn migration_import_requires_a_new_origin_and_transition_at_the_witnessed_head()
         ),
         (late, "Expected checkpoint key transition at witnessed head"),
     ] {
+        let op_sig = reseed_sig(
+            &g.deployment_id,
+            request["signed_checkpoint"].as_str().unwrap(),
+            8,
+        );
         assert_eq!(
             app.post(
                 "state-log/reseed",
                 &request,
-                &[],
+                &[("x-proxeny-operator-sig", op_sig.as_str())],
                 StatusCode::BAD_REQUEST.as_u16()
             )["error"],
             message
@@ -435,7 +470,26 @@ fn migration_import_requires_a_new_origin_and_transition_at_the_witnessed_head()
         );
     }
     let request = migration_request("new-log");
-    app.post("state-log/reseed", &request, &[], StatusCode::OK.as_u16());
+    let op_sig = reseed_sig(
+        &g.deployment_id,
+        request["signed_checkpoint"].as_str().unwrap(),
+        8,
+    );
+    assert_eq!(
+        app.post(
+            "state-log/reseed",
+            &request,
+            &[],
+            StatusCode::FORBIDDEN.as_u16()
+        )["error"],
+        "Operator signature required"
+    );
+    app.post(
+        "state-log/reseed",
+        &request,
+        &[("x-proxeny-operator-sig", op_sig.as_str())],
+        StatusCode::OK.as_u16(),
+    );
     assert_eq!(app.head().origin, "new-log");
 }
 

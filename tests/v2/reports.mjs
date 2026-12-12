@@ -682,14 +682,16 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
   assert.equal(projected.resolvedReports[0].resolvedByKind, 'moderator');
   assert.equal(projected.resolvedReports[0].resolvedByHandle, 'mike-mod');
 
-  // 6. Accused moderator exclusion, anti-self-resolution, and fixed-size report padding!
+  // 6. Accused moderator exclusion (with indistinguishable decoy slot), anti-self-resolution, and fixed-size report padding!
   const recipientsExcludingMod = collectStewardRecipients({
     protocolState,
     targetEpoch: 1n,
     excludePersonaPkHex: mod.pkHex,
   });
-  assert.equal(recipientsExcludingMod.length, 1);
-  assert.equal(recipientsExcludingMod[0].id, 'admin:0');
+  assert.equal(recipientsExcludingMod.length, 2, 'Excluded accused moderator must be replaced by an indistinguishable decoy slot');
+  assert.equal(recipientsExcludingMod.filter(r => !r.isDecoy).length, 1);
+  assert.equal(recipientsExcludingMod.find(r => !r.isDecoy).id, 'admin:0');
+  assert.equal(recipientsExcludingMod.filter(r => r.isDecoy).length, 1);
 
   const modAccusedId = 'f1'.repeat(32);
   const modAccusedCt = await sealAbuseReport({
@@ -814,6 +816,67 @@ test('reports: multi-recipient X-Wing encryption, verified signed contact eviden
     shortPadCt.length,
     reportCt.length,
     'Padded abuse report ciphertexts with the same recipient set must be identical size',
+  );
+  // Decoy-replaced excluded-moderator report MUST be the exact same byte length as full-steward report!
+  assert.equal(
+    modAccusedCt.length,
+    reportCt.length,
+    'Accused-moderator report must match full-steward ciphertext length via decoy slot',
+  );
+
+  // Outer board-key decryption MUST NOT expose plaintext recipient IDs ('admin:0', 'mod:<pk>') to regular members!
+  const outerDomainCheck = canonical(['proxeny-report-board-key-v2', DEPLOYMENT, '1']);
+  const outerCombCheck = new Uint8Array(BOARD_KEY.length + outerDomainCheck.length);
+  outerCombCheck.set(BOARD_KEY, 0);
+  outerCombCheck.set(outerDomainCheck, BOARD_KEY.length);
+  const outerKeyCheck = await globalThis.crypto.subtle.importKey('raw', sha256(outerCombCheck), 'AES-GCM', false, ['decrypt']);
+  const outerPlain = new Uint8Array(await globalThis.crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: modAccusedCt.slice(0, 12), additionalData: canonical(['proxeny-report-outer-v2', DEPLOYMENT, '1', modAccusedId]) },
+    outerKeyCheck,
+    modAccusedCt.slice(12),
+  ));
+  const outerText = new TextDecoder('utf-8', { fatal: false }).decode(outerPlain);
+  assert.equal(outerText.includes('admin:0'), false, 'Outer board-key layer must never leak plaintext admin recipient IDs');
+  assert.equal(outerText.includes(mod.pkHex), false, 'Outer board-key layer must never leak plaintext moderator pubkeys');
+
+  // Binary v3 steward fan-out capacity: 9 stewards fit strictly under 32 KiB wire cap; 10 stewards fail cleanly!
+  const nineRecipients = Array.from({ length: 9 }, (_, i) => ({
+    id: `admin:${i}`,
+    kind: 'admin',
+    index: i,
+    kemPub: adminKem.publicKey,
+    isDecoy: false,
+  }));
+  const nineCt = await sealAbuseReport({
+    boardKey: BOARD_KEY,
+    recipients: nineRecipients,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: 'f5'.repeat(32),
+    targetKind: ReportTargetKind.Member,
+    targetId: offender.pkHex,
+    targetAuthorPkHex: offender.pkHex,
+    reason: ReportReason.Spam,
+    note: 'Nine-steward fan-out test',
+    reporterAttribution: ReportAttribution.Anonymous,
+  });
+  assert.ok(nineCt.length * 2 + 1200 < 32768, `9-steward report wire size (${nineCt.length * 2 + 1200}) must fit under 32 KiB`);
+  const tenRecipients = [...nineRecipients, { id: 'admin:9', kind: 'admin', index: 9, kemPub: adminKem.publicKey, isDecoy: false }];
+  await assert.rejects(
+    () => sealAbuseReport({
+      boardKey: BOARD_KEY,
+      recipients: tenRecipients,
+      deploymentId: DEPLOYMENT,
+      epoch: 1n,
+      objectId: 'f6'.repeat(32),
+      targetKind: ReportTargetKind.Member,
+      targetId: offender.pkHex,
+      targetAuthorPkHex: offender.pkHex,
+      reason: ReportReason.Spam,
+      note: 'Too many stewards',
+      reporterAttribution: ReportAttribution.Anonymous,
+    }),
+    /maximum steward recipient cap/u,
   );
 
   // Unused xwing import guard sanity

@@ -5,10 +5,16 @@ impl Gate<'_> {
         &self,
         rt: &mut NodeRuntime,
     ) -> Result<PreGateDecision> {
-        self.reserve_with(rt, WritePolicy::ActiveOnly, |_, _, _| {
-            Ok((Cost::Verification, ()))
-        })
-        .map(|(decision, ())| decision)
+        self.reserve_verification_with_policy(rt, WritePolicy::ActiveOnly)
+    }
+
+    pub(in crate::v2::service) fn reserve_verification_with_policy(
+        &self,
+        rt: &mut NodeRuntime,
+        policy: WritePolicy,
+    ) -> Result<PreGateDecision> {
+        self.reserve_with(rt, policy, |_, _, _| Ok((Cost::Verification, ())))
+            .map(|(decision, ())| decision)
     }
 
     pub(super) fn reserve_with<T>(

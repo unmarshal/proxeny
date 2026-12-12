@@ -11,8 +11,9 @@ use crate::{Rejection, crypto::canonical_decimal};
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Maximum number of signature lines permitted in a single C2SP signed note.
-pub const MAX_NOTE_SIGNATURES: usize = 64;
+/// Maximum number of signature lines permitted in a single C2SP signed note
+/// (1 Coordinator checkpoint signature + up to 64 configured witness cosignatures).
+pub const MAX_NOTE_SIGNATURES: usize = 65;
 
 /// RFC 6962 §2.1 & C2SP `tlog-checkpoint` empty-tree hash (`SHA-256("")`).
 pub const EMPTY_TREE_ROOT: Sha256Digest = Sha256Digest::from_bytes([
@@ -1285,7 +1286,46 @@ mod tests {
                 .map(|idx| sign_checkpoint_ed25519(&format!("s{idx}.example"), &coord_key, &body))
                 .collect(),
         };
-        assert!(parse_signed_note(&format_signed_note(&too_many_note)).is_err());
+        assert_eq!(
+            parse_signed_note(&format_signed_note(&too_many_note)),
+            Err(crate::Rejection::bad("Too many signed note signatures"))
+        );
+
+        // 1 coordinator signature + 64 witness cosignatures (65 total) must fit and verify.
+        let mut full_witness_keys = Vec::with_capacity(64);
+        let mut full_witness_names = Vec::with_capacity(64);
+        let mut full_sigs = Vec::with_capacity(65);
+        full_sigs.push(c_sig.clone());
+        for idx in 0..64u8 {
+            let wk = SigningKey::from_bytes(&[100u8.wrapping_add(idx); 32]);
+            let wpk = Ed25519PubKeyBytes::from_bytes(wk.verifying_key().to_bytes()).unwrap();
+            let name = format!("w{idx}.example");
+            full_sigs.push(sign_cosignature_v1(&name, &wk, 100 + u64::from(idx), &body));
+            full_witness_names.push(name);
+            full_witness_keys.push(wpk);
+        }
+        let full_witnesses: Vec<WitnessKey<'_>> = full_witness_names
+            .iter()
+            .zip(full_witness_keys.iter())
+            .map(|(name, pub_key)| WitnessKey {
+                name: name.as_str(),
+                pub_key: *pub_key,
+            })
+            .collect();
+        let full_note = parse_signed_note(&format_signed_note(&SignedNote {
+            body: body.format_body(),
+            signatures: full_sigs,
+        }))
+        .unwrap();
+        let full_verified = verify_witnessed_checkpoint(
+            &full_note,
+            "example.com/log",
+            &coord_pk,
+            &full_witnesses,
+            64,
+        )
+        .unwrap();
+        assert_eq!(full_verified.cosignatures.len(), 64);
 
         let witnesses = [
             WitnessKey {

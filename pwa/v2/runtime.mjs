@@ -1079,7 +1079,12 @@ export async function bootV2BrowserRuntime({
         return;
       }
 
-      config = isParsedV2Config(rawConfig) ? rawConfig : parseV2CommunityConfig(rawConfig);
+      const pageOrigin = typeof globalThis.location?.origin === 'string' && /^https?:/iu.test(globalThis.location.origin)
+        ? globalThis.location.origin
+        : null;
+      config = isParsedV2Config(rawConfig)
+        ? rawConfig
+        : parseV2CommunityConfig(rawConfig, { pageOrigin });
 
       const rawTransport = transport ?? createDirectTransport({
         baseUrl: config.coordinatorUrl,

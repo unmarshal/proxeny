@@ -18,10 +18,13 @@ import {
   BoardOp,
   BoardRejectReason,
   BoardVisibility,
+  deriveAnonEditKeypair,
+  deriveAnonReplyKemKeypair,
   hasDisallowedLink,
   nextOutlineIndex,
   openAndVerifyBoardItem,
   openAndVerifyPrivateReply,
+  PostingPolicy,
   projectBoardThreads,
   sealBoardPayload,
   sealPrivateReply,
@@ -531,4 +534,164 @@ test('X-Wing private replies, outline cursor navigation, and link privacy guardr
     policy: LinkPolicy.Disallow,
     surface: LinkSurface.Board,
   }), /Links are disabled/);
+});
+
+test('board security guards: anon comment rejection, verified HideObject modHidden, reader postingPolicy, and UTF-8 wire cap', async () => {
+  const alice = makeActor(0x31, '10', 'alice');
+  const claims = new Map([
+    [10n, { epoch: e, slot: 0, pk: alice.pkHex }],
+  ]);
+  const postId = 'c1'.repeat(32);
+  const commentId = 'c2'.repeat(32);
+  const entropy = fill(16, 0x41);
+  const anonEdit = deriveAnonEditKeypair({ entropy, deploymentId: d, epoch: e, objectId: postId });
+  const anonKem = deriveAnonReplyKemKeypair({ entropy, deploymentId: d, epoch: e, objectId: postId });
+
+  // 1. Anonymous (v2) comment envelopes MUST be rejected by openAndVerifyBoardItem
+  const anonCommentEdit = deriveAnonEditKeypair({ entropy, deploymentId: d, epoch: e, objectId: commentId });
+  const anonCommentCt = await sealBoardPayload({
+    boardKey,
+    deploymentId: d,
+    epoch: e,
+    kind: BoardContentKind.Comments,
+    objectId: commentId,
+    targetHash: postId,
+    op: BoardOp.CreateComment,
+    fields: { body: 'Spoofed anonymous comment', parentCommentId: null },
+    anonEditSeed: anonCommentEdit.seed,
+  });
+  const openedAnonComment = await openAndVerifyBoardItem({
+    rawItem: { object_id: commentId, target_hash: postId, created_at: 100, ciphertext: bytesToHex(anonCommentCt) },
+    kind: BoardContentKind.Comments,
+    boardKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState: { claims },
+  });
+  assert.equal(openedAnonComment.ok, false);
+  assert.equal(openedAnonComment.reason, BoardRejectReason.InvalidPayload);
+
+  // 2. projectBoardThreads MUST ignore null-author EditComment/DeleteComment even on a synthetic null-author comment
+  const projectedNull = projectBoardThreads({
+    postItems: [{
+      objectId: postId, targetHash: null, createdAt: 100, modHidden: false,
+      op: BoardOp.CreatePost, fields: { subject: 'S', body: 'B', category: 'General' },
+      authorClaimSeq: alice.claimSeq, authorPkHex: alice.pkHex, authorHandle: 'alice',
+    }],
+    commentItems: [
+      {
+        objectId: commentId, targetHash: postId, createdAt: 101, modHidden: false,
+        op: BoardOp.CreateComment, fields: { body: 'Original', parentCommentId: null },
+        authorClaimSeq: null, authorPkHex: null, authorHandle: null,
+      },
+      {
+        objectId: 'c3'.repeat(32), targetHash: postId, createdAt: 102, modHidden: false,
+        op: BoardOp.EditComment, fields: { targetObjectId: commentId, body: 'Hijacked' },
+        authorClaimSeq: null, authorPkHex: null, authorHandle: null,
+      },
+      {
+        objectId: 'c4'.repeat(32), targetHash: postId, createdAt: 103, modHidden: false,
+        op: BoardOp.DeleteComment, fields: { targetObjectId: commentId },
+        authorClaimSeq: null, authorPkHex: null, authorHandle: null,
+      },
+    ],
+  });
+  assert.equal(projectedNull[0].comments[0].body, 'Original');
+  assert.equal(projectedNull[0].comments[0].visibility, BoardVisibility.Visible);
+
+  // 3. modHidden MUST come strictly from verified protocolState.moderationLog (ignoring rawItem.visibility lies)
+  const namedPostCt = await sealBoardPayload({
+    boardKey,
+    deploymentId: d,
+    epoch: e,
+    kind: BoardContentKind.Board,
+    objectId: postId,
+    op: BoardOp.CreatePost,
+    fields: { subject: 'Normal post', body: 'Hello', category: 'General' },
+    authorClaimSeq: alice.claimSeq,
+    personaSeed: alice.seed,
+  });
+  const serverLiesHidden = await openAndVerifyBoardItem({
+    rawItem: { object_id: postId, target_hash: null, created_at: 100, visibility: 'hidden', ciphertext: bytesToHex(namedPostCt) },
+    kind: BoardContentKind.Board,
+    boardKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState: { claims, moderationLog: new Map() },
+  });
+  assert.equal(serverLiesHidden.ok, true);
+  assert.equal(serverLiesHidden.item.modHidden, false, 'Must ignore unverified Coordinator visibility=hidden lie');
+
+  const logHidden = await openAndVerifyBoardItem({
+    rawItem: { object_id: postId, target_hash: null, created_at: 100, visibility: 'visible', ciphertext: bytesToHex(namedPostCt) },
+    kind: BoardContentKind.Board,
+    boardKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState: {
+      claims,
+      moderationLog: new Map([
+        [50n, { kind: 'HideObject', epoch: String(e), object_kind: 'Post', object_id: postId, reason: 'spam' }],
+      ]),
+    },
+  });
+  assert.equal(logHidden.ok, true);
+  assert.equal(logHidden.item.modHidden, true, 'Must enforce verified HideObject even when Coordinator claims visible');
+
+  const logUnhidden = await openAndVerifyBoardItem({
+    rawItem: { object_id: postId, target_hash: null, created_at: 100, visibility: 'hidden', ciphertext: bytesToHex(namedPostCt) },
+    kind: BoardContentKind.Board,
+    boardKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState: {
+      claims,
+      moderationLog: new Map([
+        [50n, { kind: 'HideObject', epoch: String(e), object_kind: 'Post', object_id: postId, reason: 'spam' }],
+        [51n, { kind: 'UnhideObject', epoch: String(e), object_kind: 'Post', object_id: postId, reason: 'restored' }],
+      ]),
+    },
+  });
+  assert.equal(logUnhidden.ok, true);
+  assert.equal(logUnhidden.item.modHidden, false, 'Subsequent UnhideObject must clear modHidden');
+
+  // 4. Reader-side PostingPolicy.HandleRequired MUST reject ephemeral anonymous posts
+  const anonPostCt = await sealBoardPayload({
+    boardKey,
+    deploymentId: d,
+    epoch: e,
+    kind: BoardContentKind.Board,
+    objectId: postId,
+    op: BoardOp.CreatePost,
+    fields: { subject: 'Anon post', body: 'Anonymous body', category: 'General', attribution: 'anonymous' },
+    anonEditSeed: anonEdit.seed,
+    anonKemPub: anonKem.publicKey,
+  });
+  const blockedByPolicy = await openAndVerifyBoardItem({
+    rawItem: { object_id: postId, target_hash: null, created_at: 100, ciphertext: bytesToHex(anonPostCt) },
+    kind: BoardContentKind.Board,
+    boardKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState: { claims },
+    postingPolicy: PostingPolicy.HandleRequired,
+  });
+  assert.equal(blockedByPolicy.ok, false);
+  assert.equal(blockedByPolicy.reason, BoardRejectReason.AnonymousDisallowed);
+
+  // 5. Multi-byte UTF-8 body exceeding 32 KiB wire cap MUST fail cleanly before POSTing
+  await assert.rejects(
+    () => sealBoardPayload({
+      boardKey,
+      deploymentId: d,
+      epoch: e,
+      kind: BoardContentKind.Board,
+      objectId: postId,
+      op: BoardOp.CreatePost,
+      fields: { subject: 'Big UTF-8', body: '世'.repeat(5000), category: 'General' },
+      authorClaimSeq: alice.claimSeq,
+      personaSeed: alice.seed,
+    }),
+    /maximum encrypted wire size/u,
+  );
 });

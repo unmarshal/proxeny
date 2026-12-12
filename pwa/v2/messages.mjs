@@ -4,7 +4,7 @@ import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 import { deriveHkdf, digest as sha256Hex } from '../../sdk/v2/crypto.mjs';
 import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
-import { BoardRejectReason, XWING_CIPHERTEXT_BYTES, XWING_PUBKEY_BYTES } from './board.mjs';
+import { BoardRejectReason, MAX_CONTENT_CIPHERTEXT_BYTES, XWING_CIPHERTEXT_BYTES, XWING_PUBKEY_BYTES } from './board.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
 import { isModeratedAuthor } from './unread.mjs';
 
@@ -242,7 +242,11 @@ export async function sealDirectMessage({
     utf8ToBytes(JSON.stringify(envelope)),
   ));
 
-  return concatBytes(recipientSlot, senderSlot, iv, encrypted);
+  const out = concatBytes(recipientSlot, senderSlot, iv, encrypted);
+  if (out.length > MAX_CONTENT_CIPHERTEXT_BYTES) {
+    throw new Error('Direct message exceeds the maximum encrypted wire size (try shortening multi-byte text)');
+  }
+  return out;
 }
 
 /**

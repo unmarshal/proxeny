@@ -219,4 +219,38 @@ test('poll encryption, author signature verification, anonymous ballot encryptio
     entropyHex: inputs.entropy,
     votedPolls: { [pollId]: -1 },
   }), /Invalid vault votedPolls entry/);
+
+  // Fixed-size ballot padding: option 0 (1 digit) and option 11 (2 digits) MUST produce identical ciphertext lengths!
+  const b0 = await sealPollBallot({ boardKey, deploymentId: d, epoch: e, pollId, choiceIndex: 0, optionCount: 12 });
+  const b11 = await sealPollBallot({ boardKey, deploymentId: d, epoch: e, pollId, choiceIndex: 11, optionCount: 12 });
+  assert.equal(b0.length, b11.length, 'Padded ballots must hide option index digit count');
+  assert.equal(b0.length, 12 + 32 + 16);
+  assert.equal((await openPollBallot({ encryptedChoice: b11, boardKey, deploymentId: d, epoch: e, pollId, optionCount: 12 })).choiceIndex, 11);
+
+  // Poll modHidden MUST be derived strictly from verified protocolState.moderationLog (ignoring rawItem.visibility)
+  const pollServerLies = await openAndVerifyPollItem({
+    rawItem: { ...rawPoll, visibility: 'hidden' },
+    boardKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState: { claims: protocolState.claims, moderationLog: new Map() },
+    resolvedHandles,
+  });
+  assert.equal(pollServerLies.ok, true);
+  assert.equal(pollServerLies.poll.modHidden, false);
+  const pollLogHidden = await openAndVerifyPollItem({
+    rawItem: { ...rawPoll, visibility: 'visible' },
+    boardKey,
+    deploymentId: d,
+    epoch: e,
+    protocolState: {
+      claims: protocolState.claims,
+      moderationLog: new Map([
+        [70n, { kind: 'HideObject', epoch: String(e), object_kind: 'Poll', object_id: pollId, reason: 'off-topic' }],
+      ]),
+    },
+    resolvedHandles,
+  });
+  assert.equal(pollLogHidden.ok, true);
+  assert.equal(pollLogHidden.poll.modHidden, true);
 });

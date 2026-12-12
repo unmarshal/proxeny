@@ -6,7 +6,7 @@ import { decodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
 import { AuthorModerationPolicy, BoardRejectReason, deriveBoardContentKey } from './board.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
-import { isModeratedAuthor } from './unread.mjs';
+import { isModeratedAuthor, isObjectHiddenByModeration } from './unread.mjs';
 
 const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const HEX_64B_RE = /^[0-9a-f]{128}$/u;
@@ -17,6 +17,7 @@ export const MAX_POLL_OPTIONS = 12;
 export const MAX_POLL_QUESTION_LEN = 240;
 export const MAX_POLL_OPTION_LEN = 120;
 export const MAX_BALLOT_CIPHERTEXT_BYTES = 256;
+export const BALLOT_PADDED_PLAINTEXT_BYTES = 32;
 
 export const PollStatus = Object.freeze({
   Open: 'open',
@@ -163,7 +164,13 @@ export async function openAndVerifyPollItem({
   }
   const pollId = typeof rawItem.object_id === 'string' ? rawItem.object_id.toLowerCase() : '';
   const createdAt = Number(rawItem.created_at ?? 0);
-  const modHidden = rawItem.visibility === 'hidden';
+  // Derive moderator visibility strictly from verified HideObject/UnhideObject leaves.
+  const modHidden = isObjectHiddenByModeration({
+    protocolState,
+    epoch,
+    objectKind: 'Poll',
+    objectId: pollId,
+  });
   if (!HEX_32B_RE.test(pollId)) {
     return { ok: false, reason: BoardRejectReason.MalformedEnvelope };
   }
@@ -294,10 +301,17 @@ export async function sealPollBallot({
   const voteKey = derivePollVoteKey(boardKey, deploymentId, epoch, pollId);
   const aesKey = await subtle.importKey('raw', voteKey, 'AES-GCM', false, ['encrypt']);
   const aad = pollBallotAad({ deploymentId, epoch, pollId });
+  // Space-pad ballot JSON to fixed 32 bytes so options 0..9 and 10..11 produce identical ciphertext lengths.
+  const ballotJson = utf8ToBytes(JSON.stringify({ c: choiceIndex }));
+  if (ballotJson.length > BALLOT_PADDED_PLAINTEXT_BYTES) {
+    throw new Error('Ballot payload exceeds fixed padded plaintext size');
+  }
+  const paddedBallot = new Uint8Array(BALLOT_PADDED_PLAINTEXT_BYTES).fill(0x20);
+  paddedBallot.set(ballotJson, 0);
   const ct = new Uint8Array(await subtle.encrypt(
     { name: 'AES-GCM', iv, additionalData: aad },
     aesKey,
-    utf8ToBytes(JSON.stringify({ c: choiceIndex })),
+    paddedBallot,
   ));
   const out = concatBytes(iv, ct);
   if (out.length > MAX_BALLOT_CIPHERTEXT_BYTES) {

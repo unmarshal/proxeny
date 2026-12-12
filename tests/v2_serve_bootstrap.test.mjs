@@ -411,6 +411,10 @@ async function exercise(baseUrl, verifyingKeys) {
   assert.equal(reboot.state.liveEpoch, 1n);
   assert.deepEqual(reboot.state.rootHash, member.state.rootHash);
   assert.deepEqual(reboot.state.directory, [directoryId]);
+  // OpenEpoch (leaf 0) is now pre-carried in /v2/bootstrap so checkpoint-authority replay
+  // never hits an auth_seq gap; verify /v2/bootstrap was fetched and /state-log/evidence/0 still serves it.
+  assert.ok(cold.paths.has('/v2/bootstrap'));
+  assert.ok(await cold.transport.leafEvidence(0n));
   assert.ok(cold.paths.has('/v2/state-log/evidence/0'));
   assert.equal(cold.evidence.size, 0);
 

@@ -4,7 +4,9 @@
 import { concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { canonical } from '../../sdk/v2/types.mjs';
 import { signHybridValue, verifyHybridValue } from '../../sdk/v2/wire.mjs';
-import { deriveBoardContentKey } from './board.mjs';
+import { deriveBoardContentKey, PostingPolicy } from './board.mjs';
+
+export { PostingPolicy };
 
 const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const BAD_SINGLELINE_RE = /[\x00-\x1f\x7f]/u;
@@ -13,11 +15,6 @@ const BAD_MULTILINE_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u;
 export const MAX_MOTD_LEN = 600;
 export const MAX_GUIDE_TITLE_LEN = 80;
 export const MAX_GUIDE_BODY_LEN = 16000;
-
-export const PostingPolicy = Object.freeze({
-  HandleRequired: 'handle_required',
-  AllowAnonymous: 'allow_anonymous',
-});
 
 export const CommunitySettingsOp = Object.freeze({
   SetCopy: 'set_community_copy',
@@ -307,7 +304,8 @@ export function projectCommunitySettings({ items = [], config = null } = {}) {
     const epA = BigInt(a.epoch ?? 0);
     const epB = BigInt(b.epoch ?? 0);
     if (epA !== epB) return epA < epB ? -1 : 1;
-    if ((a.createdAt ?? 0) !== (b.createdAt ?? 0)) return (a.createdAt ?? 0) - (b.createdAt ?? 0);
+    // Order strictly by admin-signed updatedAtMs (never Coordinator createdAt) so the
+    // Coordinator cannot roll back settings by backdating or manipulating created_at.
     if ((a.updatedAtMs ?? 0) !== (b.updatedAtMs ?? 0)) return (a.updatedAtMs ?? 0) - (b.updatedAtMs ?? 0);
     return String(a.objectId ?? '').localeCompare(String(b.objectId ?? ''));
   });

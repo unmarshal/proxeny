@@ -1,6 +1,7 @@
 use super::super::AppendFreeze;
 use super::*;
 use proxeny_core::v2::tlog;
+use proxeny_core::v2::types::Ed25519SigBytes;
 use service::{BootstrapRecord, RetainedLeaf};
 
 pub(super) fn health(n: &V2Node, _: &Call) -> Result<Response> {
@@ -98,6 +99,11 @@ pub(super) fn cosign(n: &V2Node, c: &Call) -> Result<Response> {
 }
 
 pub(super) fn reseed(n: &V2Node, c: &Call) -> Result<Response> {
+    let raw_sig = c
+        .header("x-proxeny-operator-sig")?
+        .ok_or_else(|| fail(403, "Operator signature required"))?;
+    let sig =
+        Ed25519SigBytes::from_hex(raw_sig).map_err(|_| fail(403, "Invalid operator signature"))?;
     let v = c.json()?;
     wire::fields(&v, &["leaves", "blobs", "signed_checkpoint"])?;
     let entries = wire::array(&v["leaves"])?;
@@ -116,6 +122,6 @@ pub(super) fn reseed(n: &V2Node, c: &Call) -> Result<Response> {
         ));
     }
     let note = tlog::parse_signed_note(wire::string(&v["signed_checkpoint"])?)?;
-    n.reseed(&leaves, &blobs, &note)?;
+    n.reseed_authorized(&leaves, &blobs, &note, sig)?;
     Ok(ok())
 }

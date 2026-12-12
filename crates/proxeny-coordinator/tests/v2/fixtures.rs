@@ -107,6 +107,22 @@ pub fn digest(bytes: &[u8]) -> Sha256Digest {
     Sha256Digest::from_hex(&proxeny_core::crypto::digest(bytes)).unwrap()
 }
 
+pub fn reseed_sig(
+    deployment_id: &DeploymentId,
+    signed_checkpoint: &str,
+    signer_seed: u8,
+) -> String {
+    let note = tlog::parse_signed_note(signed_checkpoint).unwrap();
+    let body = tlog::CheckpointBody::parse_body(&note.body).unwrap();
+    let stmt = operator_control_statement(
+        deployment_id,
+        body.tree_size,
+        body.root_hash,
+        &json!(["reseed"]),
+    );
+    sig(signer_seed, &stmt).to_hex()
+}
+
 pub fn migration_request(origin: &str) -> Value {
     use proxeny_core::v2::state::{V2ProtocolState, migration_origin_preimage};
     let g = config();

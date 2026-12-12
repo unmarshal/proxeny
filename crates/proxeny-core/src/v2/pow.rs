@@ -203,14 +203,19 @@ impl TenantRateLimiter {
     }
 
     pub fn admit_egress(&mut self, lane: BudgetLane, bytes: u64, now_secs: u64) -> BudgetDecision {
+        // Clamp a single response's egress charge to the bucket capacity so valid large
+        // companion blobs (e.g. EnrollmentSeal / PollSeal) drain the bucket and succeed
+        // after refill rather than deadlocking permanently with `retry_after_secs == u64::MAX`.
         match lane {
             BudgetLane::ReadToken => {
+                let charge = bytes.min(self.read_token_egress.capacity);
                 self.read_token_egress
-                    .admit(bytes, now_secs, self.current_pow_bits(now_secs))
+                    .admit(charge, now_secs, self.current_pow_bits(now_secs))
             }
             BudgetLane::Pow => {
                 let bits = self.record_pow_attempt(now_secs);
-                self.pow_egress.admit(bytes, now_secs, bits)
+                let charge = bytes.min(self.pow_egress.capacity);
+                self.pow_egress.admit(charge, now_secs, bits)
             }
         }
     }
@@ -752,13 +757,15 @@ mod tests {
         assert_eq!(limiter.admit_egress(BudgetLane::ReadToken, 4, 2), denied(1));
         assert_eq!(limiter.admit_groth16(BudgetLane::Pow, 2), allowed);
         assert_eq!(limiter.admit_egress(BudgetLane::ReadToken, 6, 3), allowed);
+        // Oversized single-request blobs clamp cost to bucket capacity so valid
+        // EnrollmentSeal / PollSeal blobs are never permanently deadlocked.
         assert_eq!(
             limiter.admit_egress(BudgetLane::ReadToken, 11, u64::MAX),
-            denied(u64::MAX)
+            allowed
         );
         assert_eq!(
             limiter.admit_egress(BudgetLane::ReadToken, 10, u64::MAX),
-            allowed
+            denied(4)
         );
     }
 

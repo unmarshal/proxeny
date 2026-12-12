@@ -615,6 +615,8 @@ async function initialize({ bundledWasmBindings = null } = {}) {
     },
     onMarkDmsSeen: dmIds => onboarding.markDmsSeen(dmIds),
     onSaveRevealedContact: (hid, entry) => onboarding.saveRevealedContact(hid, entry),
+    onSavePendingIntro: (hid, entry) => onboarding.savePendingIntro(hid, entry),
+    onClearPendingIntro: hid => onboarding.clearPendingIntro(hid),
     onSelectPeer: peerPkHex => {
       activeMessagePeerPk = peerPkHex ?? null;
       updateBrowserHistory({ tab: 'messages', peerPk: activeMessagePeerPk, historyAction: HistoryAction.Push });

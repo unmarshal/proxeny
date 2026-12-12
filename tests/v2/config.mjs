@@ -255,6 +255,20 @@ test('parseV2CommunityConfig enforces every trust, schema, key, URL, and pinned-
       /bootstrapUrl must not share origin with coordinatorUrl/,
     );
   }
+  // Relative ./bootstrap.json MUST also be checked against pageOrigin when provided!
+  assert.throws(
+    () => v.parseV2CommunityConfig(
+      makeV2Config({ coordinatorUrl: 'https://coord.example', bootstrapUrl: './bootstrap.json' }),
+      { pageOrigin: 'https://coord.example' },
+    ),
+    /bootstrapUrl must not share origin with coordinatorUrl/,
+  );
+  assert.doesNotThrow(
+    () => v.parseV2CommunityConfig(
+      makeV2Config({ coordinatorUrl: 'https://coord.example', bootstrapUrl: './bootstrap.json' }),
+      { pageOrigin: 'https://app.example' },
+    ),
+  );
   assert.equal(
     v.parseV2CommunityConfig(makeV2Config({
       coordinatorUrl: 'http://127.0.0.1:8787',

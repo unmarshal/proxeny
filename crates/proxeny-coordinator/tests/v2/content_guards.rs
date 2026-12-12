@@ -552,8 +552,8 @@ fn intro_escrow_http_requires_key_wraps_releases_simultaneously_and_deletes_row_
 
     let ct_req = vec![0xab; MIN_INTRO_CIPHERTEXT_BYTES + 32];
     let ct_resp = vec![0xcd; MIN_INTRO_CIPHERTEXT_BYTES + 32];
-    let wrap_req = vec![0x11; INTRO_KEY_WRAP_BYTES];
-    let wrap_resp = vec![0x22; INTRO_KEY_WRAP_BYTES];
+    let wrap_req = vec![0x11u8; INTRO_KEY_WRAP_BYTES];
+    let wrap_resp = vec![0x22u8; INTRO_KEY_WRAP_BYTES];
     let hash_req = hash_intro_ciphertext(&ct_req).unwrap();
     let hash_resp = hash_intro_ciphertext(&ct_resp).unwrap();
     seed_intro_row(
@@ -631,4 +631,137 @@ fn intro_escrow_http_requires_key_wraps_releases_simultaneously_and_deletes_row_
         )
         .unwrap();
     assert_eq!(remaining, 0);
+}
+
+#[test]
+fn intro_deposit_rejects_unclaimed_peer_key() {
+    use proxeny_core::v2::intro::{
+        IntroDepositBinding, IntroRole, MIN_INTRO_CIPHERTEXT_BYTES, derive_intro_hid,
+        hash_intro_ciphertext, intro_deposit_signing_value,
+    };
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    let claim_seq = enroll_primary(&app, &dir, &g, &TIME);
+    let own_pk = pk(0x33);
+    let unknown_peer_pk = pk(0x99);
+    let (keys, role) = if own_pk.as_bytes() < unknown_peer_pk.as_bytes() {
+        ([own_pk, unknown_peer_pk], IntroRole::Requester)
+    } else {
+        ([unknown_peer_pk, own_pk], IntroRole::Responder)
+    };
+    let hid = derive_intro_hid(&g.deployment_id, epoch(), keys).unwrap();
+    let ct = vec![0xab; MIN_INTRO_CIPHERTEXT_BYTES + 16];
+    let binding = IntroDepositBinding {
+        deployment_id: &g.deployment_id,
+        epoch: epoch(),
+        hid,
+        role,
+        keys,
+        package_hash: hash_intro_ciphertext(&ct).unwrap(),
+        claim_seq,
+        merkle_root: root("commitmentRoot"),
+        nullifier: Bn254Scalar::from_decimal("12345").unwrap(),
+    };
+    assert_eq!(
+        app.post(
+            &format!("epochs/{}/intros/deposit", epoch().get()),
+            &json!({
+                "hid": hid,
+                "role": role.label(),
+                "req_pk": keys[0],
+                "resp_pk": keys[1],
+                "claim_seq": claim_seq,
+                "merkle_root": root("commitmentRoot"),
+                "nullifier": binding.nullifier,
+                "proof": PROOFS["content"]["post"]["proof"],
+                "ciphertext": hex::encode(&ct),
+                "persona_sig": sign_value(&key(0x33), &intro_deposit_signing_value(&binding)),
+            }),
+            &[TOKEN],
+            400
+        )["error"],
+        "Unknown peer claim"
+    );
+}
+
+#[test]
+fn intro_ack_and_cancel_succeed_while_frozen() {
+    use proxeny_core::v2::intro::{
+        INTRO_KEY_WRAP_BYTES, IntroAction, IntroRole, MIN_INTRO_CIPHERTEXT_BYTES, derive_intro_hid,
+        hash_intro_ciphertext,
+    };
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    let _claim = enroll_primary(&app, &dir, &g, &TIME);
+    let (req_seed, resp_seed, keys) = ordered_intro_seeds();
+    let hid = derive_intro_hid(&g.deployment_id, epoch(), keys).unwrap();
+    let ct_req = vec![0xab; MIN_INTRO_CIPHERTEXT_BYTES + 32];
+    let ct_resp = vec![0xcd; MIN_INTRO_CIPHERTEXT_BYTES + 32];
+    let hash_req = hash_intro_ciphertext(&ct_req).unwrap();
+    let hash_resp = hash_intro_ciphertext(&ct_resp).unwrap();
+    seed_intro_row(
+        &dir,
+        &g,
+        hid,
+        keys,
+        Some((hash_req, &ct_req)),
+        Some((hash_resp, &ct_resp)),
+    );
+    let head = app.head();
+    let freeze_stmt = operator_control_statement(
+        &g.deployment_id,
+        head.tree_size,
+        head.root_hash,
+        &json!(["freeze", "witness_transition", "0"]),
+    );
+    app.post(
+        "state-log/freeze",
+        &json!({"reason": "witness_transition"}),
+        &[("x-proxeny-operator-sig", &sig(2, &freeze_stmt).to_hex())],
+        200,
+    );
+    let actor = IntroTestActor {
+        app: &app,
+        g: &g,
+        row: intro_record_for_signing(hid, keys, Some(hash_req), Some(hash_resp)),
+    };
+    assert_eq!(
+        actor.send(
+            IntroAction::Cancel,
+            IntroRole::Requester,
+            req_seed,
+            None,
+            200
+        )["exists"],
+        false
+    );
+
+    seed_intro_row(
+        &dir,
+        &g,
+        hid,
+        keys,
+        Some((hash_req, &ct_req)),
+        Some((hash_resp, &ct_resp)),
+    );
+    let wrap_req = vec![0x11u8; INTRO_KEY_WRAP_BYTES];
+    let wrap_resp = vec![0x22u8; INTRO_KEY_WRAP_BYTES];
+    dir.db(&g.deployment_id)
+        .execute(
+            "UPDATE v2_intros SET req_accepted=1, resp_accepted=1, committed=1, req_key_wrap=?, resp_key_wrap=? WHERE epoch=? AND hid=?",
+            rusqlite::params![wrap_req, wrap_resp, epoch().get(), hid.to_hex()],
+        )
+        .unwrap();
+    assert!(
+        actor.send(IntroAction::Ack, IntroRole::Requester, req_seed, None, 200)["resp_ciphertext"]
+            .is_null()
+    );
+    assert_eq!(
+        actor.send(IntroAction::Ack, IntroRole::Responder, resp_seed, None, 200)["exists"],
+        false
+    );
 }

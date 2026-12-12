@@ -296,6 +296,17 @@ test('community_settings: hybrid Ed25519 + ML-DSA-65 encryption, projection, cle
   assert.equal(projected.guideBody, 'New body');
   assert.equal(projected.postingPolicy, PostingPolicy.AllowAnonymous);
 
+  // Coordinator createdAt rollback resistance: an older admin-signed updatedAtMs with a
+  // Coordinator-inflated createdAt MUST NOT overwrite a newer admin-signed updatedAtMs!
+  const rollbackProjected = projectCommunitySettings({
+    items: [
+      { ...opened1.item, createdAt: 9_999_999_999, updatedAtMs: 1_700_000_000_000 },
+      { ...opened3.item, epoch: '1', createdAt: 1, updatedAtMs: 1_700_000_005_000 },
+    ],
+    config: { motd: 'Static fallback' },
+  });
+  assert.equal(rollbackProjected.guideTitle, 'Updated Guide', 'Admin-signed updatedAtMs must beat Coordinator createdAt');
+
   // 8. Input validation guards
   await assert.rejects(
     () => sealCommunitySetting({
@@ -513,6 +524,65 @@ test('jobs: schema guards, listing auth, X-Wing replies, reveal packets, filters
   const projected = projectJobListings({ items: [openedRole.item, bobEdit.item, bobDel.item] });
   assert.equal(projected.length, 1);
   assert.equal(projected[0].title, 'Senior Counsel', 'Non-author edit/delete must be rejected');
+
+  // Job modHidden MUST derive strictly from verified protocolState.moderationLog (ignoring rawItem.visibility)
+  const jobLiesHidden = await openAndVerifyJobListing({
+    rawItem: { object_id: roleId, created_at: 200, visibility: 'hidden', ciphertext: bytesToHex(roleCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: { claims, moderationLog: new Map() },
+    resolvedHandles,
+  });
+  assert.equal(jobLiesHidden.ok, true);
+  assert.equal(jobLiesHidden.item.modHidden, false);
+  const jobLogHidden = await openAndVerifyJobListing({
+    rawItem: { object_id: roleId, created_at: 200, visibility: 'visible', ciphertext: bytesToHex(roleCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState: {
+      claims,
+      moderationLog: new Map([
+        [80n, { kind: 'HideObject', epoch: '1', object_kind: 'Post', object_id: roleId, reason: 'policy' }],
+      ]),
+    },
+    resolvedHandles,
+  });
+  assert.equal(jobLogHidden.ok, true);
+  assert.equal(jobLogHidden.item.modHidden, true);
+
+  // Reader-side PostingPolicy.HandleRequired MUST reject anonymous job listings!
+  const anonRoleId = 'f8'.repeat(32);
+  const anonRoleCt = await sealJobListing({
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    objectId: anonRoleId,
+    op: JobsOp.CreateListing,
+    fields: {
+      title: 'Anonymous role',
+      body: 'Confidential search.',
+      attribution: 'anonymous',
+      job: {
+        v: 1, kind: JobCardKind.Role, track: 'Legal', experience: ExperienceBand.Senior,
+        work_type: WorkType.FullTime, location: 'Remote', skills: ['privacy'], status: JobStatus.Open,
+      },
+    },
+    authorClaimSeq: '10',
+    personaSeed: alice.seed,
+  });
+  const blockedAnonRole = await openAndVerifyJobListing({
+    rawItem: { object_id: anonRoleId, created_at: 205, ciphertext: bytesToHex(anonRoleCt) },
+    boardKey: BOARD_KEY,
+    deploymentId: DEPLOYMENT,
+    epoch: 1n,
+    protocolState,
+    resolvedHandles,
+    postingPolicy: PostingPolicy.HandleRequired,
+  });
+  assert.equal(blockedAnonRole.ok, false);
+  assert.equal(blockedAnonRole.reason, JobsRejectReason.AnonymousDisallowed);
 
   // Filtering
   assert.equal(filterJobCards(projected, { kind: JobCardKind.Role, track: 'Legal', query: 'oversight' }).length, 1);

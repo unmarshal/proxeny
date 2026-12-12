@@ -401,6 +401,8 @@ export function mountOnboardingController({
       savePasskeyEnvelope: (prev, next) => session.savePasskeyEnvelope(prev, next),
       readPassphraseEnvelope: () => session.readPassphraseEnvelope(),
       savePassphraseEnvelope: (prev, next) => session.savePassphraseEnvelope(prev, next),
+      readVaultEnvelope: () => session.readVaultEnvelope(),
+      saveVaultEnvelope: (prev, next) => session.saveVaultEnvelope(prev, next),
     });
     const vault = {
       ...rawVault,
@@ -3278,6 +3280,33 @@ export function mountOnboardingController({
         throw new Error(`Could not save revealed contact (${saved.status})`);
       }
       render();
+    },
+    async savePendingIntro(hid, entry) {
+      const current = activeVault?.getCached?.();
+      if (!current) throw new Error('Membership is locked');
+      const normHid = String(hid).toLowerCase();
+      const nextMap = {
+        ...(current.pendingIntros ?? {}),
+        [normHid]: {
+          epoch: String(entry.epoch ?? ''),
+          depositKeyHex: String(entry.depositKeyHex).toLowerCase(),
+          ownPkgHash: String(entry.ownPkgHash).toLowerCase(),
+          acceptedPeerPkgHash: entry.acceptedPeerPkgHash ? String(entry.acceptedPeerPkgHash).toLowerCase() : null,
+        },
+      };
+      const saved = await activeVault.save({ ...current, pendingIntros: nextMap });
+      if (saved.status !== VaultStatus.Saved) {
+        throw new Error(`Could not save pending contact exchange state (${saved.status})`);
+      }
+    },
+    async clearPendingIntro(hid) {
+      const current = activeVault?.getCached?.();
+      if (!current) return;
+      const normHid = String(hid).toLowerCase();
+      if (!current.pendingIntros || !(normHid in current.pendingIntros)) return;
+      const nextMap = { ...current.pendingIntros };
+      delete nextMap[normHid];
+      await activeVault.save({ ...current, pendingIntros: nextMap }).catch(() => {});
     },
     getBoardKeyBytes: epoch => {
       const rec = activeVault?.getCached?.();

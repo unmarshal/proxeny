@@ -103,9 +103,18 @@ function canonicalHost(urlObj, { stripWww = true } = {}) {
   return host;
 }
 
-function sharesCoordinatorHost(bootstrapUrl, coordinatorUrl) {
-  if (bootstrapUrl.startsWith('./')) return false;
-  const boot = new URL(bootstrapUrl);
+function sharesCoordinatorHost(bootstrapUrl, coordinatorUrl, pageOrigin = null) {
+  let boot;
+  if (bootstrapUrl.startsWith('./')) {
+    if (!pageOrigin) return false;
+    try {
+      boot = new URL(bootstrapUrl, pageOrigin);
+    } catch {
+      return false;
+    }
+  } else {
+    boot = new URL(bootstrapUrl);
+  }
   const coord = new URL(coordinatorUrl);
   const bootHost = canonicalHost(boot);
   const coordHost = canonicalHost(coord);
@@ -334,7 +343,7 @@ function parsePreAuthAndPresentation(raw, communityName) {
   };
 }
 
-export function parseV2CommunityConfig(raw) {
+export function parseV2CommunityConfig(raw, { pageOrigin = null } = {}) {
   expectObject(raw, [
     'protocolVersion', 'deploymentId', 'communityName', 'coordinatorUrl', 'bootstrapUrl',
     'genesis', 'anchor', 'artifactManifest', 'verifying_key_digests', 'transport',
@@ -351,7 +360,7 @@ export function parseV2CommunityConfig(raw) {
   const bootstrapUrl = raw.bootstrapUrl === undefined
     ? './bootstrap.json'
     : parseServiceUrl(raw.bootstrapUrl, 'bootstrapUrl', { allowRelative: true });
-  if (sharesCoordinatorHost(bootstrapUrl, coordinatorUrl)) {
+  if (sharesCoordinatorHost(bootstrapUrl, coordinatorUrl, pageOrigin)) {
     throw new Error('bootstrapUrl must not share origin with coordinatorUrl');
   }
 

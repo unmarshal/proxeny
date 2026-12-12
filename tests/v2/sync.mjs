@@ -94,7 +94,10 @@ test('a witness change before the checkpoint-key migration cannot authorize the 
     freeze_tree_size: String(first.treeSize), prev_checkpoint_root: hex(first.rootHash) }));
   const migrated = apply(state, migration(state));
   const options = { anchor: { ...witnessed, ...newIdentity }, rawCheckpoint: checkpoint(migrated, { seed: newSeed, witnesses: [witness] }) };
-  assert.throws(() => check(pin, migrated, options), { message: 'Missing witness transition after pin' });
+  // Non-forked pin at `first` fails witness-transition ordering (SetWitnesses preceded migration).
+  assert.throws(() => check(v.pinFromState(first), migrated, options), { message: 'Missing witness transition after pin' });
+  // Forked pin at `second` (different leaf at seq 1 before migration at seq 2) fails prefix consistency!
+  assert.throws(() => check(pin, migrated, options), alarm(A.ConsistencyProofFailed));
 });
 test('checkpoint signature and Merkle root are authenticated before companion reads', async () => {
   let fetchCount = 0;

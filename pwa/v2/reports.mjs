@@ -17,6 +17,15 @@ const GCM_IV_LEN = 12;
 export const MAX_REPORT_NOTE_LEN = 800;
 export const MAX_REPORT_SNIPPET_LEN = 240;
 export const REPORT_PADDED_PLAINTEXT_BYTES = 4096;
+// Binary v3 envelope: 1B version + 16B nonce + 1B count + N * 1196B slots + 12B iv + 4112B innerCt + 28B outer AEAD.
+// 9 slots = 14,934 raw bytes -> 29,868 hex + ~1.2 KiB JSON/proof overhead < 32,768B STANDARD_BODY_CAP_BYTES.
+export const MAX_REPORT_STEWARD_RECIPIENTS = 9;
+const REPORT_BINARY_VERSION = 3;
+const REPORT_NONCE_LEN = 16;
+const REPORT_TAG_LEN = 16;
+const REPORT_XWING_CT_LEN = 1120;
+const REPORT_WRAP_CT_LEN = 48; // 32B DEK + 16B GCM tag
+const REPORT_WRAP_SLOT_LEN = REPORT_TAG_LEN + REPORT_XWING_CT_LEN + GCM_IV_LEN + REPORT_WRAP_CT_LEN; // 1196 bytes
 
 export const ReportOp = Object.freeze({
   SubmitReport: 'submit_report',
@@ -178,16 +187,25 @@ export function collectStewardRecipients({ protocolState, targetEpoch, excludePe
         }
         const pkHex = claim.pk.toLowerCase();
         if (!HEX_32B_RE.test(pkHex)) continue;
-        if (excludedPk && pkHex === excludedPk) continue;
         const pkHash = digest(hexToBytes(pkHex));
         if (!activeModHashes.has(pkHash)) continue;
+        if (excludedPk && pkHex === excludedPk) {
+          // Include a cryptographically indistinguishable decoy slot so neither members
+          // nor the accused moderator can infer from slot count or IDs who was excluded.
+          const decoyId = `decoy:mod:${pkHex}`;
+          if (!seenIds.has(decoyId)) {
+            seenIds.add(decoyId);
+            recipients.push({ id: decoyId, kind: 'decoy', isDecoy: true });
+          }
+          continue;
+        }
         try {
           const kemPub = decodeBase64(claim.kemPubE);
           if (kemPub.length !== 1216) continue;
           const id = `mod:${pkHex}`;
           if (!seenIds.has(id)) {
             seenIds.add(id);
-            recipients.push({ id, kind: 'moderator', pkHex, kemPub });
+            recipients.push({ id, kind: 'moderator', pkHex, kemPub, isDecoy: false });
           }
         } catch { /* Skip malformed key. */ }
       }
@@ -247,17 +265,64 @@ function deriveWrapAesKey(sharedSecret, aad) {
   return sha256(combined);
 }
 
+function computeReportWrapTag({ deploymentId, epoch, objectId, reportNonce, recipientId }) {
+  const preimage = canonical([
+    'proxeny-report-wrap-tag-v3',
+    deploymentId,
+    String(BigInt(epoch)),
+    objectId.toLowerCase(),
+    bytesToHex(reportNonce),
+    recipientId,
+  ]);
+  return sha256(preimage).slice(0, REPORT_TAG_LEN);
+}
+
+function bytesEqual(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function shuffleSlots(slots) {
+  for (let i = slots.length - 1; i > 0; i -= 1) {
+    // Rejection-sampled CSPRNG index avoids modulo bias.
+    const range = i + 1;
+    const limit = 256 - (256 % range);
+    let r;
+    do {
+      r = randomBytes(1)[0];
+    } while (r >= limit);
+    const j = r % range;
+    const tmp = slots[i];
+    slots[i] = slots[j];
+    slots[j] = tmp;
+  }
+}
+
 /**
- * Dual-layer report encryption:
- * 1. Inner layer: multi-recipient X-Wing KEM to Admins + active Moderators (hides reports from regular members).
- * 2. Outer layer: AES-256-GCM keyed by `boardKey` (prevents an operator-blind Coordinator from forging reports
- *    or observing steward recipient metadata).
+ * Dual-layer report encryption (binary v3):
+ * 1. Inner layer: multi-recipient X-Wing KEM to Admins + active Moderators using per-report
+ *    opaque hashed tags, decoy slots for excluded accused moderators, and CSPRNG-shuffled
+ *    fixed-size 1196-byte binary wrap slots (hiding recipient identities and doubling capacity
+ *    under the Coordinator's 32 KiB body cap).
+ * 2. Outer layer: AES-256-GCM keyed by `boardKey` (prevents an operator-blind Coordinator from
+ *    forging reports or observing steward recipient metadata).
  */
 async function sealMultiRecipientPayload({ boardKey, recipients, deploymentId, epoch, objectId, payload }) {
   const reportBoardKey = deriveReportBoardKey(boardKey, deploymentId, epoch);
-  if (!Array.isArray(recipients) || recipients.length === 0) {
+  const realRecipients = Array.isArray(recipients) ? recipients.filter(r => !r?.isDecoy) : [];
+  if (realRecipients.length === 0) {
     throw new Error('No administrator or moderator encryption keys available');
   }
+  if (recipients.length > MAX_REPORT_STEWARD_RECIPIENTS) {
+    throw new Error(`Abuse report exceeds maximum steward recipient cap (${MAX_REPORT_STEWARD_RECIPIENTS})`);
+  }
+  const reportNonce = randomBytes(REPORT_NONCE_LEN);
   const dek = randomBytes(32);
   const iv = randomBytes(GCM_IV_LEN);
   const aad = reportAad({ deploymentId, epoch, objectId });
@@ -275,9 +340,33 @@ async function sealMultiRecipientPayload({ boardKey, recipients, deploymentId, e
     padded,
   ));
 
-  const wraps = [];
+  const slots = [];
   for (const r of recipients) {
+    if (r?.isDecoy) {
+      // Encapsulate to a fresh throwaway X-Wing keypair and encrypt a random 32-byte dummy key
+      // under a random 16-byte tag so decoy slots are cryptographically indistinguishable.
+      const dummyKp = xwing.keygen(randomBytes(32));
+      const encap = xwing.encapsulate(dummyKp.publicKey);
+      const decoyTag = randomBytes(REPORT_TAG_LEN);
+      const dummyAad = reportWrapAad({ deploymentId, epoch, objectId, recipientId: bytesToHex(decoyTag) });
+      const dummyWrapKey = await globalThis.crypto.subtle.importKey(
+        'raw',
+        deriveWrapAesKey(encap.sharedSecret, dummyAad),
+        'AES-GCM',
+        false,
+        ['encrypt'],
+      );
+      const wIv = randomBytes(GCM_IV_LEN);
+      const wCt = new Uint8Array(await globalThis.crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: wIv, additionalData: dummyAad },
+        dummyWrapKey,
+        randomBytes(32),
+      ));
+      slots.push(concatBytes(decoyTag, encap.cipherText, wIv, wCt));
+      continue;
+    }
     const encap = xwing.encapsulate(r.kemPub);
+    const tag = computeReportWrapTag({ deploymentId, epoch, objectId, reportNonce, recipientId: r.id });
     const wAad = reportWrapAad({ deploymentId, epoch, objectId, recipientId: r.id });
     const wrapKey = await globalThis.crypto.subtle.importKey(
       'raw',
@@ -292,20 +381,16 @@ async function sealMultiRecipientPayload({ boardKey, recipients, deploymentId, e
       wrapKey,
       dek,
     ));
-    wraps.push({
-      id: r.id,
-      kemCt: encodeBase64(encap.cipherText),
-      iv: encodeBase64(wIv),
-      ct: encodeBase64(wCt),
-    });
+    slots.push(concatBytes(tag, encap.cipherText, wIv, wCt));
   }
+  shuffleSlots(slots);
 
-  const innerBytes = utf8ToBytes(JSON.stringify({
-    v: 2,
-    iv: encodeBase64(iv),
-    ct: encodeBase64(ct),
-    wraps,
-  }));
+  const header = new Uint8Array(1 + REPORT_NONCE_LEN + 1);
+  header[0] = REPORT_BINARY_VERSION;
+  header.set(reportNonce, 1);
+  header[1 + REPORT_NONCE_LEN] = slots.length;
+  const innerBytes = concatBytes(header, ...slots, iv, ct);
+
   const outerIv = randomBytes(GCM_IV_LEN);
   const outerKey = await globalThis.crypto.subtle.importKey('raw', reportBoardKey, 'AES-GCM', false, ['encrypt']);
   const outerCt = new Uint8Array(await globalThis.crypto.subtle.encrypt(
@@ -801,7 +886,7 @@ export async function openAndVerifyReportItem({
     return { ok: false, reason: ReportRejectReason.DecryptFailed };
   }
 
-  let env;
+  let innerBytes;
   try {
     const rawBytes = hexToBytes(rawItem.ciphertext.toLowerCase());
     if (rawBytes.length < GCM_IV_LEN + 16) {
@@ -811,45 +896,108 @@ export async function openAndVerifyReportItem({
     const outerCt = rawBytes.slice(GCM_IV_LEN);
     const reportBoardKey = deriveReportBoardKey(boardKey, deploymentId, epoch);
     const outerKey = await globalThis.crypto.subtle.importKey('raw', reportBoardKey, 'AES-GCM', false, ['decrypt']);
-    const innerBytes = new Uint8Array(await globalThis.crypto.subtle.decrypt(
+    innerBytes = new Uint8Array(await globalThis.crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: outerIv, additionalData: reportOuterAad({ deploymentId, epoch, objectId }) },
       outerKey,
       outerCt,
     ));
-    env = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(innerBytes));
   } catch {
     return { ok: false, reason: ReportRejectReason.DecryptFailed };
   }
-  if (!env || typeof env !== 'object' || env.v !== 2 || !Array.isArray(env.wraps)) {
-    return { ok: false, reason: ReportRejectReason.BadPayload };
-  }
 
   let dek = null;
-  const keyMap = new Map(stewardKeys.map(k => [k.id, k.secretKey]));
-  for (const wrap of env.wraps) {
-    const sk = keyMap.get(wrap?.id);
-    if (!sk) continue;
+  let innerIv = null;
+  let innerCt = null;
+
+  if (innerBytes.length > 0 && innerBytes[0] === REPORT_BINARY_VERSION) {
+    const headerLen = 1 + REPORT_NONCE_LEN + 1;
+    if (innerBytes.length < headerLen + GCM_IV_LEN + 16) {
+      return { ok: false, reason: ReportRejectReason.BadPayload };
+    }
+    const reportNonce = innerBytes.slice(1, 1 + REPORT_NONCE_LEN);
+    const wrapCount = innerBytes[1 + REPORT_NONCE_LEN];
+    const wrapsEnd = headerLen + wrapCount * REPORT_WRAP_SLOT_LEN;
+    if (wrapCount < 1 || wrapCount > MAX_REPORT_STEWARD_RECIPIENTS || innerBytes.length < wrapsEnd + GCM_IV_LEN + 16) {
+      return { ok: false, reason: ReportRejectReason.BadPayload };
+    }
+    innerIv = innerBytes.slice(wrapsEnd, wrapsEnd + GCM_IV_LEN);
+    innerCt = innerBytes.slice(wrapsEnd + GCM_IV_LEN);
+
+    const expectedTags = stewardKeys.map(k => ({
+      id: k.id,
+      secretKey: k.secretKey,
+      tag: computeReportWrapTag({ deploymentId, epoch, objectId, reportNonce, recipientId: k.id }),
+    }));
+    for (let i = 0; i < wrapCount && !dek; i += 1) {
+      const base = headerLen + i * REPORT_WRAP_SLOT_LEN;
+      const slotTag = innerBytes.slice(base, base + REPORT_TAG_LEN);
+      const match = expectedTags.find(entry => bytesEqual(entry.tag, slotTag));
+      if (!match) continue;
+      try {
+        const kemStart = base + REPORT_TAG_LEN;
+        const ivStart = kemStart + REPORT_XWING_CT_LEN;
+        const ctStart = ivStart + GCM_IV_LEN;
+        const sharedSecret = xwing.decapsulate(innerBytes.slice(kemStart, ivStart), match.secretKey);
+        const wAad = reportWrapAad({ deploymentId, epoch, objectId, recipientId: match.id });
+        const wrapKey = await globalThis.crypto.subtle.importKey(
+          'raw',
+          deriveWrapAesKey(sharedSecret, wAad),
+          'AES-GCM',
+          false,
+          ['decrypt'],
+        );
+        dek = new Uint8Array(await globalThis.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: innerBytes.slice(ivStart, ctStart), additionalData: wAad },
+          wrapKey,
+          innerBytes.slice(ctStart, base + REPORT_WRAP_SLOT_LEN),
+        ));
+      } catch {
+        dek = null;
+      }
+    }
+  } else {
+    // Legacy v2 JSON outer-wrapped format (read compatibility for existing reports).
+    let env;
     try {
-      const sharedSecret = xwing.decapsulate(decodeBase64(wrap.kemCt), sk);
-      const wAad = reportWrapAad({ deploymentId, epoch, objectId, recipientId: wrap.id });
-      const wrapKey = await globalThis.crypto.subtle.importKey(
-        'raw',
-        deriveWrapAesKey(sharedSecret, wAad),
-        'AES-GCM',
-        false,
-        ['decrypt'],
-      );
-      dek = new Uint8Array(await globalThis.crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: decodeBase64(wrap.iv), additionalData: wAad },
-        wrapKey,
-        decodeBase64(wrap.ct),
-      ));
-      break;
+      env = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(innerBytes));
     } catch {
-      dek = null;
+      return { ok: false, reason: ReportRejectReason.DecryptFailed };
+    }
+    if (!env || typeof env !== 'object' || env.v !== 2 || !Array.isArray(env.wraps)) {
+      return { ok: false, reason: ReportRejectReason.BadPayload };
+    }
+    try {
+      innerIv = decodeBase64(env.iv);
+      innerCt = decodeBase64(env.ct);
+    } catch {
+      return { ok: false, reason: ReportRejectReason.BadPayload };
+    }
+    const keyMap = new Map(stewardKeys.map(k => [k.id, k.secretKey]));
+    for (const wrap of env.wraps) {
+      const sk = keyMap.get(wrap?.id);
+      if (!sk) continue;
+      try {
+        const sharedSecret = xwing.decapsulate(decodeBase64(wrap.kemCt), sk);
+        const wAad = reportWrapAad({ deploymentId, epoch, objectId, recipientId: wrap.id });
+        const wrapKey = await globalThis.crypto.subtle.importKey(
+          'raw',
+          deriveWrapAesKey(sharedSecret, wAad),
+          'AES-GCM',
+          false,
+          ['decrypt'],
+        );
+        dek = new Uint8Array(await globalThis.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: decodeBase64(wrap.iv), additionalData: wAad },
+          wrapKey,
+          decodeBase64(wrap.ct),
+        ));
+        break;
+      } catch {
+        dek = null;
+      }
     }
   }
-  if (!dek || dek.length !== 32) {
+  if (!dek || dek.length !== 32 || !innerIv || !innerCt) {
     return { ok: false, reason: ReportRejectReason.DecryptFailed };
   }
 
@@ -858,9 +1006,9 @@ export async function openAndVerifyReportItem({
     const aad = reportAad({ deploymentId, epoch, objectId });
     const aesKey = await globalThis.crypto.subtle.importKey('raw', dek, 'AES-GCM', false, ['decrypt']);
     const pt = new Uint8Array(await globalThis.crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: decodeBase64(env.iv), additionalData: aad },
+      { name: 'AES-GCM', iv: innerIv, additionalData: aad },
       aesKey,
-      decodeBase64(env.ct),
+      innerCt,
     ));
     parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(pt));
   } catch {

@@ -193,12 +193,31 @@ export function mountBoardController({
       const nextBatches = [];
       const allSettingsItems = [];
 
+      const fetchedEpochs = [];
       for (const [ep, boardKey] of epochKeyPairs) {
         const [rawPosts, rawComments] = await Promise.all([
           ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }).catch(() => []),
           ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Comments, credential }).catch(() => []),
         ]);
+        for (const rawItem of rawPosts) {
+          const openedSetting = await openAndVerifyCommunitySetting({
+            rawItem,
+            boardKey,
+            deploymentId: ctx.config.deploymentId,
+            epoch: ep,
+            protocolState: ctx.protocolState,
+          });
+          if (openedSetting.ok) {
+            allSettingsItems.push(openedSetting.item);
+          }
+        }
+        fetchedEpochs.push({ ep, boardKey, rawPosts, rawComments });
+      }
 
+      const projectedSettings = projectCommunitySettings({ items: allSettingsItems, config: ctx.config });
+      const effectivePostingPolicy = projectedSettings.postingPolicy;
+
+      for (const { ep, boardKey, rawPosts, rawComments } of fetchedEpochs) {
         const verifiedPosts = [];
         for (const rawItem of rawPosts) {
           const opened = await openAndVerifyBoardItem({
@@ -209,20 +228,10 @@ export function mountBoardController({
             epoch: ep,
             protocolState: ctx.protocolState,
             resolvedHandles: ctx.resolvedHandles,
+            postingPolicy: effectivePostingPolicy,
           });
           if (opened.ok) {
             verifiedPosts.push(opened.item);
-            continue;
-          }
-          const openedSetting = await openAndVerifyCommunitySetting({
-            rawItem,
-            boardKey,
-            deploymentId: ctx.config.deploymentId,
-            epoch: ep,
-            protocolState: ctx.protocolState,
-          });
-          if (openedSetting.ok) {
-            allSettingsItems.push(openedSetting.item);
           }
         }
 
@@ -236,6 +245,7 @@ export function mountBoardController({
             epoch: ep,
             protocolState: ctx.protocolState,
             resolvedHandles: ctx.resolvedHandles,
+            postingPolicy: effectivePostingPolicy,
           });
           if (opened.ok) verifiedComments.push(opened.item);
         }
@@ -250,7 +260,6 @@ export function mountBoardController({
 
       epochBatches = nextBatches;
       loadedEpochKey = epochKey;
-      const projectedSettings = projectCommunitySettings({ items: allSettingsItems, config: ctx.config });
       onCommunitySettings?.(projectedSettings);
     } catch (err) {
       errorMessage = err?.message || String(err);

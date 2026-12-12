@@ -208,13 +208,22 @@ fn cli_imports_with_only_the_new_key_and_reopens_under_the_new_origin() {
     };
     let frozen = exchange(&mut run("test-log"), GET_HEAD);
     assert_backup_restore_response(&frozen);
-    let body = migration_request("new-log").to_string();
+    let req_val = migration_request("new-log");
+    let body = req_val.to_string();
     for seed_byte in [2, 8] {
         let seed = key(seed_byte).to_bytes();
         assert!(!body.contains(&hex::encode(seed)));
         assert!(!body.contains(&tlog::encode_base64(&seed)));
     }
-    let request = post_request("/v2/state-log/reseed", &body);
+    let op_sig = reseed_sig(
+        &config().deployment_id,
+        req_val["signed_checkpoint"].as_str().unwrap(),
+        8,
+    );
+    let unsigned_request = post_request("/v2/state-log/reseed", &body, None);
+    let denied = exchange(&mut run("test-log"), unsigned_request.as_bytes());
+    assert!(denied.starts_with("HTTP/1.1 403 "), "{denied}");
+    let request = post_request("/v2/state-log/reseed", &body, Some(&op_sig));
     let result = exchange(&mut run("test-log"), request.as_bytes());
     assert!(result.starts_with("HTTP/1.1 200 "), "{result}");
     let result = exchange(
@@ -239,9 +248,12 @@ fn cli_imports_with_only_the_new_key_and_reopens_under_the_new_origin() {
     );
 }
 
-fn post_request(path: &str, body: &str) -> String {
+fn post_request(path: &str, body: &str, operator_sig: Option<&str>) -> String {
+    let sig_header = operator_sig
+        .map(|sig| format!("X-Proxeny-Operator-Sig: {sig}\r\n"))
+        .unwrap_or_default();
     format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{sig_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -276,7 +288,7 @@ fn serve_v2_restore_flag_persists_a_freeze_on_an_intact_copy() {
     };
     let body =
         json!({"record":r,"authorization":["quorum",authority::quorum(&g.deployment_id,&r)]});
-    let append = post_request("/v2/governance", &body.to_string());
+    let append = post_request("/v2/governance", &body.to_string(), None);
     for (args, request) in [
         (vec!["--restored-from-backup"], append.as_bytes()),
         (vec![], GET_HEAD),

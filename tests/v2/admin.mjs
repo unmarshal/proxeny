@@ -475,6 +475,21 @@ test('Direct-Admit member SAS challenge + confirmation receipt and peer wrap sel
   });
   assert.deepEqual(selected, [20n, 25n]);
 
+  // Suspended/banned claims MUST be excluded from peer wrap selection!
+  const bannedPk = 'aa'.repeat(32);
+  const claimsWithBan = new Map([
+    [10n, { epoch: 2n, slot: 0, pk: '11'.repeat(32), tagNonce: 1n, tag: 100n }],
+    [12n, { epoch: 2n, slot: 0, pk: bannedPk, tagNonce: 2n, tag: 200n }],
+    [18n, { epoch: 2n, slot: 0, pk: '33'.repeat(32), tagNonce: 3n, tag: 300n }],
+  ]);
+  const selectedSkipBanned = selectUnwrappedPeerClaims({
+    protocolState: { claims: claimsWithBan, globalBans: [[2n, 200n]] },
+    epoch: 2n,
+    bitmapBytes: new Uint8Array([0]),
+    maxCount: 3,
+  });
+  assert.deepEqual(selectedSkipBanned, [10n, 18n]);
+
   // Negative selector guards: out-of-range maxCount and non-Uint8Array bitmap fail closed.
   assert.throws(
     () => selectUnwrappedPeerClaims({ protocolState: { claims }, epoch: 2n, maxCount: 4 }),

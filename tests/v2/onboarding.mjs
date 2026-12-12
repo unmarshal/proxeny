@@ -167,6 +167,7 @@ test('encrypted member vault uses non-extractable WebCrypto AES-GCM with deploym
     seenDmIds: [],
     seenJobsReplyIds: [],
     revealedContacts: {},
+    pendingIntros: {},
   };
   const sealed = await sealVaultRecord({ record, deploymentId: d, key });
   assert.equal(sealed.includes(inputs.entropy), false, 'Ciphertext must never contain plaintext entropy');
@@ -760,6 +761,8 @@ test('passkey PRF wrap, PBKDF2-600k passphrase wrap, protected vault lock/fencin
   });
   assert.equal(wrappedPass.record.iterations, 600_000);
   assert.equal(parsePassphraseWrap({ ...wrappedPass.record, iterations: 1000 }), null);
+  assert.equal(parsePassphraseWrap({ ...wrappedPass.record, iterations: 100_000 }), null);
+  assert.equal(parsePassphraseWrap({ ...wrappedPass.record, iterations: 599_999 }), null);
 
   const unwrappedPass = await unwrapPayloadWithPassphrase({
     record: wrappedPass.record,
@@ -792,6 +795,8 @@ test('passkey PRF wrap, PBKDF2-600k passphrase wrap, protected vault lock/fencin
     savePasskeyEnvelope: (prev, next) => store.saveOriginBinding(VAULT_PASSKEY_PREFIX + d, prev, next, { expectedOwnerEpoch: ownerEpoch }),
     readPassphraseEnvelope: () => store.readOriginBinding(VAULT_PASSPHRASE_PREFIX + d),
     savePassphraseEnvelope: (prev, next) => store.saveOriginBinding(VAULT_PASSPHRASE_PREFIX + d, prev, next, { expectedOwnerEpoch: ownerEpoch }),
+    readVaultEnvelope: () => store.readOriginBinding(VAULT_ENTRY_PREFIX + d),
+    saveVaultEnvelope: (prev, next) => store.saveOriginBinding(VAULT_ENTRY_PREFIX + d, prev, next, { expectedOwnerEpoch: ownerEpoch }),
     createPasskeyWrapImpl: async ({ payloadBytes }) => wrapPayloadWithPrf({
       payloadBytes,
       prfOutput,
@@ -847,9 +852,28 @@ test('passkey PRF wrap, PBKDF2-600k passphrase wrap, protected vault lock/fencin
   const unlockedByKey = await v2.unlockWithPasskey();
   assert.equal(unlockedByKey.handle, 'alice-2');
 
+  // Master-DEK dual-envelope sync: saving while unlocked by Passkey ONLY MUST be visible
+  // when later unlocking via Passphrase ONLY (zero dual-envelope drift!).
+  assert.equal(
+    (await v2.save({
+      ...v2.getCached(),
+      handle: 'alice-3',
+      boardKeys: { '42': '33'.repeat(32), '43': '44'.repeat(32) },
+    })).status,
+    VaultStatus.Saved,
+  );
+  v2.lock();
+  const v3 = makeVault(ep1);
+  const syncedByPass = await v3.unlockWithPassphrase('my-secret-passphrase');
+  assert.equal(syncedByPass.handle, 'alice-3');
+  assert.equal(syncedByPass.boardKeys['43'], '44'.repeat(32));
+  v3.lock();
+  const v2Reopen = makeVault(ep1);
+  await v2Reopen.unlockWithPasskey();
+
   // Stale ownerEpoch is fenced out on passkey/passphrase writes.
   await store.advanceOwnerEpoch();
-  assert.equal((await v2.save({ ...v2.getCached(), handle: 'stale' })).status, VaultStatus.Fenced);
+  assert.equal((await v2Reopen.save({ ...v2Reopen.getCached(), handle: 'stale' })).status, VaultStatus.Fenced);
 
   // 4. Pure v1 UX helper checks.
   assert.equal(inspectPrfExtensionResult({ prf: { results: { first: prfOutput.buffer } } }).state, PasskeyPrfState.OutputReady);

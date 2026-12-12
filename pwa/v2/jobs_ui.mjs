@@ -202,6 +202,7 @@ export function mountJobsController({
         [ctx.identity?.personaPk0Hex, ctx.identity?.persistentPersonaPk0Hex].filter(Boolean),
       );
 
+      const effectivePostingPolicy = ctx.communitySettings?.postingPolicy ?? PostingPolicy.HandleRequired;
       for (const [ep, boardKey] of epochKeyPairs) {
         const [rawBoard, rawResponses] = await Promise.all([
           ctx.session.readAllContent({ epoch: ep, kind: BoardContentKind.Board, credential }).catch(() => []),
@@ -218,6 +219,7 @@ export function mountJobsController({
             epoch: ep,
             protocolState: ctx.protocolState,
             resolvedHandles: ctx.resolvedHandles,
+            postingPolicy: effectivePostingPolicy,
           });
           if (opened.ok) {
             allListings.push(opened.item);

@@ -492,6 +492,34 @@ export function normalizeVaultRecord(raw) {
       };
     }
   }
+  const pendingIntros = {};
+  if (raw.pendingIntros != null) {
+    if (typeof raw.pendingIntros !== 'object' || Array.isArray(raw.pendingIntros)) {
+      throw new Error('Invalid vault pendingIntros map');
+    }
+    for (const [hid, entry] of Object.entries(raw.pendingIntros)) {
+      const normHid = hid.toLowerCase();
+      if (
+        !HEX_32B_RE.test(normHid)
+        || !entry
+        || typeof entry !== 'object'
+        || Array.isArray(entry)
+        || typeof entry.depositKeyHex !== 'string'
+        || !HEX_32B_RE.test(entry.depositKeyHex.toLowerCase())
+        || typeof entry.ownPkgHash !== 'string'
+        || !HEX_32B_RE.test(entry.ownPkgHash.toLowerCase())
+        || (entry.acceptedPeerPkgHash != null && (typeof entry.acceptedPeerPkgHash !== 'string' || !HEX_32B_RE.test(entry.acceptedPeerPkgHash.toLowerCase())))
+      ) {
+        throw new Error('Invalid vault pendingIntros entry');
+      }
+      pendingIntros[normHid] = {
+        epoch: entry.epoch != null ? String(entry.epoch) : '',
+        depositKeyHex: entry.depositKeyHex.toLowerCase(),
+        ownPkgHash: entry.ownPkgHash.toLowerCase(),
+        acceptedPeerPkgHash: entry.acceptedPeerPkgHash ? entry.acceptedPeerPkgHash.toLowerCase() : null,
+      };
+    }
+  }
   return {
     version: 1,
     entropyHex: raw.entropyHex,
@@ -507,6 +535,7 @@ export function normalizeVaultRecord(raw) {
     seenDmIds,
     seenJobsReplyIds,
     revealedContacts,
+    pendingIntros,
   };
 }
 
@@ -717,14 +746,18 @@ export function createProtectedMemberVault({
   savePasskeyEnvelope,
   readPassphraseEnvelope,
   savePassphraseEnvelope,
+  readVaultEnvelope = null,
+  saveVaultEnvelope = null,
   createPasskeyWrapImpl = createLocalPasskeyWrap,
   unlockPasskeyWrapImpl = unlockLocalPasskeyWrap,
   subtle = globalThis.crypto?.subtle,
+  randomBytesFn = defaultRandomBytes,
 }) {
   let rawPasskeyEnv = null;
   let parsedPasskeyWrap = null;
   let rawPassphraseEnv = null;
   let parsedPassphraseWrap = null;
+  let rawVaultEnv = null;
 
   let unlockedRecord = null;
   let unlockMethod = VaultUnlockMethod.Locked;
@@ -732,6 +765,10 @@ export function createProtectedMemberVault({
   let activePasskeyContext = null;
   let activePassphraseKey = null;
   let activePassphraseContext = null;
+  let masterDekHex = null;
+  let masterDekKey = null;
+
+  const hasSharedVaultStore = typeof readVaultEnvelope === 'function' && typeof saveVaultEnvelope === 'function';
 
   function parseEnvelope(raw, parser) {
     if (raw == null) return null;
@@ -742,15 +779,90 @@ export function createProtectedMemberVault({
     }
   }
 
-  function decodeRecord(payloadBytes) {
-    return normalizeVaultRecord(JSON.parse(new TextDecoder().decode(payloadBytes)));
-  }
-
   function encodeRecord(record) {
     return utf8ToBytes(JSON.stringify(normalizeVaultRecord(record)));
   }
 
+  async function importMasterDekKey(dekHex) {
+    if (!subtle) throw new Error('WebCrypto AES-GCM is unavailable');
+    return subtle.importKey('raw', hexToBytes(dekHex), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  }
+
+  async function decodeUnlockPayload(payloadBytes) {
+    const parsed = JSON.parse(new TextDecoder().decode(payloadBytes));
+    if (
+      hasSharedVaultStore
+      && parsed
+      && typeof parsed === 'object'
+      && parsed.v === 2
+      && typeof parsed.dekHex === 'string'
+      && HEX_32B_RE.test(parsed.dekHex.toLowerCase())
+    ) {
+      const dekHex = parsed.dekHex.toLowerCase();
+      const dekKey = await importMasterDekKey(dekHex);
+      rawVaultEnv = await readVaultEnvelope();
+      if (rawVaultEnv == null) {
+        throw new Error('Encrypted vault data missing');
+      }
+      const record = await openVaultRecord({
+        rawEnvelope: rawVaultEnv,
+        deploymentId: config.deploymentId,
+        key: dekKey,
+        subtle,
+      });
+      return { record, dekHex, dekKey };
+    }
+    return { record: normalizeVaultRecord(parsed), dekHex: null, dekKey: null };
+  }
+
+  async function saveSharedVaultPayload(normalized) {
+    if (!hasSharedVaultStore || !masterDekKey) {
+      return VaultStatus.Unavailable;
+    }
+    if (rawVaultEnv === null) {
+      rawVaultEnv = await readVaultEnvelope();
+    }
+    const sealed = await sealVaultRecord({
+      record: normalized,
+      deploymentId: config.deploymentId,
+      key: masterDekKey,
+      subtle,
+      randomBytesFn,
+    });
+    const status = await saveVaultEnvelope(rawVaultEnv, sealed);
+    if (status === PinPersistenceStatus.Saved) {
+      rawVaultEnv = sealed;
+      return VaultStatus.Saved;
+    }
+    return status === PinPersistenceStatus.Fenced ? VaultStatus.Fenced : VaultStatus.Unavailable;
+  }
+
+  async function ensureMasterDek(normalized) {
+    if (!hasSharedVaultStore) return null;
+    if (!masterDekHex || !masterDekKey) {
+      const freshDek = randomBytesFn(32);
+      if (!(freshDek instanceof Uint8Array) || freshDek.length !== 32) {
+        throw new Error('Expected 32-byte master vault DEK');
+      }
+      masterDekHex = bytesToHex(freshDek).toLowerCase();
+      masterDekKey = await importMasterDekKey(masterDekHex);
+    }
+    const saveStatus = await saveSharedVaultPayload(normalized);
+    if (saveStatus !== VaultStatus.Saved) {
+      return { status: saveStatus, payloadBytes: null };
+    }
+    return {
+      status: VaultStatus.Saved,
+      payloadBytes: utf8ToBytes(JSON.stringify({ v: 2, dekHex: masterDekHex })),
+    };
+  }
+
   async function persistActiveWraps(normalized) {
+    // Master-DEK mode: re-encrypt the single shared vault ciphertext so both Passkey
+    // and Passphrase unlock methods automatically see every update with zero drift.
+    if (hasSharedVaultStore && masterDekKey) {
+      return saveSharedVaultPayload(normalized);
+    }
     const payloadBytes = encodeRecord(normalized);
     if (activePasskeyKey && activePasskeyContext && parsedPasskeyWrap) {
       const { ivHex, ctHex } = await wrapVaultPayloadWithAesKey({
@@ -793,6 +905,9 @@ export function createProtectedMemberVault({
       parsedPasskeyWrap = parseEnvelope(rawPasskeyEnv, parsePasskeyWrap);
       rawPassphraseEnv = await readPassphraseEnvelope();
       parsedPassphraseWrap = parseEnvelope(rawPassphraseEnv, parsePassphraseWrap);
+      if (hasSharedVaultStore) {
+        rawVaultEnv = await readVaultEnvelope();
+      }
       return {
         hasPasskey: parsedPasskeyWrap !== null,
         hasPassphrase: parsedPassphraseWrap !== null,
@@ -826,11 +941,15 @@ export function createProtectedMemberVault({
         record: parsedPasskeyWrap,
         rpId,
       });
-      const record = decodeRecord(payloadBytes);
+      const { record, dekHex, dekKey } = await decodeUnlockPayload(payloadBytes);
       unlockedRecord = record;
       unlockMethod = VaultUnlockMethod.Passkey;
       activePasskeyKey = aesKey;
       activePasskeyContext = context;
+      if (dekHex && dekKey) {
+        masterDekHex = dekHex;
+        masterDekKey = dekKey;
+      }
       return structuredClone(record);
     },
 
@@ -853,17 +972,46 @@ export function createProtectedMemberVault({
       } catch {
         throw new Error('Incorrect device passphrase.');
       }
-      const record = decodeRecord(unwrapped.payloadBytes);
+      const { record, dekHex, dekKey } = await decodeUnlockPayload(unwrapped.payloadBytes);
       unlockedRecord = record;
       unlockMethod = VaultUnlockMethod.Passphrase;
       activePassphraseKey = unwrapped.aesKey;
       activePassphraseContext = unwrapped.context;
+      if (dekHex && dekKey) {
+        masterDekHex = dekHex;
+        masterDekKey = dekKey;
+      }
       return structuredClone(record);
     },
 
     async enablePasskey({ rpId } = {}) {
       if (!unlockedRecord) throw new Error('Unlock your membership before enabling a passkey.');
-      const payloadBytes = encodeRecord(unlockedRecord);
+      let payloadBytes;
+      if (hasSharedVaultStore) {
+        const dekRes = await ensureMasterDek(unlockedRecord);
+        if (dekRes.status !== VaultStatus.Saved) {
+          return { status: dekRes.status };
+        }
+        payloadBytes = dekRes.payloadBytes;
+        // If passphrase was already unlocked in this session via legacy v1 direct wrap, migrate it to the shared DEK too.
+        if (activePassphraseKey && activePassphraseContext && parsedPassphraseWrap) {
+          const { ivHex, ctHex } = await wrapVaultPayloadWithAesKey({
+            payloadBytes,
+            aesKey: activePassphraseKey,
+            context: activePassphraseContext,
+            subtle,
+          });
+          const nextPassWrap = { ...parsedPassphraseWrap, iv: ivHex, ct: ctHex };
+          const nextPassRaw = JSON.stringify(nextPassWrap);
+          const migStatus = await savePassphraseEnvelope(rawPassphraseEnv, nextPassRaw);
+          if (migStatus === PinPersistenceStatus.Saved) {
+            rawPassphraseEnv = nextPassRaw;
+            parsedPassphraseWrap = nextPassWrap;
+          }
+        }
+      } else {
+        payloadBytes = encodeRecord(unlockedRecord);
+      }
       const { record: wrap, aesKey, context } = await createPasskeyWrapImpl({
         config,
         payloadBytes,
@@ -905,7 +1053,32 @@ export function createProtectedMemberVault({
 
     async enablePassphrase(passphrase) {
       if (!unlockedRecord) throw new Error('Unlock your membership before setting a device passphrase.');
-      const payloadBytes = encodeRecord(unlockedRecord);
+      let payloadBytes;
+      if (hasSharedVaultStore) {
+        const dekRes = await ensureMasterDek(unlockedRecord);
+        if (dekRes.status !== VaultStatus.Saved) {
+          return { status: dekRes.status };
+        }
+        payloadBytes = dekRes.payloadBytes;
+        // If passkey was already unlocked in this session via legacy v1 direct wrap, migrate it to the shared DEK too.
+        if (activePasskeyKey && activePasskeyContext && parsedPasskeyWrap) {
+          const { ivHex, ctHex } = await wrapVaultPayloadWithAesKey({
+            payloadBytes,
+            aesKey: activePasskeyKey,
+            context: activePasskeyContext,
+            subtle,
+          });
+          const nextPkWrap = { ...parsedPasskeyWrap, iv: ivHex, ct: ctHex };
+          const nextPkRaw = JSON.stringify(nextPkWrap);
+          const migStatus = await savePasskeyEnvelope(rawPasskeyEnv, nextPkRaw);
+          if (migStatus === PinPersistenceStatus.Saved) {
+            rawPasskeyEnv = nextPkRaw;
+            parsedPasskeyWrap = nextPkWrap;
+          }
+        }
+      } else {
+        payloadBytes = encodeRecord(unlockedRecord);
+      }
       const { record: wrap, aesKey, context } = await wrapPayloadWithPassphrase({
         payloadBytes,
         passphrase,
@@ -969,6 +1142,9 @@ export function createProtectedMemberVault({
       activePasskeyContext = null;
       activePassphraseKey = null;
       activePassphraseContext = null;
+      masterDekHex = null;
+      masterDekKey = null;
+      rawVaultEnv = null;
     },
   };
 }

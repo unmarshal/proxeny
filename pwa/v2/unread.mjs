@@ -191,6 +191,39 @@ export function isModeratedAuthor({ protocolState, personaPkHex }) {
 }
 
 /**
+ * Replays verified `protocolState.moderationLog` in ascending `log_seq` order to determine
+ * whether `(epoch, objectKind, objectId)` is currently hidden by `HideObject` / `UnhideObject`.
+ * Clients derive moderator-hidden visibility strictly from the authenticated state log and
+ * never trust the Coordinator's advisory `rawItem.visibility` field.
+ */
+export function isObjectHiddenByModeration({ protocolState, epoch, objectKind, objectId }) {
+  if (
+    !(protocolState?.moderationLog instanceof Map)
+    || epoch == null
+    || typeof objectKind !== 'string'
+    || typeof objectId !== 'string'
+  ) {
+    return false;
+  }
+  const targetId = objectId.toLowerCase();
+  if (!HEX_32B_RE.test(targetId)) return false;
+  const targetEpoch = String(BigInt(epoch));
+  const entries = [...protocolState.moderationLog.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+  let hidden = false;
+  for (const [, payload] of entries) {
+    if (!payload || typeof payload !== 'object') continue;
+    if (payload.kind !== 'HideObject' && payload.kind !== 'UnhideObject') continue;
+    if (String(payload.epoch ?? '') !== targetEpoch) continue;
+    if (payload.object_kind !== objectKind) continue;
+    const id = typeof payload.object_id === 'string' ? payload.object_id.toLowerCase() : '';
+    if (id !== targetId) continue;
+    hidden = payload.kind === 'HideObject';
+  }
+  return hidden;
+}
+
+/**
  * Replays `protocolState.moderationLog` in ascending `log_seq` order and returns all personas
  * currently muted by server-side moderation (`MutePersona` not followed by `UnmutePersona`),
  * enriched with their latest claim sequence and resolved `@handle` when available.

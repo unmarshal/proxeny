@@ -9,9 +9,16 @@ import { deriveHkdf } from '../../sdk/v2/crypto.mjs';
 import { verifyEd25519StrictBytes } from '../../sdk/v2/ed25519.mjs';
 import { decodeBase64, encodeBase64 } from '../../sdk/v2/tlog.mjs';
 import { canonical, PersonaSlot } from '../../sdk/v2/types.mjs';
-import { AuthorModerationPolicy, deriveBoardContentKey, XWING_CIPHERTEXT_BYTES, XWING_PUBKEY_BYTES } from './board.mjs';
+import {
+  AuthorModerationPolicy,
+  deriveBoardContentKey,
+  MAX_CONTENT_CIPHERTEXT_BYTES,
+  PostingPolicy,
+  XWING_CIPHERTEXT_BYTES,
+  XWING_PUBKEY_BYTES,
+} from './board.mjs';
 import { findOwnedHandle } from './onboarding.mjs';
-import { isModeratedAuthor } from './unread.mjs';
+import { isModeratedAuthor, isObjectHiddenByModeration } from './unread.mjs';
 
 const HEX_32B_RE = /^[0-9a-f]{64}$/u;
 const HEX_64B_RE = /^[0-9a-f]{128}$/u;
@@ -71,6 +78,7 @@ export const JobsRejectReason = Object.freeze({
   InvalidPayload: 'invalid_payload',
   UnknownAuthorClaim: 'unknown_author_claim',
   AuthorModerated: 'author_moderated',
+  AnonymousDisallowed: 'anonymous_disallowed',
   InvalidAuthorSig: 'invalid_author_sig',
 });
 
@@ -479,7 +487,11 @@ export async function sealJobListing({
     aesKey,
     utf8ToBytes(JSON.stringify(envelope)),
   ));
-  return concatBytes(iv, ciphertext);
+  const out = concatBytes(iv, ciphertext);
+  if (out.length > MAX_CONTENT_CIPHERTEXT_BYTES) {
+    throw new Error('Listing exceeds the maximum encrypted wire size (try shortening multi-byte text)');
+  }
+  return out;
 }
 
 /**
@@ -494,6 +506,7 @@ export async function openAndVerifyJobListing({
   protocolState,
   resolvedHandles = null,
   authorModerationPolicy = AuthorModerationPolicy.DropModerated,
+  postingPolicy = PostingPolicy.AllowAnonymous,
   subtle = globalThis.crypto?.subtle,
 }) {
   if (!rawItem || typeof rawItem !== 'object') {
@@ -501,7 +514,13 @@ export async function openAndVerifyJobListing({
   }
   const objectId = typeof rawItem.object_id === 'string' ? rawItem.object_id.toLowerCase() : '';
   const createdAt = Number(rawItem.created_at ?? 0);
-  const modHidden = rawItem.visibility === 'hidden';
+  // Derive moderator visibility strictly from verified HideObject/UnhideObject leaves.
+  const modHidden = isObjectHiddenByModeration({
+    protocolState,
+    epoch,
+    objectKind: 'Post',
+    objectId,
+  });
   if (!HEX_32B_RE.test(objectId)) {
     return { ok: false, reason: JobsRejectReason.MalformedEnvelope };
   }
@@ -547,6 +566,9 @@ export async function openAndVerifyJobListing({
 
   // Ephemeral anonymous listing (v2): zero authorClaimSeq, zero primary persona_pk.
   if (envelope.v === 2 && envelope.authorMode === 'anon_ephemeral') {
+    if (postingPolicy === PostingPolicy.HandleRequired) {
+      return { ok: false, reason: JobsRejectReason.AnonymousDisallowed };
+    }
     const anonEditPkHex = typeof envelope.anonEditPk === 'string' ? envelope.anonEditPk.toLowerCase() : '';
     const anonSigHex = typeof envelope.anonSig === 'string' ? envelope.anonSig.toLowerCase() : '';
     if (!HEX_32B_RE.test(anonEditPkHex) || !HEX_64B_RE.test(anonSigHex)) {
@@ -650,6 +672,10 @@ export async function openAndVerifyJobListing({
   }
 
   const owned = findOwnedHandle({ resolvedHandles, personaPkHex: authorPkHex });
+  const attribution = fields.attribution ?? 'handle';
+  if (attribution === 'anonymous' && postingPolicy === PostingPolicy.HandleRequired) {
+    return { ok: false, reason: JobsRejectReason.AnonymousDisallowed };
+  }
   return {
     ok: true,
     item: {
@@ -659,7 +685,7 @@ export async function openAndVerifyJobListing({
       modHidden,
       op: envelope.op,
       fields,
-      attribution: fields.attribution ?? 'handle',
+      attribution,
       authorClaimSeq: envelope.authorClaimSeq,
       authorPkHex,
       authorHandle: owned?.handle ?? null,

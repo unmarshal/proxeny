@@ -1,8 +1,11 @@
 use super::*;
 use proxeny_core::v2::{
+    crypto::verify_ed25519_strict_value,
+    payloads::operator_control_statement,
     tlog::{self, CheckpointBody, SignedNote},
-    types::AuthorityGovKind,
+    types::{AuthorityGovKind, Ed25519SigBytes},
 };
+use serde_json::json;
 
 mod history;
 use history::restore_leaf;
@@ -35,6 +38,34 @@ impl RestoreMode {
 }
 
 impl V2Node {
+    /// Verifies `X-Proxeny-Operator-Sig` over the target checkpoint before running `reseed`.
+    pub fn reseed_authorized(
+        &self,
+        leaves: &[RetainedLeaf],
+        blobs: &[(Sha256Digest, Vec<u8>)],
+        checkpoint: &SignedNote,
+        operator_sig: Ed25519SigBytes,
+    ) -> Result<()> {
+        let body = CheckpointBody::parse_body(&checkpoint.body)?;
+        let (deployment_id, operator_pk) = {
+            let rt = self.lock();
+            (
+                rt.image.state.deployment_id().clone(),
+                rt.image.signer.verifying_key().to_bytes(),
+            )
+        };
+        let statement = operator_control_statement(
+            &deployment_id,
+            body.tree_size,
+            body.root_hash,
+            &json!(["reseed"]),
+        );
+        if !verify_ed25519_strict_value(operator_pk, &statement, *operator_sig.as_bytes()) {
+            return Err(Rejection::new(403, "Invalid operator authorization").into());
+        }
+        self.reseed(leaves, blobs, checkpoint)
+    }
+
     pub fn reseed(
         &self,
         leaves: &[RetainedLeaf],

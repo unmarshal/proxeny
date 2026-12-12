@@ -61,6 +61,12 @@ impl V2Node {
     pub fn run_scheduled_tick(&self) -> Result<()> {
         let mut rt = self.lock();
         rt.expire_handoffs()?;
+        let expired_intros = rt.sql(WritePolicy::LocalErasure, |db, state, now| {
+            intros::expire_stale_intros(db, state, now)
+        })?;
+        if expired_intros {
+            rt.wal_cleanup.set(WalCleanup::Pending);
+        }
         if matches!(rt.wal_cleanup.get(), WalCleanup::Pending) {
             rt.scrub_wal()?;
         }

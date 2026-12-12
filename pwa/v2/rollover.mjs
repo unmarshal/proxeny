@@ -1,4 +1,5 @@
 import { V2HttpError } from '../../sdk/v2/transport.mjs';
+import { isSuspendedPersona } from './unread.mjs';
 
 export const RolloverStep = Object.freeze({
   Idle: 'idle',
@@ -683,6 +684,10 @@ export function selectUnwrappedPeerClaims({
   for (let i = 0; i < slot0Seqs.length; i += 1) {
     const seq = slot0Seqs[i];
     if (excludeSeq !== null && seq === excludeSeq) continue;
+    const claim = protocolState.claims.get(seq);
+    if (claim?.pk && isSuspendedPersona({ protocolState, personaPkHex: claim.pk })) {
+      continue;
+    }
     const byteIdx = i >> 3;
     const isWrapped = bitmapBytes !== null
       && byteIdx < bitmapBytes.length
