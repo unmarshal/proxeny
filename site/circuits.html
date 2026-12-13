@@ -39,6 +39,7 @@
 <section id="overview">
 <h2>Overview</h2>
 <p>Proxeny (protocol profile <code>epoch-derived-v2</code>) lets a member act inside a community without the proofs showing the coordinator, the server that stores and orders the community's data, which admitted member is acting. A zero-knowledge proof makes that possible, because with it a member proves "I am one of the admitted members, I am not banned, and I have not done this before" without revealing which member they are.</p>
+<p class="callout alert"><strong>BN254 is treated as insecure.</strong> On 6 December 2026 the Ethereum Foundation <a href="https://blog.ethereum.org/2026/12/06/bn254-security-warning">warned</a> that BN254 should be treated as insecure, including against classical attackers. The proofs described here are Groth16 over BN254, so their soundness is no longer treated as a guarantee. A replacement proof system is being evaluated. See <a href="cryptography.html#bn254-status">BN254 status</a> for what is and is not affected.</p>
 <p>The protocol uses four Groth16 circuits over the BN254 curve. Constraint counts in the table are those recorded by the repository's build script in <code>circuits/spike_report.json</code>. Three are specific to Proxeny and their source is in <a href="https://github.com/unmarshal/proxeny/tree/main/circuits">circuits/</a>. The fourth is the unmodified Semaphore version 4 circuit at tree depth 16.</p>
 <div class="tbl-wrap"><table class="tbl">
 <thead><tr><th>Circuit</th><th>Proves</th><th>Public inputs</th><th>Constraints</th></tr></thead>
@@ -356,6 +357,7 @@ verifying_key_digests = [ hex(vk_digest(join_gate)),
 <section id="limits">
 <h2>Limits</h2>
 <ul>
+<li><strong>BN254 is treated as insecure.</strong> Following the Ethereum Foundation warning of 6 December 2026, the soundness of all four proofs is no longer treated as a guarantee, against classical attackers as well as quantum ones. See <a href="cryptography.html#bn254-status">BN254 status</a>.</li>
 <li><strong>Not post-quantum.</strong> Groth16 soundness rests on discrete-logarithm and pairing assumptions over BN254. An attacker who can break them can forge any of the four proofs. See <a href="cryptography.html">Cryptography</a> for which other mechanisms are and are not post-quantum.</li>
 <li><strong>Capacity.</strong> Each tree holds at most 65,536 leaves, which bounds admitted members per epoch and enrolled members per epoch.</li>
 <li><strong>Anonymity set size.</strong> A join is anonymous among the admission-tree leaves under the root it names; a claim or Semaphore proof is anonymous among the enrollment-tree leaves under the root it names. A small community, or a root sealed when few members had enrolled, gives a small set. For an anonymous content submission the proof is the only statement the request makes about its author, so this set is the whole of the protection the protocol gives the author against the coordinator. The coordinator also sees when each proof arrives and, unless a client hides it, from which network address. See <a href="threat-model.html">Threat model</a>.</li>

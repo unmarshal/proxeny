@@ -265,6 +265,7 @@
           <li><h3>Split views need witnesses</h3><p>Showing different members different logs is detected cryptographically only when independent witnesses cosign checkpoints. Without them the bound is weaker and leans on the static host. The repository does not include witness software.</p></li>
           <li><h3>Network metadata is exposed</h3><p>Only direct HTTPS is implemented. The coordinator sees IP addresses and request timing. An OHTTP mode is named in the protocol but not available.</p></li>
           <li><h3>The first load trusts the static host</h3><p>Hash pinning by the service worker protects later loads. The host that serves the first load, or replaces the worker, controls what the client runs.</p></li>
+          <li><h3>Proofs use a curve now treated as insecure</h3><p>The zero-knowledge proofs are Groth16 over BN254, which the Ethereum Foundation warned on 6 December 2026 should be treated as insecure. Membership, ban and ballot proofs could be forged by an attacker able to break the curve. A replacement proof system is being evaluated. See <a href="cryptography.html#bn254-status">BN254 status</a>.</p></li>
           <li><h3>Circuit keys come from a single-contributor setup</h3><p>The proving keys for the three protocol circuits in the repository come from a single contributor. Anyone deploying for real adversaries should run a multi-party setup and pin its keys.</p></li>
           <li><h3>No account recovery</h3><p>Losing the twelve-word phrase loses the membership. No operator or administrator can reset it.</p></li>
         </ul>
