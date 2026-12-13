@@ -34,7 +34,7 @@
       <header class="doc-head">
         <p class="eyebrow">Interfaces / epoch-derived-v2</p>
         <h1>Client verification</h1>
-        <p class="lede">What a conforming client must do to trust nothing the coordinator says: its trust anchors, the boot and sync sequences, pins and rollback detection, and alarm handling. It also covers shell pinning and local key custody.</p>
+        <p class="lede">This page specifies what a conforming client must verify so that it does not depend on the coordinator's honesty: its trust anchors, the boot and sync sequences, pins and rollback detection, and alarm handling. It also covers shell pinning and local key custody.</p>
       </header>
 <section id="overview">
 <h2>Overview</h2>
@@ -173,7 +173,7 @@
 <li>If the checkpoint lies beyond the window, the client first tries the governance chain in the coordinator's bootstrap bundle, which lists the governance leaves below the bundle's checkpoint other than <code>RecoveryPropose</code> and <code>RecoveryCancel</code> (see <a href="state-log.html#companions">State log</a>). It skips records below <em>S</em> and applies the remaining records below the fetched checkpoint in log order to a copy of its state. For each record the payload must hash to the digest in its leaf, its kind and nonce must match the leaf, its nonce must not repeat, and the <code>expected_auth_seq</code> it was signed against must equal the running value. Each record must also carry authorisation in the form its kind requires, verified under the Admin set in force at that point. An epoch opening carries the <code>open</code> form, and its quorum certificate is verified over the record's signing value. The audit note sent in that form is not examined in this pass. The full replay checks it. A checkpoint-key change carries either a quorum certificate or the migration form, which adds a second certificate over the new origin. Every other kind carries a quorum certificate. Admin-set, witness-set and checkpoint-key records then change the candidate Admin set, witness set or checkpoint identity. The other kinds only advance the sequence in this pass. If the chain is non-empty and ends at exactly the anchor's origin, key and witness set, the client proceeds to fetch the whole range.</li>
 <li>The chain is not used if a record's <code>expected_auth_seq</code> does not continue the sequence, if it contains a <code>RecoveryExecute</code>, or if its result is not the anchor. A record that fails one of the other checks is a rejection that fails the sync, with <code>Incorrect governance authorization</code> for a form that does not fit the kind, and the client does not go on to the window. Otherwise the client reads the leaves in the window, fetches payload and evidence for the trust-changing governance leaves among them (admin-set, witness-set, checkpoint-key, recovery-root and the three recovery kinds), and verifies those in order. The same is done directly when the checkpoint lies inside the window.</li>
 </ul>
-<p>If the window does not lead to exactly the anchor's origin, key and witness set, the sync fails with a rejection (<code>Missing authorized checkpoint transition</code>). In every case the replay verification afterwards re-derives the conclusion from the full replay, so the bundle and the window are only a way to decide early whether fetching the log is worthwhile. A rotation that lies beyond the window and cannot be followed through the bootstrap chain cannot be adopted by that client. This costs availability, not soundness.</p>
+<p>If the window does not lead to exactly the anchor's origin, key and witness set, the sync fails with a rejection (<code>Missing authorized checkpoint transition</code>). In every case the replay verification afterwards re-derives the conclusion from the full replay, so the bundle and the window are only a way to decide early whether fetching the log is worthwhile. A rotation that lies beyond the window and cannot be followed through the bootstrap chain cannot be adopted by that client. That client loses availability, but its verification remains sound.</p>
 
 <h3 id="verifier-caps">Input caps</h3>
 <p>The WASM boundary checks the size of each input before parsing it, which bounds the memory a hostile response can make the verifier allocate.</p>
@@ -222,7 +222,7 @@
 
 <section id="pins">
 <h2>Pins and rollback detection</h2>
-<p>A <strong>pin</strong> is the client's durable memory of the last view it verified. Without one, a client that restarts would accept any internally valid log, including an older or different one. With one, every later view must extend it.</p>
+<p>A <strong>pin</strong> is the client's durable memory of the last view it verified. A client that restarts without a pin would accept any internally valid log, including an older or different one, whereas a client that holds a pin requires every later view to extend it.</p>
 <div class="code-panel"><div class="code-head"><span>Pin</span><span>JSON, one per deployment</span></div><pre><code>{
   <span class="s">"origin"</span>: ...,                    <span class="c">checkpoint origin</span>
   <span class="s">"coordPk"</span>: ...,                   <span class="c">checkpoint key</span>
@@ -248,7 +248,7 @@
 <p>Two tabs syncing at once could each verify against the same pin and then write in either order, letting the older result overwrite the newer. Two mechanisms prevent this.</p>
 <ul>
 <li><strong>One active tab.</strong> The Web Lock taken at boot admits one session per web origin. A second tab parks. If the user chooses to continue in the second tab, it asks the first to yield over a <code>BroadcastChannel</code> and then takes the lock.</li>
-<li><strong>Owner epoch.</strong> Each session increments a counter in the database when it starts and passes its value with every write to pins, alarms, bindings, leases, progress records and vault envelopes. The write transaction compares it with the stored counter and refuses on mismatch. A tab that lost the lock without noticing is therefore unable to write, whatever it believes. The client also re-reads the counter before and after every network wait during a sync.</li>
+<li><strong>Owner epoch.</strong> Each session increments a counter in the database when it starts and passes its value with every write to pins, alarms, bindings, leases, progress records and vault envelopes. The write transaction compares it with the stored counter and refuses on mismatch. A tab that lost the lock without noticing is therefore unable to write. The client also re-reads the counter before and after every network wait during a sync.</li>
 </ul>
 <p class="callout limit"><strong>Limit.</strong> A pin protects one browser profile. Clearing site data removes it together with the origin binding, and the next boot is a first-trust boot. A new device has no pin until its first sync. The client asks the browser for persistent storage and shows a notice if it is not granted, because the browser may then evict the pin.</p>
 </section>
@@ -281,7 +281,7 @@
 </section>
 
 <section id="derived-state">
-<h2>State taken from the log, not from responses</h2>
+<h2>Log-derived state</h2>
 <p>The coordinator serves content items with fields of its own next to the ciphertext, among them <code>visibility</code> (<code>"visible"</code> or <code>"hidden"</code>), <code>created_at</code> and <code>submission_route</code> (<code>"named"</code>, <code>"anonymous"</code> or <code>null</code>). These are unauthenticated: a coordinator can set them to anything. A client MUST NOT let them decide a question the log answers.</p>
 <dl class="defs">
 <div><dt>Hidden objects</dt><dd>Whether a post, comment or poll is hidden by a moderator is derived from the <code>HideObject</code> and <code>UnhideObject</code> moderation actions in the replayed log. The client walks the verified moderation actions in ascending <code>log_seq</code> order, selects those whose <code>epoch</code>, <code>object_kind</code> (<code>Post</code>, <code>Comment</code> or <code>Poll</code>) and <code>object_id</code> match the item, and takes the last one: the object is hidden if that action is <code>HideObject</code> and visible if it is <code>UnhideObject</code> or if there is none. The <code>visibility</code> field of the served item is ignored, so the coordinator can neither hide an object no moderator hid nor show one a moderator hid.</dd></div>
@@ -374,7 +374,7 @@ stored   = { v: 1, iterations, salt (16 B), iv (12 B), ct }    <span class="c">b
 </section>
       <nav class="doc-next" aria-label="Previous and next page"><a href="api.html"><small>Previous</small>HTTP API</a><a class="next" href="implementations.html"><small>Next</small>Implementations and conformance</a></nav>
     </main>
-    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Overview</a></li><li><a href="#trust-anchors">Trust anchors</a></li><li><a href="#boot">Cold boot</a></li><li><a href="#sync">Sync procedure</a></li><li><a href="#time">Time checks</a></li><li><a href="#unwitnessed">Unwitnessed mode</a></li><li><a href="#pins">Pins and rollback detection</a></li><li><a href="#alarms">Alarms</a></li><li><a href="#derived-state">State taken from the log, not from responses</a></li><li><a href="#shell-pinning">Shell pinning</a></li><li><a href="#key-custody">Local key custody</a></li></ul></nav>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Overview</a></li><li><a href="#trust-anchors">Trust anchors</a></li><li><a href="#boot">Cold boot</a></li><li><a href="#sync">Sync procedure</a></li><li><a href="#time">Time checks</a></li><li><a href="#unwitnessed">Unwitnessed mode</a></li><li><a href="#pins">Pins and rollback detection</a></li><li><a href="#alarms">Alarms</a></li><li><a href="#derived-state">Log-derived state</a></li><li><a href="#shell-pinning">Shell pinning</a></li><li><a href="#key-custody">Local key custody</a></li></ul></nav>
   </div>
   <footer>
     <div class="wrap">

@@ -38,7 +38,7 @@
       </header>
 <section id="overview">
 <h2>Overview</h2>
-<p>The <strong>state log</strong> is a single append-only Merkle transparency log kept by the coordinator, the server that sequences protocol state for one community (one <em>deployment</em>, identified by a <code>deployment_id</code> string). Every fact a client relies on to decide who is a member, who may moderate, which keys are current and which epoch is live is one fixed-width binary <strong>leaf</strong> in this log. A client never asks the coordinator for the current state. It fetches leaves, replays them through a deterministic reducer, and compares the result against a signed checkpoint.</p>
+<p>The <strong>state log</strong> is a single append-only Merkle transparency log kept by the coordinator, the server that sequences protocol state for one community (one <em>deployment</em>, identified by a <code>deployment_id</code> string). Every fact a client relies on to decide who is a member, who may moderate, which keys are current and which epoch is live is one fixed-width binary <strong>leaf</strong> in this log. Instead of asking the coordinator for the current state, a client fetches leaves, replays them through a deterministic reducer, and compares the result against a signed checkpoint.</p>
 <p>This page specifies the log as the reference implementation builds and checks it: tree hashing, tile and checkpoint formats, the leaf layout, the ten leaf classes, the per-type completeness chain, sequencing counters, checkpoint signing and witness cosigning, the coordinator's rule against forking its own log, and the reducer's two failure modes. The client-side procedure that consumes all of this is on <a href="client.html">Client verification</a>.</p>
 <p class="callout"><strong>Source.</strong> The log format and reducer live in <a href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-core/src/v2">crates/proxeny-core/src/v2</a> (<code>tlog.rs</code>, <code>state_log.rs</code>, <code>state.rs</code>, <code>audit.rs</code>). The same Rust code runs in the coordinator and, compiled to WebAssembly, in the client.</p>
 </section>
@@ -47,7 +47,7 @@
 <h2>Why a single log</h2>
 <p>All ten kinds of state share one sequence. This has three consequences that separate logs would not give.</p>
 <ul>
-<li><strong>Every ordering rule is a comparison of positions.</strong> Rules such as "an admission counts for an epoch only if it precedes that epoch's opening leaf" or "a poll seals immediately after the epoch that hosted it stops being live" are statements about <code>log_seq</code>, the zero-based leaf index. There is no cross-log clock to trust.</li>
+<li><strong>Every ordering rule is a comparison of positions.</strong> Rules such as "an admission counts for an epoch only if it precedes that epoch's opening leaf" or "a poll seals immediately after the epoch that hosted it stops being live" are statements about <code>log_seq</code>, the zero-based leaf index, and none of them needs a clock to relate entries in separate logs.</li>
 <li><strong>One checkpoint commits to everything.</strong> A single signed root covers governance, membership, moderation and naming at once, so a client that pins one <code>(tree_size, root_hash)</code> pair has pinned the entire protocol state.</li>
 <li><strong>Omission of one kind of leaf is detectable.</strong> Each leaf header carries a running summary of every class (<a href="#type-heads">type heads</a>). A verifier that has only some leaves of a class can still prove it holds all of them.</li>
 </ul>
@@ -196,7 +196,7 @@ persona_pk                          <span class="c">the Ed25519 key whose hash i
 
 <section id="type-heads">
 <h2>Per-type completeness chain</h2>
-<p>A Merkle root proves that a leaf is in the log. It does not prove that a verifier has been shown <em>every</em> leaf of some class. A coordinator could, for example, serve a handle-ownership history with one earlier naming leaf left out. The <strong>type heads</strong> in each leaf header close this gap. They let a verifier that holds a trusted position in the log enumerate every earlier leaf of a class and know the list is complete.</p>
+<p>A Merkle root proves that a leaf is in the log but does not prove that a verifier has been shown <em>every</em> leaf of some class. A coordinator could, for example, serve a handle-ownership history with one earlier naming leaf left out. The <strong>type heads</strong> in each leaf header close this gap. They let a verifier that holds a trusted position in the log enumerate every earlier leaf of a class and know the list is complete.</p>
 
 <h3 id="type-head-step">The step rule</h3>
 <p>There are ten type heads, one per class, indexed by class code. The log starts with every head at its genesis value. A leaf's header stores the heads as they stood <em>before</em> that leaf. Appending a leaf updates exactly one head, the one for its own class.</p>
@@ -218,7 +218,7 @@ heads_{i+1}[c]   = {
 
 <h3 id="type-head-detects">What omission it detects</h3>
 <p>Given a trusted tree size, root and head array, a verifier can walk any class backwards. It starts at the head's <code>last_seq</code>, checks that the leaf there is of the right class, is included under the root, and steps to the current cursor, then moves the cursor to that leaf's own <code>type_heads_pre</code> entry for the class. The walk ends when the cursor is the genesis head. If the coordinator withholds any leaf of the class, the chain of <code>last_seq</code> pointers and chain hashes cannot be completed, and <code>count</code> gives the exact number of leaves expected. Because the ten counts must sum to <code>log_seq</code>, a head array also cannot hide a leaf by under-counting one class without over-counting another.</p>
-<p class="callout limit"><strong>Walks are a library function.</strong> The backward walk (<code>verify_below_checkpoint_walks</code>) is implemented and tested in the core library. The reference client does not use it. It replays the whole log from genesis, which enforces the step rule on every leaf and gives the same completeness guarantee at higher cost.</p>
+<p class="callout limit"><strong>Walks are a library function.</strong> The backward walk (<code>verify_below_checkpoint_walks</code>) is implemented and tested in the core library. The reference client does not use it and instead replays the whole log from genesis, which enforces the step rule on every leaf and gives the same completeness guarantee at higher cost.</p>
 
 <h3 id="audit-checkpoint">Audit checkpoint</h3>
 <p>Each <code>OpenEpoch</code> governance action names an <strong>audit checkpoint</strong>: a prefix of the log that the signing Admins assert they have audited. The payload carries <code>audit_checkpoint_size</code>, <code>audit_checkpoint_root</code> and <code>audit_note_digest</code>. The digest commits to the <em>epoch audit note</em>, whose fields travel in the detached evidence.</p>
@@ -312,7 +312,7 @@ signature  = u64_be(t) || Ed25519(witness_key, message)     <span class="c">72 b
 <p>When the coordinator ingests a cosignature it looks the witness up by name in the witness set stored with that checkpoint, verifies the line, and rejects unknown names (<code>Unknown witness</code>), bad signatures (<code>Invalid cosignature</code>) and repeats (<code>Duplicate witness</code>). The endpoint needs no other credential. It is refused during the <code>backup_restore</code> freeze.</p>
 
 <h3 id="k-zero">What k = 0 means</h3>
-<p>With <code>threshold_k = 0</code> a checkpoint needs only the coordinator's signature. Everything on this page still holds for a single client: leaves cannot be forged, the client's own view cannot be rolled back or rewritten, and omissions inside that view are detected. What is lost is cross-client agreement.</p>
+<p>With <code>threshold_k = 0</code> a checkpoint needs only the coordinator's signature. Everything on this page still holds for a single client: leaves cannot be forged, the client's own view cannot be rolled back or rewritten, and omissions inside that view are detected. Without witnesses, clients have no assurance that they are shown the same log.</p>
 <p class="callout limit"><strong>Limit at k = 0.</strong> Nothing prevents the coordinator from maintaining two internally valid logs and showing each to a different set of clients. Two mitigations apply, and neither is equivalent to a witness: a client cross-checks its replay against a checkpoint published on a second host, and it refuses to trust a log whose latest epoch has passed its <code>next_open_deadline_secs</code> without a new opening. Both are specified on <a href="client.html">Client verification</a>.</p>
 
 <h3 id="witness-change">Changing the witness set</h3>
@@ -322,7 +322,7 @@ signature  = u64_be(t) || Ed25519(witness_key, message)     <span class="c">72 b
 
 <section id="durability">
 <h2>Coordinator durability rule</h2>
-<p>A coordinator restored from an old backup would, if it simply resumed, append different leaves after a point it had already signed past. That is a fork produced by an honest operator. The reference coordinator prevents it with a <strong>high-water mark</strong>: a small file, separate from the database, recording the largest checkpoint it has ever signed.</p>
+<p>A coordinator restored from an old backup would, if it simply resumed, append different leaves after a point it had already signed past, which forks the log although the operator is honest. The reference coordinator prevents it with a <strong>high-water mark</strong>: a small file, separate from the database, recording the largest checkpoint it has ever signed.</p>
 
 <h3 id="hwm-file">The sidecar</h3>
 <p>For a database file <code>&lt;deployment_id&gt;.db</code> the sidecar is <code>&lt;deployment_id&gt;.hwm</code> in the same directory. It holds canonical JSON:</p>

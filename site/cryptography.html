@@ -102,7 +102,7 @@ wire fields: xwing_ct (base64, 1496 chars), aead_nonce (hex), wrapped_board_key 
 
 <section id="key-hierarchy">
 <h2>Key hierarchy</h2>
-<p>A member holds one secret: 16 bytes of entropy. The reference client shows it as a 12-word BIP-39 English phrase; the core and the SDK take the 16 bytes directly. Every member key in every epoch is derived from it deterministically, so restoring the phrase on a new device restores the member's keys without any server-side account. The protocol never sends the entropy to the coordinator. What the coordinator receives are public keys and Poseidon hash outputs derived from it.</p>
+<p>A member holds a single secret of 16 bytes of entropy. The reference client shows it as a 12-word BIP-39 English phrase; the core and the SDK take the 16 bytes directly. Every member key in every epoch is derived from it deterministically, so restoring the phrase on a new device restores the member's keys without any server-side account. The protocol never sends the entropy to the coordinator. What the coordinator receives are public keys and Poseidon hash outputs derived from it.</p>
 <div class="code-panel"><div class="code-head"><span>derive(ikm, info, length)</span><span>HKDF-SHA-256</span></div><pre><code>HKDF_SALT = SHA-256(utf8(<span class="s">"introducer/hkdf/v1"</span>))
 derive(ikm, info, length) =
     HKDF-SHA-256(ikm, salt = HKDF_SALT, info = canonical(info), L = length)
@@ -180,7 +180,7 @@ read_token_hash  = SHA-256(read_token_e)</code></pre></div>
 <tr><th>Back-chain, inside <code>OpenEpoch</code></th><td data-label="Key-encryption key">Back-chain wrap key of epoch <code>e</code></td><td data-label="Associated data"><code>canonical(["proxeny-backchain-aad-v2", D, e, e-1])</code></td></tr>
 </tbody></table></div>
 <p>In a member wrap record, <code>claim_seq</code> is the log position of the recipient's slot-0 persona claim, and <code>kem_pub_field</code> is the hash of the wrap target that the claim's proof bound. A member finds their record by <code>claim_seq</code>. A member wrap may be uploaded by an administrator, authenticated with a hybrid signature, or by another member, authenticated with a Semaphore proof. The procedure is in <a href="membership.html">Membership</a>.</p>
-<p>The back-chain lets a member of epoch <code>e</code> read earlier epochs: <code>OpenEpoch</code> for every epoch after the first MUST carry the previous board key encrypted under a key derived from the new one, so holding one board key gives access to every earlier one in the chain. The reverse does not hold. The consequence is that compromise of one board key exposes all earlier epochs' content.</p>
+<p>The back-chain lets a member of epoch <code>e</code> read earlier epochs: <code>OpenEpoch</code> for every epoch after the first MUST carry the previous board key encrypted under a key derived from the new one, so holding one board key gives access to every earlier one in the chain and to no later one. The consequence is that compromise of one board key exposes all earlier epochs' content.</p>
 
 <h3 id="invite-keys">Keys derived from an invite code</h3>
 <p>An invite code is 16 random bytes written as 32 lowercase hex characters. The 32-character ASCII string, not the decoded bytes, is the input to the derivations.</p>
@@ -301,7 +301,7 @@ signature = Ed25519.sign(persona_seed, canonical(value))</code></pre></div>
 <tr><th><code>proxeny-pow-v2</code>, <code>proxeny-pow-id-v2</code></th><td data-label="Fields after the tag"><code>D, e, scope, bucket, binding, bits, nonce</code> for the work hash; the same without <code>bits</code> for the replay identifier</td><td data-label="Output">SHA-256: proof-of-work hash and replay identifier</td></tr>
 <tr><th><code>proxeny-poll-v2</code>, <code>proxeny-vote-msg-v2</code></th><td data-label="Fields after the tag"><code>D, e, hex(poll_id)</code> and <code>D, e, hex(poll_id), base64(encrypted_choice)</code></td><td data-label="Output">Semaphore scope and message for a ballot</td></tr>
 <tr><th><code>proxeny-content-scope-v2</code></th><td data-label="Fields after the tag"><code>D, e, kind_tag, object_id</code></td><td data-label="Output">Semaphore scope for an attributed content submission</td></tr>
-<tr><th><code>proxeny-anon-content-v2</code></th><td data-label="Fields after the tag"><code>D, e, kind_tag, object_id, target_hash, SHA-256(ciphertext), anon_slot, merkle_root, nullifier</code>, where <code>kind_tag</code> is <code>post</code> or <code>response</code>, <code>target_hash</code> is JSON <code>null</code> for a post, and <code>anon_slot</code> is a slot number from 0 to 63 as a decimal string</td><td data-label="Output">Semaphore message for an anonymous content submission. Nothing signs this array: the proof is the only authorisation.</td></tr>
+<tr><th><code>proxeny-anon-content-v2</code></th><td data-label="Fields after the tag"><code>D, e, kind_tag, object_id, target_hash, SHA-256(ciphertext), anon_slot, merkle_root, nullifier</code>, where <code>kind_tag</code> is <code>post</code> or <code>response</code>, <code>target_hash</code> is JSON <code>null</code> for a post, and <code>anon_slot</code> is a slot number from 0 to 63 as a decimal string</td><td data-label="Output">Semaphore message for an anonymous content submission. No signature covers this array, so the proof is the only authorisation.</td></tr>
 <tr><th><code>proxeny-anon-content-slot-v2</code></th><td data-label="Fields after the tag"><code>D, e, kind_tag, anon_slot</code></td><td data-label="Output">Semaphore scope for an anonymous content submission. There is one scope, and therefore one nullifier per member, for each of the 64 slots of an epoch and content kind.</td></tr>
 <tr><th><code>proxeny-wrap-batch-v2</code>, <code>proxeny-wrap-batch-msg-v2</code></th><td data-label="Fields after the tag"><code>D, e, batch_slot</code> and <code>D, e, records_digest</code></td><td data-label="Output">Semaphore scope and message for a member wrap batch</td></tr>
 <tr><th><code>proxeny-intro-scope-v2</code></th><td data-label="Fields after the tag"><code>D, e, hid, role, package_hash</code></td><td data-label="Output">Semaphore scope for a contact-exchange deposit</td></tr>
@@ -377,7 +377,7 @@ signature = Ed25519.sign(persona_seed, canonical(value))</code></pre></div>
 <tr><th>Ballot plaintext</th><td data-label="Size in bytes">32 (ciphertext 60)</td><td data-label="Contents">Reference client: the JSON choice followed by ASCII spaces up to 32 bytes, then a 12-byte nonce in front and a 16-byte tag behind. Every ballot in a poll has the same length whichever option it names. The coordinator accepts an encrypted choice of 1 to 256 bytes.</td></tr>
 <tr><th>Abuse report plaintext</th><td data-label="Size in bytes">4,096</td><td data-label="Contents">Reference client. The stored ciphertext also grows by 1,196 bytes for each wrap slot, so its length shows the number of slots.</td></tr>
 </tbody></table></div>
-<p class="callout limit"><strong>Not padded.</strong> Individual posts, comments, poll definitions and direct-message bodies are not padded to a fixed length by the reference client. The coordinator sees each ciphertext's length, which is the plaintext length plus a constant. An encrypted handle is 28 bytes plus the handle length (the core defines bounds of 28 to 256 bytes; a valid handle is 3 to 24 ASCII characters), so it reveals the handle's length. The reference client refuses to submit a post, comment, listing or direct message whose ciphertext exceeds 14,000 bytes, which keeps the hex-encoded request under the body cap. Request bodies are capped at 32 KiB, or 1 MiB for wrap uploads.</p>
+<p class="callout limit"><strong>Unpadded items.</strong> Individual posts, comments, poll definitions and direct-message bodies are not padded to a fixed length by the reference client. The coordinator sees each ciphertext's length, which is the plaintext length plus a constant. An encrypted handle is 28 bytes plus the handle length (the core defines bounds of 28 to 256 bytes; a valid handle is 3 to 24 ASCII characters), so it reveals the handle's length. The reference client refuses to submit a post, comment, listing or direct message whose ciphertext exceeds 14,000 bytes, which keeps the hex-encoded request under the body cap. Request bodies are capped at 32 KiB, or 1 MiB for wrap uploads.</p>
 <p>The creation times that the coordinator stores with content items, ballots and content nullifiers are rounded down to a multiple of 60 seconds.</p>
 </section>
 
@@ -400,7 +400,7 @@ valid iff leading_zero_bits(h) &gt;= bits  and  bits &gt;= difficulty currently 
 </section>
 
 <section id="post-quantum">
-<h2>What is and is not post-quantum</h2>
+<h2>Post-quantum status</h2>
 <p>The design aims to keep content confidential, and authority unforgeable, against an attacker who records traffic now and obtains a quantum computer later. Anonymous membership proofs and several signatures are classical. The split is as follows.</p>
 <div class="tbl-wrap"><table class="tbl">
 <thead><tr><th>Property</th><th>Mechanism</th><th>Status</th></tr></thead>
@@ -422,7 +422,7 @@ valid iff leading_zero_bits(h) &gt;= bits  and  bits &gt;= difficulty currently 
 </section>
       <nav class="doc-next" aria-label="Previous and next page"><a href="state-log.html"><small>Previous</small>State log</a><a class="next" href="circuits.html"><small>Next</small>Zero-knowledge circuits</a></nav>
     </main>
-    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Overview</a></li><li><a href="#primitives">Primitives</a></li><li><a href="#key-hierarchy">Key hierarchy</a></li><li><a href="#canonical-encoding">Canonical encoding</a></li><li><a href="#domain-separation">Domain separation</a></li><li><a href="#sizes">Sizes on the wire</a></li><li><a href="#proof-of-work">Proof of work</a></li><li><a href="#device-storage">Keys at rest on a device</a></li><li><a href="#post-quantum">What is and is not post-quantum</a></li></ul></nav>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">Overview</a></li><li><a href="#primitives">Primitives</a></li><li><a href="#key-hierarchy">Key hierarchy</a></li><li><a href="#canonical-encoding">Canonical encoding</a></li><li><a href="#domain-separation">Domain separation</a></li><li><a href="#sizes">Sizes on the wire</a></li><li><a href="#proof-of-work">Proof of work</a></li><li><a href="#device-storage">Keys at rest on a device</a></li><li><a href="#post-quantum">Post-quantum status</a></li></ul></nav>
   </div>
   <footer>
     <div class="wrap">

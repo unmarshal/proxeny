@@ -106,7 +106,7 @@
 </ul>
 <p>The protocol connects the two without revealing the connection. To take part in a term, a member first proves in zero knowledge that <em>some</em> admitted directory ID belongs to them and publishes a fresh per-term commitment (<a href="membership.html">enrollment</a>). Later, the member proves in zero knowledge that <em>some</em> enrolled commitment belongs to them and binds a persona key to it (the <a href="membership.html">persona claim</a>). Neither proof says which directory ID or which commitment. An observer of the log, including the coordinator and the administrators, sees a set of admitted directory IDs and a set of personas and can verify that every persona belongs to exactly one admitted, unbanned member, without learning which.</p>
 <p>The handle is published separately, encrypted under a key derived from the term's board key, so only members can read handles. Handle uniqueness is decided by clients from log order: the first valid name for a handle owns it.</p>
-<p class="callout limit"><strong>Limits of unlinkability.</strong> The proofs hide the link cryptographically. They do not hide timing: a coordinator that sees an enrollment and a claim arrive close together from one address can guess they belong together. The reference client refuses to send both steps for a term in the same app-open when a member rolls into a later term (see <a href="membership.html#session-separation">Membership and terms</a>). It lifts that rule for the deployment's first term, and offers an explicit override when the policy's minimum lead is zero, so in those cases both steps can come from one session. Nothing on the log or in the coordinator enforces the separation.</p>
+<p class="callout limit"><strong>Limits of unlinkability.</strong> The proofs hide the link cryptographically but do not hide timing, so a coordinator that sees an enrollment and a claim arrive close together from one address can guess they belong together. The reference client refuses to send both steps for a term in the same app-open when a member rolls into a later term (see <a href="membership.html#session-separation">Membership and terms</a>). It lifts that rule for the deployment's first term, and offers an explicit override when the policy's minimum lead is zero, so in those cases both steps can come from one session. Nothing on the log or in the coordinator enforces the separation.</p>
 <p class="callout limit"><strong>Personas persist by default.</strong> The reference client keeps the same persona key from term to term so that a member's handle and moderator standing carry over. A persona's activity is therefore linkable across terms by anyone who can read the log. At a rollover after the first term, a member who has a published name may instead rotate to a fresh persona key and a new handle; nothing on the log links the new persona to the old one.</p>
 </section>
 
@@ -125,7 +125,7 @@
 
 <section id="state-log">
 <h2>The state log</h2>
-<p>All protocol state that a client relies on is recorded in one append-only log per deployment. The log is a Merkle tree of fixed-size binary records called <strong>leaves</strong>, in the RFC 6962 construction, served as tiles and summarised by signed checkpoints. A client downloads the leaves, re-applies each one through the same deterministic state machine the coordinator uses, and compares the resulting root with a signed checkpoint. There is no second source of truth: the coordinator's database is a cache of what the log implies plus the off-log data listed below.</p>
+<p>All protocol state that a client relies on is recorded in one append-only log per deployment. The log is a Merkle tree of fixed-size binary records called <strong>leaves</strong>, in the RFC 6962 construction, served as tiles and summarised by signed checkpoints. A client downloads the leaves, re-applies each one through the same deterministic state machine the coordinator uses, and compares the resulting root with a signed checkpoint. The log is the only source of truth, and the coordinator's database is a cache of what the log implies plus the off-log data listed below.</p>
 <p>There are ten leaf classes. Every leaf begins with a 489-byte header (a class byte, its position <code>log_seq</code>, and <code>type_heads_pre</code>: ten per-class chain heads as they stood just before this leaf) followed by a class-specific body. Variable-size material such as proofs and governance payloads is stored as a <strong>companion blob</strong> addressed by its SHA-256 digest, which the leaf commits to.</p>
 <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Class</th><th>Bytes</th><th>Written when</th><th>Authorised by</th></tr></thead><tbody>
 <tr><th><code>AuthorityGov</code> (0)</th><td data-label="Bytes">546</td><td data-label="Written when">An administrative action: open a term, change the admin set, policy, moderator roster, witnesses, and so on</td><td data-label="Authorised by">Admin quorum (hybrid signatures)</td></tr>
@@ -168,7 +168,7 @@
 </section>
 
 <section id="walkthrough">
-<h2>One member, end to end</h2>
+<h2>Walk-through of one member's lifecycle</h2>
 <p>This walk-through follows a new member from invitation to their second term. Each step names the log leaf it produces, if any.</p>
 <ol class="steps">
 <li><span class="step-num">01</span><div><h3>Create an identity</h3><p>The member opens the client. It generates 16 bytes of entropy, shows them as twelve words to write down, and derives the directory ID. Nothing has been sent to the coordinator.</p></div></li>
@@ -235,7 +235,7 @@
 </section>
       <nav class="doc-next" aria-label="Previous and next page"><a class="next" href="threat-model.html"><small>Next</small>Threat model</a></nav>
     </main>
-    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">What Proxeny is</a></li><li><a href="#operator-blind">What operator-blind means</a></li><li><a href="#actors">Actors and components</a></li><li><a href="#identity">Identity</a></li><li><a href="#terms">Terms and the term lifecycle</a></li><li><a href="#state-log">The state log</a></li><li><a href="#walkthrough">One member, end to end</a></li><li><a href="#glossary">Glossary</a></li></ul></nav>
+    <nav class="doc-toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#overview">What Proxeny is</a></li><li><a href="#operator-blind">What operator-blind means</a></li><li><a href="#actors">Actors and components</a></li><li><a href="#identity">Identity</a></li><li><a href="#terms">Terms and the term lifecycle</a></li><li><a href="#state-log">The state log</a></li><li><a href="#walkthrough">Walk-through of one member's lifecycle</a></li><li><a href="#glossary">Glossary</a></li></ul></nav>
   </div>
   <footer>
     <div class="wrap">

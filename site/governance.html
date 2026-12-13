@@ -34,7 +34,7 @@
       <header class="doc-head">
         <p class="eyebrow">Protocol / epoch-derived-v2</p>
         <h1>Governance and moderation</h1>
-        <p class="lede">How authority over a community is held and exercised: the admin set and its quorum, the governance and moderation leaves in the state log, policy, moderators and bans. It closes with what a malicious coordinator, a single admin and a rogue moderator can and cannot do.</p>
+        <p class="lede">This page describes how authority over a community is held and exercised, covering the admin set and its quorum, the governance and moderation leaves in the state log, policy, moderators and bans. It closes with what a malicious coordinator, a single admin and a rogue moderator can and cannot do.</p>
       </header>
 <section id="overview">
 <h2>Authority model</h2>
@@ -52,7 +52,7 @@
 
 <section id="admin-set">
 <h2>Admin set and quorum</h2>
-<p>The admin set is an ordered list of members and a threshold. Order matters: signatures refer to admins by their zero-based position in the list, so a client can verify a certificate without any out-of-band key directory. The set is fixed at genesis and replaced only by a <code>SetAdminSet</code> action or a completed recovery.</p>
+<p>The admin set is an ordered list of members and a threshold. The order is significant because signatures refer to admins by their zero-based position in the list, so a client can verify a certificate without any out-of-band key directory. The set is fixed at genesis and replaced only by a <code>SetAdminSet</code> action or a completed recovery.</p>
 <div class="code-panel"><div class="code-head"><span>AdminSetConfig</span><span>canonical JSON</span></div><pre><code>{
   <span class="s">"members"</span>: [
     {
@@ -340,7 +340,7 @@
 <tr><th><code>SetHandleBadge</code></th><td data-label="Code">5</td><td data-label="Payload fields besides kind and epoch"><code>target_claim_log_seq</code>, <code>badge_label</code></td><td data-label="Cap charged to moderators"><code>mod_badge_cap</code></td></tr>
 </tbody></table></div>
 <p><code>object_kind</code> is <code>"Post"</code>, <code>"Comment"</code> or <code>"Poll"</code>; items in the responses and mailbox feeds have no object kind and cannot be hidden. <code>object_id</code> is the 32-byte content object identifier in hex. <code>badge_label</code> is either <code>{"Set": "&lt;label&gt;"}</code> with a non-blank label of at most 64 bytes, or <code>"Clear"</code>. <code>reason</code> is a non-blank string of at most 1,024 bytes.</p>
-<p class="callout limit"><strong>Not hidden.</strong> Moderation payloads, including <code>reason</code> and badge labels, are stored as plaintext blobs. The coordinator and anyone able to fetch blobs can read them. They should not contain private information.</p>
+<p class="callout limit"><strong>Plaintext payloads.</strong> Moderation payloads, including <code>reason</code> and badge labels, are stored as plaintext blobs. The coordinator and anyone able to fetch blobs can read them. They should not contain private information.</p>
 
 <h3 id="moderation-signing">Signing value and authorization</h3>
 <div class="code-panel"><div class="code-head"><span>Moderation signing value</span><span>canonical JSON array</span></div><pre><code>[
