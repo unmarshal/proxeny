@@ -1,308 +1,65 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Proxeny is an open protocol for private communities whose server stores only ciphertext and a publicly verifiable log of membership and governance.">
-  <meta name="color-scheme" content="dark light">
-  <title>Proxeny — an open protocol for private communities the server cannot read</title>
-  <link rel="canonical" href="https://proxeny.net/">
-  <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <meta property="og:type" content="website">
-  <meta property="og:site_name" content="Proxeny">
-  <meta property="og:title" content="Proxeny — an open protocol for private communities the server cannot read">
-  <meta property="og:description" content="Open protocol for operator-blind private communities: encrypted boards, messages and polls, zero-knowledge membership, and a verifiable log of governance.">
-  <meta property="og:url" content="https://proxeny.net/">
-  <meta name="twitter:card" content="summary">
-  <link rel="stylesheet" href="style.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow, noarchive" />
+  <title>Proxeny</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --fg: #0f172a;
+      --muted: #475569;
+      --border: #cbd5e1;
+      --card: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0f17;
+        --fg: #f1f5f9;
+        --muted: #94a3b8;
+        --border: #334155;
+        --card: #161e2e;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    main {
+      max-width: 440px;
+      width: 100%;
+      padding: 28px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--card);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 18px;
+      font-weight: 600;
+    }
+    p {
+      margin: 0;
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--muted);
+    }
+  </style>
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
-  <header class="top">
-    <div class="wrap top-inner">
-      <a class="brand" href="./" aria-label="Proxeny home">
-        <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
-        Proxeny
-      </a>
-      <nav aria-label="Primary"><a href="./" aria-current="page">Overview</a><a href="concepts.html">Documentation</a><a href="threat-model.html">Threat model</a><a href="implementations.html">Implementations</a></nav>
-      <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
-    </div>
-  </header>
-
-  <main id="main">
-    <div class="hero wrap">
-      <p class="eyebrow">Protocol documentation</p>
-      <div class="hero-grid">
-        <div>
-          <h1>An open protocol for private communities that the server cannot read</h1>
-          <p class="lede">Proxeny lets an invitation-only community run boards, direct messages and polls on a single server that holds only ciphertext. Membership, moderation and governance are recorded in an append-only log that every member's client replays and verifies, so the server can withhold data but cannot read it, forge it, or quietly rewrite who belongs.</p>
-          <div class="actions">
-            <a class="btn primary" href="concepts.html">Read the documentation</a>
-            <a class="btn" href="threat-model.html">Threat model</a>
-            <a class="btn" href="#architecture">Architecture</a>
-          </div>
-        </div>
-        <aside class="boundary-index" aria-label="Where things are held">
-          <p class="label">Who holds what</p>
-          <dl>
-            <div><dt>Keys and plaintext</dt><dd>Member devices</dd></div>
-            <div><dt>Ciphertext and the log</dt><dd>Coordinator</dd></div>
-            <div><dt>Authority</dt><dd>Admin quorum</dd></div>
-          </dl>
-          <p class="boundary-note">The coordinator orders and stores data, and each client verifies it.</p>
-        </aside>
-      </div>
-      <p class="meta">Apache-2.0 <span>·</span> Rust core, also compiled to WebAssembly for the client <span>·</span> X-Wing and ML-DSA-65 hybrids <span>·</span> <a href="https://github.com/unmarshal/proxeny">Source</a></p>
-      <nav class="page-toc" aria-label="On this page">
-        <a href="#community">01 / Features</a>
-        <a href="#architecture">02 / Architecture</a>
-        <a href="#blind">03 / What the coordinator sees</a>
-        <a href="#properties">04 / Guarantees</a>
-        <a href="#limits">05 / Limits</a>
-        <a href="#docs">06 / Documentation</a>
-      </nav>
-    </div>
-
-    <section id="community">
-      <div class="wrap">
-        <h2>Features</h2>
-        <p class="intro">A community is a closed group whose members are admitted by its administrators. Each member holds a twelve-word recovery phrase; every key they use is derived from it on their own device.</p>
-        <div class="primitives">
-          <div class="primitive">
-            <p class="label">01</p>
-            <h3>Encrypted boards</h3>
-            <p>Posts and comments are encrypted under a per-term community key that the server never receives, and stored in fixed-size padded pages. Each write carries a zero-knowledge proof of membership, and a named write also carries a signature from the author's pseudonym.</p>
-          </div>
-          <div class="primitive">
-            <p class="label">02</p>
-            <h3>Pseudonymous handles</h3>
-            <p>A member's <code>@handle</code> belongs to a per-term persona key. A zero-knowledge proof shows the persona belongs to an admitted, non-banned member without revealing which admission it came from.</p>
-          </div>
-          <div class="primitive">
-            <p class="label">03</p>
-            <h3>Direct messages and private replies</h3>
-            <p>Messages are encrypted to the recipient's key with X-Wing, a hybrid of ML-KEM-768 and X25519. Two members can also exchange real-world contact details through an escrow that releases both sides together.</p>
-          </div>
-          <div class="primitive">
-            <p class="label">04</p>
-            <h3>Anonymous polls</h3>
-            <p>Each ballot carries a Semaphore proof and a per-poll nullifier, so a member can vote once without the ballot being linked to their persona. The sealed tally is committed to the log.</p>
-          </div>
-          <div class="primitive">
-            <p class="label">05</p>
-            <h3>Moderation recorded in the log</h3>
-            <p>Moderator actions are signed leaves in the public log, within per-term caps set by policy, and clients derive what is hidden from those leaves. A ban is frozen into the next term's opening, after which the banned member can no longer prove membership or receive the community key. Until then, anonymous posts and votes by that member are not blocked.</p>
-          </div>
-          <div class="primitive">
-            <p class="label">06</p>
-            <h3>Governance by administrator quorum</h3>
-            <p>Opening a term, changing the admin set, policy or witnesses each need signatures from a majority threshold of administrators, using hybrid Ed25519 and ML-DSA-65 keys. The server operator holds none of those keys.</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="architecture">
-      <div class="wrap">
-        <h2>Architecture</h2>
-        <p class="intro">The coordinator is the community's single server. It orders the state log and stores encrypted content. The client is a static web application: it replays the whole log through a verifier compiled from the same Rust code the coordinator runs, and stops if anything fails to check.</p>
-        <figure>
-          <div class="diagram">
-            <div class="diagram-head"><span>Components and what crosses between them</span><span>Direct HTTPS transport</span></div>
-            <svg class="architecture-wide" viewBox="0 0 1120 500" role="img" aria-labelledby="arch-title arch-desc">
-              <title id="arch-title">Proxeny components</title>
-              <desc id="arch-desc">The member device loads the client from a static host, sends proofs, signatures and ciphertext to the coordinator, and reads back log tiles, signed checkpoints and ciphertext pages. Optional witnesses cosign the coordinator's checkpoints. The recovery phrase, community keys, handles and plaintext stay on the device.</desc>
-              <defs>
-                <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8" class="dg-arrow"/></marker>
-              </defs>
-              <rect class="dg-core" x="24" y="96" width="300" height="340" rx="5"/>
-              <text class="dg-label" x="46" y="127">MEMBER DEVICE</text>
-              <text class="dg-title" x="46" y="162">Client</text>
-              <text class="dg-text" x="46" y="188">Static web app + WASM verifier</text>
-              <path class="dg-rule" d="M46 208H302"/>
-              <text class="dg-text" x="46" y="238">12-word phrase, derived keys</text>
-              <text class="dg-text" x="46" y="264">Community key for each term</text>
-              <text class="dg-text" x="46" y="290">Handles and plaintext</text>
-              <text class="dg-text" x="46" y="316">Pinned log checkpoint</text>
-              <text class="dg-label" x="46" y="366">ON EVERY SYNC</text>
-              <text class="dg-text" x="46" y="392">Replay the log, verify every</text>
-              <text class="dg-text" x="46" y="416">leaf, signature and proof</text>
-
-              <rect class="dg-box" x="410" y="24" width="300" height="104" rx="5"/>
-              <text class="dg-label" x="432" y="54">STATIC HOST</text>
-              <text class="dg-text" x="432" y="82">Client shell, pinned by hash</text>
-              <text class="dg-text" x="432" y="106">Community configuration</text>
-              <path class="dg-flow" d="M410 76H366V150H326" marker-end="url(#arrow)"/>
-
-              <rect class="dg-box" x="796" y="96" width="300" height="250" rx="5"/>
-              <text class="dg-label" x="818" y="127">COORDINATOR</text>
-              <text class="dg-title" x="818" y="162">Single server</text>
-              <path class="dg-rule" d="M818 182H1074"/>
-              <text class="dg-text" x="818" y="212">Append-only state log</text>
-              <text class="dg-text" x="818" y="238">Signed checkpoints</text>
-              <text class="dg-text" x="818" y="264">Padded ciphertext pages</text>
-              <text class="dg-text" x="818" y="290">Verifies proofs and signatures</text>
-              <text class="dg-small" x="818" y="324">Holds no content keys</text>
-
-              <path class="dg-flow" d="M324 226H796" marker-end="url(#arrow)"/>
-              <text class="dg-flow-label" x="352" y="210">membership proofs · signatures · ciphertext</text>
-              <path class="dg-flow" d="M796 306H324" marker-end="url(#arrow)"/>
-              <text class="dg-flow-label" x="352" y="290">log tiles · checkpoints · ciphertext pages</text>
-
-              <rect class="dg-escrow" x="796" y="396" width="300" height="80" rx="5"/>
-              <text class="dg-label" x="818" y="426">WITNESSES (OPTIONAL)</text>
-              <text class="dg-text" x="818" y="454">Cosign checkpoints, k of n</text>
-              <path class="dg-custody" d="M946 346V396"/>
-
-              <path class="dg-blocked" d="M324 372H640"/>
-              <path class="dg-stop" d="M634 362l12 20M646 362l-12 20"/>
-              <text class="dg-warning" x="352" y="398">phrase · keys · handles · plaintext</text>
-              <text class="dg-warning" x="352" y="418">never leave the device</text>
-            </svg>
-            <svg class="architecture-narrow" viewBox="0 0 440 600" role="img" aria-labelledby="arch-title-n">
-              <title id="arch-title-n">Proxeny components (stacked view)</title>
-              <defs><marker id="arrow-n" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8" class="dg-arrow"/></marker></defs>
-              <rect class="dg-box" x="20" y="16" width="400" height="76" rx="5"/>
-              <text class="dg-label" x="38" y="44">STATIC HOST</text>
-              <text class="dg-text" x="38" y="72">Client shell · community config</text>
-              <path class="dg-flow" d="M220 92V124" marker-end="url(#arrow-n)"/>
-              <rect class="dg-core" x="20" y="126" width="400" height="150" rx="5"/>
-              <text class="dg-label" x="38" y="154">MEMBER DEVICE</text>
-              <text class="dg-text" x="38" y="182">Phrase, keys, handles, plaintext</text>
-              <text class="dg-text" x="38" y="208">Replays and verifies the whole log</text>
-              <text class="dg-warning" x="38" y="250">Secrets never leave the device</text>
-              <path class="dg-flow" d="M150 276V352" marker-end="url(#arrow-n)"/>
-              <path class="dg-flow" d="M290 352V276" marker-end="url(#arrow-n)"/>
-              <text class="dg-small" x="38" y="306">proofs,</text><text class="dg-small" x="38" y="324">ciphertext</text>
-              <text class="dg-small" x="304" y="306">log tiles,</text><text class="dg-small" x="304" y="324">checkpoints</text>
-              <rect class="dg-box" x="20" y="354" width="400" height="128" rx="5"/>
-              <text class="dg-label" x="38" y="382">COORDINATOR</text>
-              <text class="dg-text" x="38" y="410">State log · signed checkpoints</text>
-              <text class="dg-text" x="38" y="436">Padded ciphertext pages</text>
-              <text class="dg-small" x="38" y="464">Holds no content keys</text>
-              <path class="dg-custody" d="M220 482V512"/>
-              <rect class="dg-escrow" x="20" y="512" width="400" height="72" rx="5"/>
-              <text class="dg-label" x="38" y="540">WITNESSES (OPTIONAL)</text>
-              <text class="dg-text" x="38" y="566">Cosign checkpoints, k of n</text>
-            </svg>
-            <div class="diagram-key">
-              <span><i></i>Data flow</span>
-              <span><i class="key-custody"></i>Optional cosigning</span>
-              <span><i class="key-blocked"></i>Does not cross</span>
-            </div>
-          </div>
-          <figcaption>The coordinator runs the same validation as the client, so an honest coordinator never appends a leaf that clients would reject, and the replay catches a dishonest coordinator that does. Details: <a href="state-log.html">State log</a> and <a href="client.html">Client verification</a>.</figcaption>
-        </figure>
-      </div>
-    </section>
-
-    <section id="blind">
-      <div class="wrap">
-        <h2>What the coordinator can and cannot see</h2>
-        <p class="intro">The coordinator cannot read content, but it does observe metadata. The table summarises both, and the <a href="threat-model.html">threat model</a> lists the stored fields one by one.</p>
-        <table class="tbl">
-          <thead><tr><th>Subject</th><th>Coordinator does not learn</th><th>Coordinator does learn</th></tr></thead>
-          <tbody>
-            <tr><th>Content</th><td data-label="Does not learn">Post, comment, message and poll text. It holds no community key and no recipient key.</td><td data-label="Does learn">Ciphertext sizes within padded pages and arrival time to the minute. For a named write, which persona submitted it. An anonymous post is authorised by a membership proof alone and names no persona, though it arrives over the same network connection.</td></tr>
-            <tr><th>Identity</th><td data-label="Does not learn">Which admission a persona belongs to. The link is hidden inside the enrollment and claim proofs.</td><td data-label="Does learn">Persona public keys, which are in the public log, and client IP addresses.</td></tr>
-            <tr><th>Handles</th><td data-label="Does not learn">The handle text, stored encrypted under the term's community key.</td><td data-label="Does learn">The handle's length.</td></tr>
-            <tr><th>Messages</th><td data-label="Does not learn">Message bodies, and from the request itself, the recipient or the thread.</td><td data-label="Does learn">The sending persona, time and length of each message as it is submitted. Stored rows name neither party. A pair that starts a contact exchange is visible as a pair.</td></tr>
-            <tr><th>Votes</th><td data-label="Does not learn">Which persona cast a ballot, and the choice.</td><td data-label="Does learn">That a ballot was cast and when. Members, who hold the community key, can read choices but not voters.</td></tr>
-            <tr><th>Secrets</th><td data-label="Does not learn">The recovery phrase or anything derived from it.</td><td data-label="Does learn">Hashes that let it check a read credential without holding the key.</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section id="properties">
-      <div class="wrap">
-        <h2>Guarantees</h2>
-        <div class="proofs">
-          <div>
-            <h3><span class="property-id">G1</span>Confidential content</h3>
-            <p>Content is encrypted with AES-256-GCM under keys derived from a per-term community key. That key reaches members only in wrapped form, in most cases as an X-Wing wrap addressed to the member's own key.</p>
-            <p class="pointer"><a href="cryptography.html">cryptography</a> · <a href="content.html">boards and polls</a></p>
-          </div>
-          <div>
-            <h3><span class="property-id">G2</span>Unforgeable state</h3>
-            <p>Every log leaf carries its own authorisation: admin or moderator signatures, or a zero-knowledge proof. The coordinator can sequence leaves but cannot author governance, moderation or membership.</p>
-            <p class="pointer"><a href="governance.html">governance</a> · <a href="state-log.html">state log</a></p>
-          </div>
-          <div>
-            <h3><span class="property-id">G3</span>Tamper-evident history</h3>
-            <p>The log is an RFC 6962 Merkle tree. Clients pin the last checkpoint they verified and refuse a history that does not extend it. Each leaf also commits to a running count of every leaf class, so omissions show.</p>
-            <p class="pointer"><a href="state-log.html">state log</a> · <a href="client.html">client verification</a></p>
-          </div>
-          <div>
-            <h3><span class="property-id">G4</span>Membership without a roster link</h3>
-            <p>Groth16 proofs show that a persona belongs to an admitted member who is not on the term's ban list, without identifying the member.</p>
-            <p class="pointer"><a href="circuits.html">circuits</a> · <a href="membership.html">membership</a></p>
-          </div>
-          <div>
-            <h3><span class="property-id">G5</span>Bans that hold across terms</h3>
-            <p>A ban is committed in the opening of the next term. From then on the banned member cannot produce an enrollment or claim proof and receives no key wrap.</p>
-            <p class="pointer"><a href="governance.html">governance</a></p>
-          </div>
-          <div>
-            <h3><span class="property-id">G6</span>Post-quantum confidentiality and authority</h3>
-            <p>Key wraps and messages use X-Wing. Admin and moderator actions need both an Ed25519 and an ML-DSA-65 signature. The zero-knowledge proofs are not post-quantum.</p>
-            <p class="pointer"><a href="cryptography.html">cryptography</a></p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="limits">
-      <div class="wrap split limits-layout">
-        <div>
-          <h2>Limits</h2>
-          <p class="muted">These follow from the design, or from what the reference implementation includes today.</p>
-          <a class="text-link" href="threat-model.html">Full threat model</a>
-        </div>
-        <ul class="limits">
-          <li><h3>Centralised coordinator</h3><p>One coordinator writes the log. There is no consensus and no peer-to-peer gossip. The coordinator can refuse, delay or drop requests, and nothing forces it to stay available.</p></li>
-          <li><h3>Content ordering and availability depend on the coordinator</h3><p>Posts, messages and votes in progress are not in the log. The coordinator can drop or reorder them without leaving evidence there.</p></li>
-          <li><h3>Split views need witnesses</h3><p>Showing different members different logs is detected cryptographically only when independent witnesses cosign checkpoints. Without them the bound is weaker and leans on the static host. The repository does not include witness software.</p></li>
-          <li><h3>Network metadata is exposed</h3><p>Only direct HTTPS is implemented. The coordinator sees IP addresses and request timing. An OHTTP mode is named in the protocol but not available.</p></li>
-          <li><h3>The first load trusts the static host</h3><p>Hash pinning by the service worker protects later loads. The host that serves the first load, or replaces the worker, controls what the client runs.</p></li>
-          <li><h3>Proofs use a curve now treated as insecure</h3><p>The zero-knowledge proofs are Groth16 over BN254, which the Ethereum Foundation warned on 6 December 2026 should be treated as insecure. Membership, ban and ballot proofs could be forged by an attacker able to break the curve. A replacement proof system is being evaluated. See <a href="cryptography.html#bn254-status">BN254 status</a>.</p></li>
-          <li><h3>Circuit keys come from a single-contributor setup</h3><p>The proving keys for the three protocol circuits in the repository come from a single contributor. Anyone deploying for real adversaries should run a multi-party setup and pin its keys.</p></li>
-          <li><h3>No account recovery</h3><p>Losing the twelve-word phrase loses the membership. No operator or administrator can reset it.</p></li>
-        </ul>
-      </div>
-    </section>
-
-    <section id="docs">
-      <div class="wrap">
-        <h2>Documentation</h2>
-        <p class="intro">These pages describe the reference implementation. Concepts introduces the vocabulary the other pages use.</p>
-        <div class="doc-index">
-          <a href="concepts.html"><h3>Concepts</h3><p>Actors, identities, terms and the vocabulary used everywhere else.</p></a>
-          <a href="threat-model.html"><h3>Threat model</h3><p>What is protected, against whom, and what the coordinator still sees.</p></a>
-          <a href="state-log.html"><h3>State log</h3><p>Leaf layout, leaf classes, checkpoints, completeness chain, witnesses, alarms.</p></a>
-          <a href="cryptography.html"><h3>Cryptography</h3><p>Primitives, the key hierarchy, domain-separation tags, canonical encoding.</p></a>
-          <a href="circuits.html"><h3>Zero-knowledge circuits</h3><p>The four Groth16 circuits, their inputs, nullifiers and setup.</p></a>
-          <a href="membership.html"><h3>Membership and terms</h3><p>Admission, enrollment, persona claims, handles, key delivery, rollover.</p></a>
-          <a href="content.html"><h3>Boards and polls</h3><p>Write authorisation, envelopes, anonymous posting, padded pages, poll tallies.</p></a>
-          <a href="messaging.html"><h3>Private messages</h3><p>Direct messages, private replies, escrowed contact exchange, abuse reports.</p></a>
-          <a href="governance.html"><h3>Governance and moderation</h3><p>Admin quorum, policy, moderators, hide, mute and ban across terms.</p></a>
-          <a href="api.html"><h3>HTTP API</h3><p>Every coordinator route, the proof-of-work and read-token gates, errors.</p></a>
-          <a href="client.html"><h3>Client verification</h3><p>Trust anchors, boot and sync, pins, alarm handling, local key custody.</p></a>
-          <a href="implementations.html"><h3>Implementations</h3><p>Reference code, pinned artifacts, interop vectors, test gates, bootstrap.</p></a>
-        </div>
-        <div class="resource-footer">
-          <p>Reference implementation, specifications and test vectors: <a href="https://github.com/unmarshal/proxeny">github.com/unmarshal/proxeny</a></p>
-          <p class="hosting">This site is static and loads no third-party resources.</p>
-        </div>
-      </div>
-    </section>
+  <main>
+    <h1>Proxeny</h1>
+    <p>Updating protocol specification. Offline temporarily.</p>
   </main>
-
-  <footer>
-    <div class="wrap">
-      <span>Proxeny <span class="footer-divider">/</span> protocol profile <code>epoch-derived-v2</code></span>
-      <span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span>
-    </div>
-  </footer>
 </body>
 </html>
