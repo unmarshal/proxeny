@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Proxeny is an open protocol for private communities whose server stores only ciphertext and a publicly verifiable log of membership and governance.">
   <meta name="color-scheme" content="dark light">
-  <title>Proxeny — private communities on a server that cannot read them</title>
+  <title>Proxeny — an open protocol for private communities the server cannot read</title>
   <link rel="canonical" href="https://proxeny.net/">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Proxeny">
-  <meta property="og:title" content="Proxeny — private communities on a server that cannot read them">
+  <meta property="og:title" content="Proxeny — an open protocol for private communities the server cannot read">
   <meta property="og:description" content="Open protocol for operator-blind private communities: encrypted boards, messages and polls, zero-knowledge membership, and a verifiable log of governance.">
   <meta property="og:url" content="https://proxeny.net/">
   <meta name="twitter:card" content="summary">
@@ -31,10 +31,10 @@
 
   <main id="main">
     <div class="hero wrap">
-      <p class="eyebrow">Open protocol / operator-blind communities</p>
+      <p class="eyebrow">Protocol documentation</p>
       <div class="hero-grid">
         <div>
-          <h1>Private communities.<br>A server that cannot read them.</h1>
+          <h1>An open protocol for private communities that the server cannot read</h1>
           <p class="lede">Proxeny lets an invitation-only community run boards, direct messages and polls on a single server that holds only ciphertext. Membership, moderation and governance are recorded in an append-only log that every member's client replays and verifies, so the server can withhold data but cannot read it, forge it, or quietly rewrite who belongs.</p>
           <div class="actions">
             <a class="btn primary" href="concepts.html">Read the documentation</a>
@@ -49,14 +49,14 @@
             <div><dt>Ciphertext and the log</dt><dd>Coordinator</dd></div>
             <div><dt>Authority</dt><dd>Admin quorum</dd></div>
           </dl>
-          <p class="boundary-note">The server sequences and stores.<br>Clients verify everything.</p>
+          <p class="boundary-note">The coordinator orders and stores data. Each client verifies it.</p>
         </aside>
       </div>
       <p class="meta">Apache-2.0 <span>·</span> Rust core, also compiled to WebAssembly for the client <span>·</span> X-Wing and ML-DSA-65 hybrids <span>·</span> <a href="https://github.com/unmarshal/proxeny">Source</a></p>
       <nav class="page-toc" aria-label="On this page">
-        <a href="#community">01 / What it provides</a>
+        <a href="#community">01 / Features</a>
         <a href="#architecture">02 / Architecture</a>
-        <a href="#blind">03 / What the server sees</a>
+        <a href="#blind">03 / What the coordinator sees</a>
         <a href="#properties">04 / Guarantees</a>
         <a href="#limits">05 / Limits</a>
         <a href="#docs">06 / Documentation</a>
@@ -65,38 +65,37 @@
 
     <section id="community">
       <div class="wrap">
-        <p class="eyebrow">What it provides</p>
-        <h2>Community tools without a readable database.</h2>
+        <h2>Features</h2>
         <p class="intro">A community is a closed group whose members are admitted by its administrators. Each member holds a twelve-word recovery phrase; every key they use is derived from it on their own device.</p>
         <div class="primitives">
           <div class="primitive">
-            <p class="label">01 / Boards</p>
-            <h3>Encrypted threads and listings</h3>
+            <p class="label">01</p>
+            <h3>Encrypted boards</h3>
             <p>Posts and comments are encrypted under a per-term community key that the server never receives, and stored in fixed-size padded pages. Each write carries a zero-knowledge proof of membership, and a named write also carries a signature from the author's pseudonym.</p>
           </div>
           <div class="primitive">
-            <p class="label">02 / Pseudonyms</p>
-            <h3>Handles that do not name the member</h3>
+            <p class="label">02</p>
+            <h3>Pseudonymous handles</h3>
             <p>A member's <code>@handle</code> belongs to a per-term persona key. A zero-knowledge proof shows the persona belongs to an admitted, non-banned member without revealing which admission it came from.</p>
           </div>
           <div class="primitive">
-            <p class="label">03 / Messages</p>
+            <p class="label">03</p>
             <h3>Direct messages and private replies</h3>
             <p>Messages are encrypted to the recipient's key with X-Wing, a hybrid of ML-KEM-768 and X25519. Two members can also exchange real-world contact details through an escrow that releases both sides together.</p>
           </div>
           <div class="primitive">
-            <p class="label">04 / Polls</p>
-            <h3>One member, one anonymous vote</h3>
+            <p class="label">04</p>
+            <h3>Anonymous polls</h3>
             <p>Each ballot carries a Semaphore proof and a per-poll nullifier, so a member can vote once without the ballot being linked to their persona. The sealed tally is committed to the log.</p>
           </div>
           <div class="primitive">
-            <p class="label">05 / Moderation</p>
-            <h3>Hide, mute and ban, on the record</h3>
+            <p class="label">05</p>
+            <h3>Moderation recorded in the log</h3>
             <p>Moderator actions are signed leaves in the public log, within per-term caps set by policy, and clients derive what is hidden from those leaves. A ban is frozen into the next term's opening, after which the banned member can no longer prove membership or receive the community key. Until then, anonymous posts and votes by that member are not blocked.</p>
           </div>
           <div class="primitive">
-            <p class="label">06 / Governance</p>
-            <h3>Admin quorum, not operator control</h3>
+            <p class="label">06</p>
+            <h3>Governance by administrator quorum</h3>
             <p>Opening a term, changing the admin set, policy or witnesses each need signatures from a majority threshold of administrators, using hybrid Ed25519 and ML-DSA-65 keys. The server operator holds none of those keys.</p>
           </div>
         </div>
@@ -105,8 +104,7 @@
 
     <section id="architecture">
       <div class="wrap">
-        <p class="eyebrow">Architecture</p>
-        <h2>One log, one server, and clients that check it.</h2>
+        <h2>Architecture</h2>
         <p class="intro">The coordinator is the community's single server. It orders the state log and stores encrypted content. The client is a static web application: it replays the whole log through a verifier compiled from the same Rust code the coordinator runs, and stops if anything fails to check.</p>
         <figure>
           <div class="diagram">
@@ -200,9 +198,8 @@
 
     <section id="blind">
       <div class="wrap">
-        <p class="eyebrow">What the server sees</p>
-        <h2>Blind to content. Not blind to traffic.</h2>
-        <p class="intro">Operator-blind has a specific meaning here. The table states it without rounding up. The <a href="threat-model.html">threat model</a> lists the stored fields one by one.</p>
+        <h2>What the coordinator can and cannot see</h2>
+        <p class="intro">The coordinator cannot read content, but it does observe metadata. The table summarises both, and the <a href="threat-model.html">threat model</a> lists the stored fields one by one.</p>
         <table class="tbl">
           <thead><tr><th>Subject</th><th>Coordinator does not learn</th><th>Coordinator does learn</th></tr></thead>
           <tbody>
@@ -219,8 +216,7 @@
 
     <section id="properties">
       <div class="wrap">
-        <p class="eyebrow">Guarantees</p>
-        <h2>What a verifying client can rely on.</h2>
+        <h2>Guarantees</h2>
         <div class="proofs">
           <div>
             <h3><span class="property-id">G1</span>Confidential content</h3>
@@ -259,18 +255,17 @@
     <section id="limits">
       <div class="wrap split limits-layout">
         <div>
-          <p class="eyebrow">Limits</p>
-          <h2>What it does not do.</h2>
+          <h2>Limits</h2>
           <p class="muted">These follow from the design, or from what the reference implementation includes today.</p>
           <a class="text-link" href="threat-model.html">Full threat model</a>
         </div>
         <ul class="limits">
-          <li><h3>It is not decentralised</h3><p>One coordinator writes the log. There is no consensus and no peer-to-peer gossip. The coordinator can refuse, delay or drop requests, and nothing forces it to stay available.</p></li>
-          <li><h3>Content ordering and availability are the server's</h3><p>Posts, messages and votes in progress are not in the log. The coordinator can drop or reorder them without leaving evidence there.</p></li>
+          <li><h3>Not decentralised</h3><p>One coordinator writes the log. There is no consensus and no peer-to-peer gossip. The coordinator can refuse, delay or drop requests, and nothing forces it to stay available.</p></li>
+          <li><h3>Content ordering and availability depend on the coordinator</h3><p>Posts, messages and votes in progress are not in the log. The coordinator can drop or reorder them without leaving evidence there.</p></li>
           <li><h3>Split views need witnesses</h3><p>Showing different members different logs is detected cryptographically only when independent witnesses cosign checkpoints. Without them the bound is weaker and leans on the static host. The repository does not include witness software.</p></li>
           <li><h3>Network metadata is exposed</h3><p>Only direct HTTPS is implemented. The coordinator sees IP addresses and request timing. An OHTTP mode is named in the protocol but not available.</p></li>
           <li><h3>The first load trusts the static host</h3><p>Hash pinning by the service worker protects later loads. The host that serves the first load, or replaces the worker, controls what the client runs.</p></li>
-          <li><h3>The circuit setup is not a ceremony</h3><p>The proving keys for the three protocol circuits in the repository come from a single contributor. Anyone deploying for real adversaries should run a multi-party setup and pin its keys.</p></li>
+          <li><h3>Circuit keys come from a single-contributor setup</h3><p>The proving keys for the three protocol circuits in the repository come from a single contributor. Anyone deploying for real adversaries should run a multi-party setup and pin its keys.</p></li>
           <li><h3>No account recovery</h3><p>Losing the twelve-word phrase loses the membership. No operator or administrator can reset it.</p></li>
         </ul>
       </div>
@@ -278,9 +273,8 @@
 
     <section id="docs">
       <div class="wrap">
-        <p class="eyebrow">Documentation</p>
-        <h2>The protocol, page by page.</h2>
-        <p class="intro">Written against the reference implementation. Start with Concepts, then read in any order.</p>
+        <h2>Documentation</h2>
+        <p class="intro">These pages describe the reference implementation. Concepts introduces the vocabulary the other pages use.</p>
         <div class="doc-index">
           <a href="concepts.html"><h3>Concepts</h3><p>Actors, identities, terms and the vocabulary used everywhere else.</p></a>
           <a href="threat-model.html"><h3>Threat model</h3><p>What is protected, against whom, and what the coordinator still sees.</p></a>
