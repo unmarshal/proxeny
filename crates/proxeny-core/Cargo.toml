@@ -27,7 +27,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "=1.0.145", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
 subtle = "2"
-tiny-keccak = { version = "2", features = ["keccak"] }
 
 [lints]
 workspace = true

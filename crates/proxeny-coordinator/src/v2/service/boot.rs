@@ -27,6 +27,9 @@ impl V2Node {
             },
         )?;
         let genesis: Value = serde_json::from_str(&genesis)?;
+        if genesis["proof_system"] != serde_json::json!(keys.proof_system()) {
+            return Err(ServiceError::Inconsistent("Proof system pin mismatch"));
+        }
         if genesis["verifying_key_digests"] != serde_json::json!(keys.digests()) {
             return Err(ServiceError::Inconsistent("Circuit key pin mismatch"));
         }

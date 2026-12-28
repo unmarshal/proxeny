@@ -57,7 +57,7 @@ function formatAuthorLabel(poll) {
 
 /**
  * Mounts the v1-parity Polls UI (`3 Polls`) backed by v2 `postContent('polls')`,
- * anonymous Semaphore ZK `votePoll`, and WASM-verified `PollSeal` tallies.
+ * anonymous `member_gate` ZK `votePoll`, and WASM-verified `PollSeal` tallies.
  */
 export function mountPollsController({
   rootEl,

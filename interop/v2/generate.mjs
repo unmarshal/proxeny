@@ -4,8 +4,8 @@ import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
-import { Group } from '@semaphore-protocol/group';
-import { generateProof, unpackGroth16Proof, verifyProof } from '@semaphore-protocol/proof';
+import { LeanIMT } from '@zk-kit/lean-imt';
+import { poseidon2 } from 'poseidon-lite';
 import { curves, groth16 } from 'snarkjs';
 import * as v from '../../sdk/v2/index.mjs';
 import { inputs as i, hierarchy, banCases, gateInputs, compactProof, preimages, leafBodies, jsonText } from './fixtures.mjs';
@@ -15,7 +15,6 @@ import { canonicalObject, canonicalNonBmpObject, handles, proposedAdminSet, pers
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const build = path.join(root, 'circuits/build');
-const artifacts = path.join(root, 'pwa/artifacts');
 const keys = hierarchy(i);
 const bans = banCases(keys.dHash);
 
@@ -38,19 +37,40 @@ async function proveFixtures() {
     }
     const inputs = gateInputs(i, keys, bans);
     for (const [name, input] of inputs) gates.push(await proveGate(name, input));
+    const memberTree = new LeanIMT((a, b) => poseidon2([a, b]), keys.commitmentMembers.map(BigInt));
+    async function proveMembership(rootSecret, message, scope) {
+      const [skE, commitment] = v.deriveEpochCommitment(keys.dHash, rootSecret, i.epoch);
+      const leafIndex = keys.commitmentMembers.findIndex(m => BigInt(m) === commitment);
+      assert(leafIndex >= 0, 'Member commitment not in enrollment tree');
+      const merkle = memberTree.generateProof(leafIndex);
+      const siblings = [...merkle.siblings];
+      while (siblings.length < 16) siblings.push(0n);
+      const scopeScalar = BigInt(scope);
+      const nullifierScalar = v.deriveMemberNullifier(scopeScalar, skE);
+      const proved = await proveGate('member_gate', {
+        merkle_tree_root: memberTree.root,
+        nullifier: nullifierScalar,
+        message: BigInt(message),
+        scope: scopeScalar,
+        sk_e: skE,
+        depth: BigInt(merkle.siblings.length),
+        index: BigInt(merkle.index),
+        siblings,
+      });
+      return {
+        merkleTreeRoot: proved.publicSignals[0],
+        nullifier: proved.publicSignals[1],
+        message: proved.publicSignals[2],
+        scope: proved.publicSignals[3],
+        proof: proved.compact,
+        rawProof: proved.proof,
+        publicSignals: proved.publicSignals,
+      };
+    }
+    const memberGate = await proveMembership(keys.rootS, 1234567n, 7654321n);
     const vkeyDigests = Object.fromEntries(
       Object.entries(vkeys).map(([name, vk]) => [name, v.hashValue(vk)]),
     );
-    const identity = v.semaphoreScalarAdapter(keys.dHash, keys.rootS, i.epoch);
-    const semGroup = new Group(keys.commitmentMembers);
-    async function proveMembership(member, message, scope) {
-      const proof = await generateProof(member, semGroup, message, scope, 16, {
-        wasm: path.join(artifacts, 'semaphore-16.wasm'), zkey: path.join(artifacts, 'semaphore-16.zkey'),
-      });
-      assert(await verifyProof(proof));
-      return proof;
-    }
-    const semaphore = await proveMembership(identity, '1234567', '7654321');
 
     // Keep the original blinder draw order. Both primary claims need their own
     // overflow proof because the frozen list has 17 entries and binds L.
@@ -64,23 +84,22 @@ async function proveFixtures() {
       ban_chunks: [tailChunk(bans, duplicateTail.compact)] } };
 
     const pollSeal = [];
-    const other = v.semaphoreScalarAdapter(keys.dHash, BigInt(i.otherSecrets[0]), i.epoch);
-    for (const [member, choice] of [[identity, Uint8Array.of(1, 255)], [other, Uint8Array.of(2, 254)]]) {
+    for (const [rootSecret, choice] of [[keys.rootS, Uint8Array.of(1, 255)], [BigInt(i.otherSecrets[0]), Uint8Array.of(2, 254)]]) {
       const statement = v.pollVoteStatement(i.deployment, i.epoch, pollId, choice);
-      const proof = await proveMembership(member, ...statement);
+      const proof = await proveMembership(rootSecret, ...statement);
       pollSeal.push({ poll_id: bytesToHex(pollId), epoch: String(i.epoch), merkle_root_e_p: proof.merkleTreeRoot,
-        nullifier: proof.nullifier, encrypted_choice: v.encodeBase64(choice), semaphore_proof: compactProof(unpackGroth16Proof(proof.points)) });
+        nullifier: proof.nullifier, encrypted_choice: v.encodeBase64(choice), member_proof: proof.proof });
     }
     pollSeal.sort((a, b) => BigInt(a.nullifier) < BigInt(b.nullifier) ? -1 : 1);
     const records = [await wrapRecord(keys)];
-    const message = v.wrapBatchMessageDecimal(i.deployment, i.epoch, hexToBytes(v.hashValue(records)));
-    const scope = v.wrapBatchScopeDecimal(i.deployment, i.epoch, 15);
-    const wrap = await proveMembership(identity, message, scope);
+    const message = v.wrapBatchMessageScalar(i.deployment, i.epoch, hexToBytes(v.hashValue(records)));
+    const scope = v.wrapBatchScopeScalar(i.deployment, i.epoch, 15);
+    const wrap = await proveMembership(keys.rootS, message, scope);
     const wrapBatch = { epoch: String(i.epoch), records, auth: { mode: 'Member', batch_slot: '15',
-      merkle_root_e: wrap.merkleTreeRoot, nullifier: wrap.nullifier, semaphore_proof: compactProof(unpackGroth16Proof(wrap.points)) } };
+      merkle_root_e: wrap.merkleTreeRoot, nullifier: wrap.nullifier, member_proof: wrap.proof } };
     const blobDigests = blobFixtures(keys, bans, gates, claimTail.compact, pollSeal, wrapBatch);
     assert.equal(draw, 22, 'Every proof must use the fixture blinders');
-    return { gates, vkeys, vkeyDigests, semaphore, extraProofs, blobDigests };
+    return { gates, vkeys, vkeyDigests, memberGate, extraProofs, blobDigests };
   } finally {
     curve.Fr.random = original;
     await curve.terminate();
@@ -146,7 +165,7 @@ function buildRejectFixtures(leaves, noteText, vkeys, gates) {
   };
 }
 
-const { gates, vkeys, vkeyDigests, semaphore, extraProofs, blobDigests } = await proveFixtures();
+const { gates, vkeys, vkeyDigests, memberGate, extraProofs, blobDigests } = await proveFixtures();
 const pre = preimages(i, keys);
 let heads = v.TypeHead.genesisArray();
 const leaves = leafBodies(i, keys, pre, gates[1].compact).map((fields, index) => {
@@ -198,7 +217,7 @@ const vectors = jsonText({
   consistency,
   checkpoint: { ...note, timestamps: [timestamp, timestamp2], text: noteText },
   tiles,
-  semaphore,
+  memberGate,
   gates,
   vkeys,
   vkeyDigests,

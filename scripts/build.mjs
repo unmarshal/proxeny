@@ -90,44 +90,19 @@ function findV2CircuitFile(dir, circuit, kind) {
   return candidates.find(candidate => existsSync(candidate));
 }
 
-async function resolveSemaphoreArtifacts({ artifactDirectory, pwaDir, zkEntries }) {
-  for (const kind of ['wasm', 'zkey']) {
-    const sourceFile = `semaphore-16.${kind}`;
-    // Always verify against the immutable SDK-pinned DEFAULT_ARTIFACT_MANIFEST.
-    const expected = DEFAULT_ARTIFACT_MANIFEST['semaphore-16'][kind];
-    const cached = resolve(artifactDirectory ?? resolve(root, 'pwa/artifacts'), sourceFile);
-    let bytes;
-    if (artifactDirectory !== undefined || existsSync(cached)) {
-      bytes = readFileSync(cached);
-    } else {
-      const response = await fetch('https://snark-artifacts.pse.dev/semaphore/4.13.0/' + sourceFile);
-      if (!response.ok) throw new Error('Artifact download failed for ' + sourceFile);
-      bytes = new Uint8Array(await response.arrayBuffer());
-    }
-    if (sha256Hex(bytes) !== expected) throw new Error('Artifact SHA-256 mismatch for ' + sourceFile);
-    if (artifactDirectory === undefined && !existsSync(cached)) {
-      mkdirSync(resolve(root, 'pwa/artifacts'), { recursive: true });
-      writeFileSync(cached, bytes);
-    }
-    const contentType = kind === 'wasm' ? 'application/wasm' : 'application/octet-stream';
-
-    const pinnedRel = contentAddressedArtifactPath(
-      'semaphore-16',
-      kind === 'wasm' ? ArtifactKind.Wasm : ArtifactKind.Zkey,
-      expected,
-    );
-    const pinnedDest = resolve(pwaDir, pinnedRel.slice(2));
-    mkdirSync(dirname(pinnedDest), { recursive: true });
-    writeFileSync(pinnedDest, bytes);
-    zkEntries[pinnedRel] = { sha256: expected, contentType };
-  }
-}
-
 function stageV2Circuits({ v2CircuitsDir, pwaDir, required, zkEntries }) {
-  for (const circuit of ['join_gate', 'claim_gate', 'ban_chunk_gate']) {
+  for (const circuit of ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate']) {
     for (const kind of ['wasm', 'zkey']) {
       // Always verify against the immutable SDK-pinned DEFAULT_ARTIFACT_MANIFEST.
       const expected = DEFAULT_ARTIFACT_MANIFEST[circuit][kind];
+      const contentType = kind === 'wasm' ? 'application/wasm' : 'application/octet-stream';
+      const pinnedRel = contentAddressedArtifactPath(
+        circuit,
+        kind === 'wasm' ? ArtifactKind.Wasm : ArtifactKind.Zkey,
+        expected,
+      );
+      // Always pin the immutable 4-circuit manifest digests in the Service Worker cache map.
+      zkEntries[pinnedRel] = { sha256: expected, contentType };
       const source = v2CircuitsDir ? findV2CircuitFile(v2CircuitsDir, circuit, kind) : undefined;
       if (!source) {
         if (required) {
@@ -139,18 +114,9 @@ function stageV2Circuits({ v2CircuitsDir, pwaDir, required, zkEntries }) {
       if (sha256Hex(bytes) !== expected) {
         throw new Error(`Artifact SHA-256 mismatch for ${circuit}.${kind}`);
       }
-      const pinnedRel = contentAddressedArtifactPath(
-        circuit,
-        kind === 'wasm' ? ArtifactKind.Wasm : ArtifactKind.Zkey,
-        expected,
-      );
       const dest = resolve(pwaDir, pinnedRel.slice(2));
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, bytes);
-      zkEntries[pinnedRel] = {
-        sha256: expected,
-        contentType: kind === 'wasm' ? 'application/wasm' : 'application/octet-stream',
-      };
     }
   }
 }
@@ -296,7 +262,6 @@ export async function build({
   const appSource = resolveAppSource(appDir);
   mkdirSync(pwaDir, { recursive: true });
   mkdirSync(resolve(pwaDir, 'artifacts'), { recursive: true });
-  const artifactDirectory = process.env.PROXENY_ZK_ARTIFACTS;
   const wasmCore = resolveWasmCoreArtifacts({ wasmPkgDir, expectedWasmSha256, pwaDir });
   for (const file of staticFiles) {
     const destination = resolve(pwaDir, file);
@@ -312,11 +277,6 @@ export async function build({
   const config = parseV2CommunityConfig(JSON.parse(readFileSync(resolve(pwaDir, 'community.json'), 'utf8')));
   const { communityName, branding } = config;
   const zkEntries = {};
-  await resolveSemaphoreArtifacts({
-    artifactDirectory,
-    pwaDir,
-    zkEntries,
-  });
   stageV2Circuits({
     v2CircuitsDir,
     pwaDir,

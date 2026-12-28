@@ -18,15 +18,14 @@ use sha2::{Digest, Sha256};
 
 use super::{
     crypto::{self, verify_ed25519_strict_value},
-    groth16::{
-        self, BanChunkPublicInputs, ClaimGatePublicInputs, JoinGatePublicInputs, V2Groth16Proof,
-    },
+    groth16::{self, BanChunkPublicInputs, ClaimGatePublicInputs, JoinGatePublicInputs},
     pow::{MAX_POW_BITS, MIN_POW_BITS, STANDARD_BODY_CAP_BYTES},
     state_log::StateLeaf,
     tlog::{MAX_WITNESSES, decode_base64, encode_base64},
     types::{
         AdmitKind, AuthSeq, AuthorityGovKind, BanEntry, Bn254Scalar, Ed25519PubKeyBytes,
-        Ed25519SigBytes, Epoch, LogSeq, ModerationKind, NonZeroSha256, PersonaSlot, Sha256Digest,
+        Ed25519SigBytes, Epoch, LogSeq, ModerationKind, NonZeroSha256, PersonaSlot, ProofBytes,
+        ProofSystem, Sha256Digest,
     },
 };
 use crate::{
@@ -225,14 +224,16 @@ impl<'de> Deserialize<'de> for BanEntry {
     }
 }
 
-impl Serialize for V2Groth16Proof {
+impl Serialize for ProofBytes {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        fixed_hex::serialize(&self.to_bytes(), s)
+        s.serialize_str(&encode_base64(self.as_bytes()))
     }
 }
-impl<'de> Deserialize<'de> for V2Groth16Proof {
+impl<'de> Deserialize<'de> for ProofBytes {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::from_bytes(&fixed_hex::deserialize(d)?).map_err(D::Error::custom)
+        let encoded = String::deserialize(d)?;
+        let raw = decode_base64(&encoded).map_err(D::Error::custom)?;
+        Self::from_bytes(raw).map_err(D::Error::custom)
     }
 }
 
@@ -289,7 +290,7 @@ fn ensure_wire_shape<T: Serialize>(raw: &Value, value: &T) -> Result<(), Rejecti
 
 /// Maximum number of recipient wrap records permitted per member wrap batch (`POST /epochs/:e/wraps`).
 pub const MAX_WRAPS_PER_OPEN: u32 = 3;
-/// Number of allowed `semaphore-16` batch slots (`0..=15`) per epoch for member wrap batches.
+/// Number of allowed `member_gate` batch slots (`0..=15`) per epoch for member wrap batches.
 pub const MAX_WRAP_BATCH_SLOTS: u8 = 16;
 /// Maximum age of a recovery proposal at live append.
 pub const MAX_RECOVERY_PROPOSAL_SKEW_SECS: u64 = 300;
@@ -303,19 +304,31 @@ pub const MAX_ENROLLMENT_SEAL_RECORDS: usize = 1024;
 pub const MAX_ENROLLMENT_SEAL_BLOB_BYTES: usize =
     MAX_ENROLLMENT_SEAL_RECORDS * (STANDARD_BODY_CAP_BYTES + 1) + 1;
 /// Maximum number of `VoteRecord` entries permitted in one `PollSeal` (matches the depth-16
-/// Semaphore enrollment tree capacity `2^16`).
+/// membership enrollment tree capacity `2^16`).
 pub const MAX_POLL_SEAL_VOTES: usize = 1 << 16;
 /// Maximum raw byte length of `VoteRecord.encrypted_choice` (AES-256-GCM ballot ciphertext).
 pub const MAX_VOTE_ENCRYPTED_CHOICE_BYTES: usize = 256;
-/// Worst-case canonical JSON byte length of one valid `VoteRecord`:
-/// 104 B keys/framing + 20 B u64 epoch + 2×78 B BN254 decimals + 64 B poll_id hex
-/// + 512 B proof hex + padded RFC 4648 base64 of `MAX_VOTE_ENCRYPTED_CHOICE_BYTES`.
-pub const MAX_VOTE_RECORD_JSON_BYTES: usize =
-    104 + 20 + 78 + 78 + 64 + 512 + MAX_VOTE_ENCRYPTED_CHOICE_BYTES.div_ceil(3) * 4;
-/// Maximum canonical byte length of one `PollSeal` companion blob (`MAX_POLL_SEAL_VOTES` records
-/// plus canonical JSON array framing `[` + `]` + `N - 1` commas = `N + 1` bytes).
-pub const MAX_POLL_SEAL_BLOB_BYTES: usize =
-    MAX_POLL_SEAL_VOTES * (MAX_VOTE_RECORD_JSON_BYTES + 1) + 1;
+/// Worst-case canonical JSON byte length of one valid `VoteRecord` for `proof_system`:
+/// 104 B keys/framing + 20 B u64 epoch + 2×78 B field decimals + 64 B poll_id hex
+/// + padded RFC 4648 base64 of `proof_system.max_proof_bytes()` and `MAX_VOTE_ENCRYPTED_CHOICE_BYTES`.
+#[must_use]
+pub const fn max_vote_record_json_bytes(proof_system: ProofSystem) -> usize {
+    104 + 20
+        + 78
+        + 78
+        + 64
+        + proof_system.max_proof_base64_len()
+        + MAX_VOTE_ENCRYPTED_CHOICE_BYTES.div_ceil(3) * 4
+}
+/// Maximum canonical byte length of one `PollSeal` companion blob for `proof_system`.
+#[must_use]
+pub const fn max_poll_seal_blob_bytes(proof_system: ProofSystem) -> usize {
+    MAX_POLL_SEAL_VOTES * (max_vote_record_json_bytes(proof_system) + 1) + 1
+}
+/// Default worst-case canonical JSON byte length of one valid `VoteRecord` for BN254 Groth16.
+pub const MAX_VOTE_RECORD_JSON_BYTES: usize = max_vote_record_json_bytes(ProofSystem::Bn254Groth16);
+/// Default maximum canonical byte length of one `PollSeal` companion blob for BN254 Groth16.
+pub const MAX_POLL_SEAL_BLOB_BYTES: usize = max_poll_seal_blob_bytes(ProofSystem::Bn254Groth16);
 /// Largest valid companion blob across every blob-carrying `StateLeaf` class.
 pub const MAX_COMPANION_BLOB_BYTES: usize =
     if MAX_POLL_SEAL_BLOB_BYTES > MAX_ENROLLMENT_SEAL_BLOB_BYTES {
@@ -433,65 +446,39 @@ pub fn admin_wrap_batch_sig_preimage(
     ])
 }
 
-fn sha256_be_to_decimal(bytes: &[u8; 32]) -> String {
-    let mut digits = Vec::new();
-    let mut working = *bytes;
-    loop {
-        let mut remainder = 0_u16;
-        let mut any_nonzero = false;
-        for byte in &mut working {
-            let acc = (remainder << 8) | u16::from(*byte);
-            *byte = u8::try_from(acc / 10).expect("quotient fits in u8");
-            remainder = acc % 10;
-            any_nonzero |= *byte != 0;
-        }
-        digits.push(char::from(
-            b'0' + u8::try_from(remainder).expect("remainder < 10"),
-        ));
-        if !any_nonzero {
-            break;
-        }
-    }
-    digits.iter().rev().collect()
-}
-
-/// Canonical Semaphore `scope` decimal scalar (`< 2^256`) for member wrap batch slot `batch_slot ∈ [0, 15]`.
+/// Canonical `member_gate` `scope` scalar for member wrap batch slot `batch_slot ∈ [0, 15]`.
 ///
 /// # Errors
 /// Rejects `batch_slot >= 16`.
-pub fn wrap_batch_scope_decimal(
+pub fn wrap_batch_scope_scalar(
     d: &DeploymentId,
     epoch: Epoch,
     batch_slot: u8,
-) -> Result<String, Rejection> {
+) -> Result<Bn254Scalar, Rejection> {
     if batch_slot >= MAX_WRAP_BATCH_SLOTS {
         return Err(Rejection::bad("Wrap batch slot out of range"));
     }
-    let digest: [u8; 32] = Sha256::digest(canonical(&json!([
+    Ok(crypto::signal_scalar(&json!([
         "proxeny-wrap-batch-v2",
         d.as_str(),
         epoch.get().to_string(),
         batch_slot.to_string()
     ])))
-    .into();
-    Ok(sha256_be_to_decimal(&digest))
 }
 
-/// Canonical Semaphore `message` decimal scalar (`< 2^256`) binding a wrap batch's records digest.
+/// Canonical `member_gate` `message` scalar binding a wrap batch's records digest.
 #[must_use]
-pub fn wrap_batch_message_decimal(
+pub fn wrap_batch_message_scalar(
     d: &DeploymentId,
     epoch: Epoch,
     records_digest: &Sha256Digest,
-) -> String {
-    let digest: [u8; 32] = Sha256::digest(canonical(&json!([
+) -> Bn254Scalar {
+    crypto::signal_scalar(&json!([
         "proxeny-wrap-batch-msg-v2",
         d.as_str(),
         epoch.get().to_string(),
         records_digest.to_hex()
-    ])))
-    .into();
-    sha256_be_to_decimal(&digest)
+    ]))
 }
 
 /// A validated 1,216-byte X-Wing encapsulation key.
@@ -1604,7 +1591,7 @@ pub struct BanChunkBlob {
     #[serde(with = "decimal")]
     pub chunk_index: u32,
     pub entries: [BanEntry; 32],
-    pub proof: V2Groth16Proof,
+    pub proof: ProofBytes,
 }
 }
 
@@ -1642,7 +1629,7 @@ pub struct JoinProofRecord {
     pub r_root: Bn254Scalar,
     pub link_tag_l: Bn254Scalar,
     pub ban_list_digest: Sha256Digest,
-    pub proof: V2Groth16Proof,
+    pub proof: ProofBytes,
     pub ban_chunks: Vec<BanChunkBlob>,
 }
 }
@@ -1699,10 +1686,11 @@ impl JoinProofRecord {
     /// the same deployment, frozen ban list and link tag.
     ///
     /// # Errors
-    /// Rejects substituted statements and invalid pairings. The caller supplies
+    /// Rejects substituted statements and invalid proofs. The caller supplies
     /// pinned circuit keys and checks historical membership of the admission root.
     pub fn verify_proofs(
         &self,
+        proof_system: ProofSystem,
         epoch: Epoch,
         d: &DeploymentId,
         frozen_bans: &[BanEntry],
@@ -1710,15 +1698,22 @@ impl JoinProofRecord {
         chunk_key: &PreparedVerifyingKey<Bn254>,
     ) -> Result<(), Rejection> {
         let inputs = self.to_join_gate_inputs(epoch, d, frozen_bans)?;
-        if !groth16::verify_join_gate(join_key, &self.proof, &inputs) {
+        if !groth16::verify_join_gate(proof_system, join_key, &self.proof, &inputs) {
             return Err(Rejection::bad("Invalid join proof"));
         }
-        verify_chunk_proofs(&self.ban_chunks, inputs.d_hash, self.link_tag_l, chunk_key)
+        verify_chunk_proofs(
+            proof_system,
+            &self.ban_chunks,
+            inputs.d_hash,
+            self.link_tag_l,
+            chunk_key,
+        )
     }
 }
 
 // Called only after check_chunk_layout binds every entry and position to B_e.
 fn verify_chunk_proofs(
+    proof_system: ProofSystem,
     chunks: &[BanChunkBlob],
     d_hash: Bn254Scalar,
     link_tag_l: Bn254Scalar,
@@ -1731,7 +1726,7 @@ fn verify_chunk_proofs(
             packed_tag_nonce: chunk.entries.map(|b| b.tag_nonce),
             banned_tag: chunk.entries.map(|b| b.banned_tag),
         };
-        if !groth16::verify_ban_chunk_gate(key, &chunk.proof, &inputs) {
+        if !groth16::verify_ban_chunk_gate(proof_system, key, &chunk.proof, &inputs) {
             return Err(Rejection::bad("Invalid overflow ban proof"));
         }
     }
@@ -2150,7 +2145,7 @@ pub struct PersonaClaimProofBlob {
     pub claim_gate_inputs: ClaimGatePublicInputs,
     pub kem_pub_e: Option<XWingPublicKey>,
     pub wrap_owner_pk_e: Option<Ed25519PubKeyBytes>,
-    pub proof: V2Groth16Proof,
+    pub proof: ProofBytes,
     pub ban_chunks: Vec<BanChunkBlob>,
 }
 }
@@ -2274,6 +2269,7 @@ impl PersonaClaimProofBlob {
     /// supplies the pinned circuit keys.
     pub fn verify_claim(
         &self,
+        proof_system: ProofSystem,
         d: &DeploymentId,
         leaf: &StateLeaf,
         frozen_bans: &[BanEntry],
@@ -2296,10 +2292,11 @@ impl PersonaClaimProofBlob {
             return Err(Rejection::bad("Claim wrap target mismatch"));
         }
         verify_ed(persona_pk, &value, persona_sig)?;
-        if !groth16::verify_claim_gate(claim_key, &self.proof, inputs) {
+        if !groth16::verify_claim_gate(proof_system, claim_key, &self.proof, inputs) {
             return Err(Rejection::bad("Invalid persona claim proof"));
         }
         verify_chunk_proofs(
+            proof_system,
             &self.ban_chunks,
             inputs.d_hash,
             inputs.link_tag_l,
@@ -2707,7 +2704,7 @@ pub enum WrapBatchAuth {
         batch_slot: u8,
         merkle_root_e: Bn254Scalar,
         nullifier: Bn254Scalar,
-        semaphore_proof: Box<V2Groth16Proof>,
+        member_proof: ProofBytes,
     },
 }
 
@@ -2815,7 +2812,7 @@ impl WrapDeletePayload {
 }
 
 checked_wire! { "VoteRecord", [deny_unknown_fields],
-/// Canonical vote records retain the ciphertext and the Semaphore evidence for offline audit.
+/// Canonical vote records retain the ciphertext and the membership evidence for offline audit.
 #[derive(Clone, Debug)]
 pub struct VoteRecord {
     pub poll_id: Sha256Digest,
@@ -2824,7 +2821,7 @@ pub struct VoteRecord {
     pub nullifier: Bn254Scalar,
     #[serde(with = "base64_bytes")]
     pub encrypted_choice: Vec<u8>,
-    pub semaphore_proof: V2Groth16Proof,
+    pub member_proof: ProofBytes,
 }
 }
 
@@ -4226,14 +4223,16 @@ mod tests {
         let poll_id = hash(b"poll");
         let v: Value =
             serde_json::from_str(include_str!("../../../../interop/v2/vectors.json")).unwrap();
-        let proof = V2Groth16Proof::from_snarkjs_json(&v["gates"][0]["proof"]).unwrap();
+        let proof = gates::V2Groth16Proof::from_snarkjs_json(&v["gates"][0]["proof"])
+            .unwrap()
+            .to_proof_bytes();
         let vote = VoteRecord {
             poll_id,
             epoch,
             merkle_root_e_p: Bn254Scalar::from_fr(Fr::from(3)),
             nullifier: Bn254Scalar::from_fr(Fr::from(4)),
             encrypted_choice: vec![1],
-            semaphore_proof: proof,
+            member_proof: proof,
         };
         // This test isolates the seal verifier from the historical vote verifier.
         let verified = |e, votes: &[VoteRecord]| {
@@ -4528,7 +4527,11 @@ mod tests {
         let scalar = |field: &str| serde_json::from_value(v["keys"][field].clone()).unwrap();
         let bans: Vec<BanEntry> = serde_json::from_value(v["bans"][2]["entries"].clone()).unwrap();
         let (_, tail) = crypto::pack_ban_chunks(&bans);
-        let proof = |i: usize| V2Groth16Proof::from_snarkjs_json(&v["gates"][i]["proof"]).unwrap();
+        let proof = |i: usize| {
+            gates::V2Groth16Proof::from_snarkjs_json(&v["gates"][i]["proof"])
+                .unwrap()
+                .to_proof_bytes()
+        };
         let chunk = BanChunkBlob {
             chunk_index: 1,
             entries: tail[0],
@@ -4545,6 +4548,7 @@ mod tests {
         let inputs = record.to_join_gate_inputs(epoch, &d, &bans).unwrap();
         let vk = |name: &str| gates::parse_snarkjs_vkey(&v["vkeys"][name]).unwrap();
         assert!(gates::verify_join_gate(
+            ProofSystem::Bn254Groth16,
             &vk("join_gate"),
             &record.proof,
             &inputs
@@ -4553,6 +4557,7 @@ mod tests {
             .to_ban_chunk_inputs(&d, record.link_tag_l, 1, &tail[0])
             .unwrap();
         assert!(gates::verify_ban_chunk_gate(
+            ProofSystem::Bn254Groth16,
             &vk("ban_chunk_gate"),
             &chunk.proof,
             &tail_inputs
@@ -4707,7 +4712,9 @@ mod tests {
         let claim = PersonaClaimProofBlob {
             kem_pub_e: Some(kem_pub_e),
             wrap_owner_pk_e: Some(wrap_owner_pk_e),
-            proof: V2Groth16Proof::from_snarkjs_json(&v["gates"][1]["proof"]).unwrap(),
+            proof: gates::V2Groth16Proof::from_snarkjs_json(&v["gates"][1]["proof"])
+                .unwrap()
+                .to_proof_bytes(),
             ban_chunks: vec![chunk],
             claim_gate_inputs: ClaimGatePublicInputs {
                 d_hash: signals[0],
@@ -4759,15 +4766,10 @@ mod tests {
         let d = "test".parse().unwrap();
         let epoch = Epoch::new(2).unwrap();
         let kem_field = Bn254Scalar::from_decimal("71").unwrap();
-        assert_eq!(sha256_be_to_decimal(&[0; 32]), "0");
-        assert_eq!(
-            sha256_be_to_decimal(&[0xff; 32]),
-            "115792089237316195423570985008687907853269984665640564039457584007913129639935"
-        );
-        let scope_dec = wrap_batch_scope_decimal(&d, epoch, 15).unwrap();
-        assert!(crate::groth16::signal_hash(&scope_dec).is_some());
+        let scope_scalar = wrap_batch_scope_scalar(&d, epoch, 15).unwrap();
+        assert!(!scope_scalar.is_zero());
         reject(
-            wrap_batch_scope_decimal(&d, epoch, 16),
+            wrap_batch_scope_scalar(&d, epoch, 16),
             "Wrap batch slot out of range",
         );
         let commit = epoch_key_commit_e(&d, epoch, &[7; 32]);
@@ -4888,7 +4890,9 @@ mod tests {
         let epoch = Epoch::new(2).unwrap();
         let vectors: Value =
             serde_json::from_str(include_str!("../../../../interop/v2/vectors.json")).unwrap();
-        let proof = V2Groth16Proof::from_snarkjs_json(&vectors["gates"][0]["proof"]).unwrap();
+        let proof = gates::V2Groth16Proof::from_snarkjs_json(&vectors["gates"][0]["proof"])
+            .unwrap()
+            .to_proof_bytes();
         let root = Bn254Scalar::from_decimal("3").unwrap();
         let record = WrapRecord {
             epoch,
@@ -4906,7 +4910,7 @@ mod tests {
                 batch_slot: 15,
                 merkle_root_e: root,
                 nullifier: Bn254Scalar::from_decimal("8").unwrap(),
-                semaphore_proof: Box::new(proof),
+                member_proof: proof,
             },
         };
         for index in 1..MAX_WRAPS_PER_OPEN {

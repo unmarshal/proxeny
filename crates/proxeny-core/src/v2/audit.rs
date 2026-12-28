@@ -8,7 +8,7 @@ use super::{
     },
     state::{
         ApplyError, AuditAlarm, StoredClaim, V2ProtocolState, V2VerifyingKeys, pk_hash,
-        verify_semaphore_proof,
+        verify_member_proof,
     },
     state_log::{StateLeaf, TypeHead, state_leaf_hash, step_type_heads, verify_adjacent_step},
     tlog::{self, CheckpointBody, SignedNote, WitnessKey},
@@ -710,6 +710,7 @@ fn authenticate_wrap_batch(
     batch: &WrapBatchBlob,
     actor: WrapUploader<'_>,
     seen_wrap_nullifiers: &BTreeSet<(Epoch, Bn254Scalar)>,
+    vkeys: &V2VerifyingKeys<'_>,
 ) -> Result<AuthenticatedUpload, Rejection> {
     let epoch = state.available_epoch(batch.epoch)?;
     let note = match &actor {
@@ -773,7 +774,7 @@ fn authenticate_wrap_batch(
                 batch_slot,
                 merkle_root_e,
                 nullifier,
-                semaphore_proof,
+                member_proof,
             },
         ) => {
             if seen_wrap_nullifiers.contains(&(batch.epoch, *nullifier)) {
@@ -783,15 +784,17 @@ fn authenticate_wrap_batch(
                 return Err(Rejection::bad("Wrap outside target epoch seal window"));
             }
             let scope =
-                payloads::wrap_batch_scope_decimal(&state.deployment_id, batch.epoch, *batch_slot)?;
+                payloads::wrap_batch_scope_scalar(&state.deployment_id, batch.epoch, *batch_slot)?;
             let message =
-                payloads::wrap_batch_message_decimal(&state.deployment_id, batch.epoch, &digest);
-            verify_semaphore_proof(
+                payloads::wrap_batch_message_scalar(&state.deployment_id, batch.epoch, &digest);
+            verify_member_proof(
+                state.proof_system(),
+                vkeys.member_gate,
                 *merkle_root_e,
                 *nullifier,
-                &message,
-                &scope,
-                semaphore_proof,
+                message,
+                scope,
+                member_proof,
             )?;
             AuthenticatedUpload::Member(*nullifier)
         }
@@ -817,7 +820,7 @@ pub fn evaluate_wrap_batch(
 ) -> Result<Vec<WrapSlotOutcome>, Rejection> {
     let batch = WrapBatchBlob::from_canonical_bytes(raw_batch)?;
     state.check_proof_keys(vkeys)?;
-    let upload = authenticate_wrap_batch(state, &batch, actor, seen_wrap_nullifiers)?;
+    let upload = authenticate_wrap_batch(state, &batch, actor, seen_wrap_nullifiers, vkeys)?;
     for r in &batch.records {
         let claim = recipient(state, r.epoch, r.claim_seq, r.kem_pub_field)?;
         if state.is_suspended_persona(&claim.persona_pk) {

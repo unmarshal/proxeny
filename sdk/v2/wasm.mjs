@@ -14,8 +14,12 @@ export const MAX_ENROLLMENT_SEAL_BLOB_BYTES =
   MAX_ENROLLMENT_SEAL_RECORDS * (STANDARD_BODY_CAP_BYTES + 1) + 1;
 export const MAX_POLL_SEAL_VOTES = 1 << 16;
 export const MAX_VOTE_ENCRYPTED_CHOICE_BYTES = 256;
+// Matches `max_vote_record_json_bytes(ProofSystem::Bn254Groth16)` in `proxeny-core::v2::payloads`:
+// 104 B keys/framing + 20 B epoch + 2×78 B field decimals + 64 B poll_id hex
+// + padded base64 of 256-byte BN254 Groth16 proof (344 B) + padded base64 of 256-byte choice (344 B).
+const BN254_GROTH16_PROOF_BASE64_BYTES = Math.ceil(256 / 3) * 4;
 export const MAX_VOTE_RECORD_JSON_BYTES =
-  104 + 20 + 78 + 78 + 64 + 512 + Math.ceil(MAX_VOTE_ENCRYPTED_CHOICE_BYTES / 3) * 4;
+  104 + 20 + 78 + 78 + 64 + BN254_GROTH16_PROOF_BASE64_BYTES + Math.ceil(MAX_VOTE_ENCRYPTED_CHOICE_BYTES / 3) * 4;
 export const MAX_POLL_SEAL_BLOB_BYTES =
   MAX_POLL_SEAL_VOTES * (MAX_VOTE_RECORD_JSON_BYTES + 1) + 1;
 export const MAX_COMPANION_BLOB_BYTES = Math.max(
@@ -311,7 +315,12 @@ export function getOrPrepareVkeysHandle(vkeysObj) {
     'ban_chunk_gate vkey',
     WASM_BYTE_CAPS.vkey,
   );
-  const cacheKey = `${joinStr}\n${claimStr}\n${banStr}`;
+  const memberStr = assertWasmString(
+    typeof vkeysObj.member_gate === 'string' ? vkeysObj.member_gate : JSON.stringify(vkeysObj.member_gate),
+    'member_gate vkey',
+    WASM_BYTE_CAPS.vkey,
+  );
+  const cacheKey = `${joinStr}\n${claimStr}\n${banStr}\n${memberStr}`;
   const cached = vkeyCache.get(cacheKey);
   if (cached) {
     if (cached.gen === generation && cached.handle.__wbg_ptr !== 0) {
@@ -320,7 +329,7 @@ export function getOrPrepareVkeysHandle(vkeysObj) {
     vkeyCache.delete(cacheKey);
   }
   return withWasm(bindings => {
-    const handle = new bindings.WasmVerifyingKeys(joinStr, claimStr, banStr);
+    const handle = new bindings.WasmVerifyingKeys(joinStr, claimStr, banStr, memberStr);
     if (vkeyCache.size >= MAX_VKEY_CACHE_ENTRIES) {
       const oldestKey = vkeyCache.keys().next().value;
       const evicted = vkeyCache.get(oldestKey);

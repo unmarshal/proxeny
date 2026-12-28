@@ -80,7 +80,7 @@ fn files(dir: &Dir, signer: &SigningKey) -> (PathBuf, PathBuf) {
     fs::write(&genesis, V2GenesisDoc::from(&config()).to_string()).unwrap();
     fs::write(&seed, hex::encode(signer.to_bytes())).unwrap();
     fs::set_permissions(&seed, fs::Permissions::from_mode(0o600)).unwrap();
-    for circuit in ["join_gate", "claim_gate", "ban_chunk_gate"] {
+    for circuit in ["join_gate", "claim_gate", "ban_chunk_gate", "member_gate"] {
         fs::write(
             dir.0.join(format!("{circuit}_vkey.json")),
             VECTORS["vkeys"][circuit].to_string(),

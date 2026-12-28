@@ -1,13 +1,11 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
-import { bytesToNumberBE, numberToBytesBE } from '@noble/curves/utils.js';
-import { keccak_256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, concatBytes } from '@noble/hashes/utils.js';
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
-import { Group } from '@semaphore-protocol/group';
+import { LeanIMT } from '@zk-kit/lean-imt';
 import { poseidon2 } from 'poseidon-lite';
 import * as c from './crypto.mjs';
 import { PowScope, PROOF_BUCKET_SECS, WRAP_BUCKET_SECS, solvePow } from './pow.mjs';
-import { proveClaimGate, proveJoinGate, proveSemaphoreMember } from './prover.mjs';
+import { proveClaimGate, proveJoinGate, proveMemberGate } from './prover.mjs';
 import { V2ClientState } from './state.mjs';
 import { StateOwnership, syncStateLog } from './sync.mjs';
 import { decodeBase64, encodeBase64, parseSignedNote, verifyWitnessedCheckpoint } from './tlog.mjs';
@@ -19,7 +17,6 @@ const random = size => crypto.getRandomValues(new Uint8Array(size));
 const sign = (seed, value) => bytesToHex(ed25519.sign(c.canonical(value), bytes(seed, 32)));
 const indexed = (admin, value) => ({ signer_index: String(unsigned(admin.index, 65535n)), signature: signHybridValue(admin, value, random(32)) });
 const quorum = (admins, value) => ({ signatures: admins.map(admin => indexed(admin, value)) });
-const signal = value => String(BigInt('0x' + c.hashValue(value)));
 
 export async function bootstrapAndSync({ transport, genesis, anchor, pin, verifyingKeys, bootstrapSth, ...options }) {
   const bundle = await transport.bootstrap();
@@ -333,7 +330,7 @@ export async function openEpoch({ transport, state, epoch, admins, opensAtSecs, 
   mode = 'normal', boardKey = random(32), previousBoardKey }) {
   const d = state.deploymentId;
   const heads = state.typeHeads;
-  const base = new Group(state.admissionRoster(epoch)).root;
+  const base = new LeanIMT((a, b) => poseidon2([a, b]), state.admissionRoster(epoch).map(BigInt)).root ?? 0n;
   const adminWraps = [];
   for (const [i, m] of state.adminSet.members.entries()) {
     const aad = c.adminKeyWrapAad(d, epoch, i, m.admin_kem_pub);
@@ -416,11 +413,11 @@ export async function uploadMemberWrapBatch(options) {
     throw new Error('Member batch must contain one to three wraps');
   }
   const records = await wrapRecords(options, 'member');
-  const proof = await proveSemaphoreMember({ ...proofContext(options),
-    scope: c.wrapBatchScopeDecimal(state.deploymentId, epoch, batchSlot),
-    message: c.wrapBatchMessageDecimal(state.deploymentId, epoch, wireHex(c.hashValue(records))) });
+  const proof = await proveMemberGate({ ...proofContext(options),
+    scope: c.wrapBatchScopeScalar(state.deploymentId, epoch, batchSlot),
+    message: c.wrapBatchMessageScalar(state.deploymentId, epoch, wireHex(c.hashValue(records))) });
   const auth = { mode: 'Member', batch_slot: String(batchSlot), merkle_root_e: proof.merkleTreeRoot,
-    nullifier: proof.nullifier, semaphore_proof: proof.proof };
+    nullifier: proof.nullifier, member_proof: proof.proof };
   return transport.uploadWraps(epoch, { epoch: String(epoch), records, auth }, await routeCredential(options, PowScope.BlobUpload));
 }
 
@@ -559,16 +556,15 @@ export async function postContent(kind, options) {
   const tag = contentTags.get(kind);
   if (!tag) throw new Error('Unknown content kind');
   const d = state.deploymentId;
-  const scope = signal(['proxeny-content-scope-v2', d, String(epoch), tag, objectId]);
-  // The author signs the same nullifier that Semaphore exposes as a public signal.
-  const scopeField = bytesToNumberBE(keccak_256(numberToBytesBE(BigInt(scope), 32))) >> 8n;
+  const scope = c.signalScalar(['proxeny-content-scope-v2', d, String(epoch), tag, objectId]);
+  // The author signs the same nullifier that member_gate exposes as a public signal.
   const scalar = c.deriveEpochSecretScalar(c.deploymentHash(d), c.deriveRootSecretS(entropy, d), epoch);
-  const nullifier = String(poseidon2([scopeField, scalar]));
+  const nullifier = String(c.deriveMemberNullifier(scope, scalar));
   const root = state.epochRecord(epoch).sealRoots.at(-1);
   if (root === undefined) throw new Error('Missing enrollment seal');
   const statement = ['proxeny-content-v2', d, String(epoch), tag, objectId, targetHash, c.digest(ciphertext),
     String(claimSeq), String(root), nullifier];
-  const proof = await proveSemaphoreMember({ ...proofContext(options), message: signal(statement), scope });
+  const proof = await proveMemberGate({ ...proofContext(options), message: c.signalScalar(statement), scope });
   if (proof.nullifier !== nullifier || proof.merkleTreeRoot !== String(root)) throw new Error('Unexpected content proof signals');
   await transport.postContent(kind, { epoch: String(epoch), object_id: objectId, target_hash: targetHash, ciphertext: bytesToHex(ciphertext),
     claim_seq: String(claimSeq), persona_sig: sign(personaSeed, statement), merkle_root: String(root), nullifier, proof: proof.proof },
@@ -620,9 +616,8 @@ export async function postAnonymousContent(kind, options) {
     ? Number(unsigned(options.anonSlot, BigInt(MAX_ANON_CONTENT_SLOTS - 1)))
     : pickRandomAnonContentSlot(usedSlots);
   const slotStr = String(slot);
-  const scope = signal(['proxeny-anon-content-slot-v2', d, String(epoch), tag, slotStr]);
-  const scopeField = bytesToNumberBE(keccak_256(numberToBytesBE(BigInt(scope), 32))) >> 8n;
-  const nullifier = String(poseidon2([scopeField, scalar]));
+  const scope = c.signalScalar(['proxeny-anon-content-slot-v2', d, String(epoch), tag, slotStr]);
+  const nullifier = String(c.deriveMemberNullifier(scope, scalar));
   const statement = [
     'proxeny-anon-content-v2',
     d,
@@ -635,7 +630,7 @@ export async function postAnonymousContent(kind, options) {
     String(root),
     nullifier,
   ];
-  const proof = await proveSemaphoreMember({ ...proofContext(options), message: signal(statement), scope });
+  const proof = await proveMemberGate({ ...proofContext(options), message: c.signalScalar(statement), scope });
   if (proof.nullifier !== nullifier || proof.merkleTreeRoot !== String(root)) {
     throw new Error('Unexpected content proof signals');
   }
@@ -675,9 +670,9 @@ export async function postAnonymousContent(kind, options) {
 export async function votePoll(options) {
   const { state, transport, epoch, pollId, encryptedChoice } = options;
   const [message, scope] = c.pollVoteStatement(state.deploymentId, epoch, wireHex(pollId, 32), encryptedChoice);
-  const proof = await proveSemaphoreMember({ ...proofContext(options), message, scope });
+  const proof = await proveMemberGate({ ...proofContext(options), message, scope });
   return transport.votePoll({ epoch: String(epoch), poll_id: pollId, encrypted_choice: encodeBase64(encryptedChoice),
-    merkle_root_e_p: proof.merkleTreeRoot, nullifier: proof.nullifier, semaphore_proof: proof.proof }, await routeCredential(options, PowScope.BlobUpload));
+    merkle_root_e_p: proof.merkleTreeRoot, nullifier: proof.nullifier, member_proof: proof.proof }, await routeCredential(options, PowScope.BlobUpload));
 }
 
 export async function readContentPage(options) {
@@ -737,10 +732,9 @@ export async function depositIntro(options) {
   const d = state.deploymentId;
   const epStr = String(epoch);
   const pkgHash = c.digest(ciphertext);
-  const scope = signal(['proxeny-intro-scope-v2', d, epStr, hid, role, pkgHash]);
-  const scopeField = bytesToNumberBE(keccak_256(numberToBytesBE(BigInt(scope), 32))) >> 8n;
+  const scope = c.signalScalar(['proxeny-intro-scope-v2', d, epStr, hid, role, pkgHash]);
   const scalar = c.deriveEpochSecretScalar(c.deploymentHash(d), c.deriveRootSecretS(entropy, d), epoch);
-  const nullifier = String(poseidon2([scopeField, scalar]));
+  const nullifier = String(c.deriveMemberNullifier(scope, scalar));
   const root = state.epochRecord(epoch).sealRoots.at(-1);
   if (root === undefined) throw new Error('Missing enrollment seal');
   const statement = [
@@ -756,7 +750,7 @@ export async function depositIntro(options) {
     String(root),
     nullifier,
   ];
-  const proof = await proveSemaphoreMember({ ...proofContext(options), message: signal(statement), scope });
+  const proof = await proveMemberGate({ ...proofContext(options), message: c.signalScalar(statement), scope });
   if (proof.nullifier !== nullifier || proof.merkleTreeRoot !== String(root)) {
     throw new Error('Unexpected intro deposit proof signals');
   }

@@ -6,6 +6,7 @@ pub(super) fn config() -> GenesisConfig {
     GenesisConfig {
         deployment_id: "slice-test".parse().unwrap(),
         origin: "test-log".into(),
+        proof_system: ProofSystem::Bn254Groth16,
         coord_checkpoint_pk: pk(2),
         admin_set: AdminSetConfig::new(
             vec![AdminMember {

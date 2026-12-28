@@ -111,7 +111,7 @@ export function m2Preimages(k, heads, blobs, adminSet) {
     banCert: v.banCertPreimage(d, e, claimSeq, k.tag, hexToBytes(v.digest(k.personaPk)), 3),
     recoveryPropose: v.recoveryProposeSigPreimage(d, 11, nonce, hexToBytes(v.hashValue(adminSet)), 1800000000),
     adminWrapBatch: v.adminWrapBatchSigPreimage(d, e, 12, nonce, recordsDigest),
-    wrapBatchScope: v.wrapBatchScopeDecimal(d, e, 15), wrapBatchMessage: v.wrapBatchMessageDecimal(d, e, recordsDigest),
+    wrapBatchScope: String(v.wrapBatchScopeScalar(d, e, 15)), wrapBatchMessage: String(v.wrapBatchMessageScalar(d, e, recordsDigest)),
     keyWrapAad: v.keyWrapAad(d, e, claimSeq, k.kemPubField),
     adminKeyWrapAad: v.adminKeyWrapAad(d, e, 0, k.adminKemPub),
     wrapDelete: v.wrapDeleteSigPreimage(d, e, claimSeq, k.kemPubField, hexToBytes(blobs.wrapRecord.digest)),

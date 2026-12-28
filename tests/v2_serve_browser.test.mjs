@@ -89,7 +89,7 @@ async function main() {
     const pwaUrl = startedPwa.url;
 
     mkdirSync(vkeysDir, { recursive: true });
-    for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate']) {
+    for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate']) {
       writeFileSync(join(vkeysDir, `${name}_vkey.json`), JSON.stringify(sdk.DEFAULT_V2_VERIFYING_KEYS[name]));
     }
 

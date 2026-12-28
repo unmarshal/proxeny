@@ -139,7 +139,7 @@ export async function submitAbuseReport({
     reporterSeed: anonymous ? null : ctx.identity.personaSeed0,
   });
   if (anonymous) {
-    // Anonymous abuse reports authenticate strictly via Semaphore membership (zero claim_seq on the wire).
+    // Anonymous abuse reports authenticate strictly via member_gate membership (zero claim_seq on the wire).
     // Persist the chosen slot AFTER proof generation succeeds and BEFORE transmitting over the wire.
     const slotBucket = `${String(ep)}:responses`;
     const usedSlots = ctx.vaultRecord?.anonUsedSlots?.[slotBucket] ?? [];

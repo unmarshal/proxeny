@@ -15,7 +15,7 @@ import * as sdk from '../sdk/v2/index.mjs';
 
 const random = n => crypto.getRandomValues(new Uint8Array(n));
 const vectors = JSON.parse(await readFile(new URL('../interop/v2/vectors.json', import.meta.url), 'utf8'));
-const expectedDigests = ['join_gate', 'claim_gate', 'ban_chunk_gate'].map(name => vectors.vkeyDigests[name]);
+const expectedDigests = ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate'].map(name => vectors.vkeyDigests[name]);
 
 const deploymentId = 'sdk-bootstrap-test';
 const origin = 'sdk-bootstrap-log';
@@ -29,6 +29,7 @@ const admin = { index: 0, ed25519: random(32), mldsa65: pq.secretKey };
 const offlineGenesis = {
   deployment_id: deploymentId,
   origin,
+  proof_system: sdk.ProofSystem.Bn254Groth16,
   coord_checkpoint_pk: bytesToHex(ed25519.getPublicKey(operatorSeed)),
   admin_set: {
     members: [{
@@ -258,7 +259,7 @@ async function exercise(baseUrl, verifyingKeys) {
   await assert.rejects(
     () => sdk.bootstrapAndSync({
       transport,
-      genesis: { ...offlineGenesis, verifying_key_digests: Array(3).fill('ff'.repeat(32)) },
+      genesis: { ...offlineGenesis, verifying_key_digests: Array(4).fill('ff'.repeat(32)) },
       verifyingKeys,
       anchor,
     }),
@@ -462,7 +463,7 @@ try {
   await rm(vkeysDir, { recursive: true, force: true });
   const { mkdir } = await import('node:fs/promises');
   await mkdir(vkeysDir, { recursive: true });
-  for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate']) {
+  for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate']) {
     await writeFile(join(vkeysDir, `${name}_vkey.json`), JSON.stringify(vectors.vkeys[name]));
   }
   const genesisFile = join(dir, 'genesis.json');

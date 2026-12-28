@@ -162,6 +162,7 @@ test('undecryptable squatted wrap can be deleted with the recipient owner signat
 });
 test('member upload validates batch size before proof and omits the checkpoint header', async () => {
   await assert.rejects(v.uploadMemberWrapBatch({ claimSeqs: [1, 2, 3, 4] }), { message: 'Member batch must contain one to three wraps' });
+  if (process.env.PROXENY_SKIP_LOCAL_CIRCUITS === '1') return;
   let uploads = 0;
   const transport = v.createDirectTransport({ baseUrl: 'http://test.invalid', deploymentId: d, fetchImpl(url, init) {
     assert.equal(new URL(url).pathname, '/v2/epochs/42/wraps');

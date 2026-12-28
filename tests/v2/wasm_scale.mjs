@@ -2,10 +2,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { bytesToHex as hex, concatBytes } from '@noble/hashes/utils.js';
-import { Group } from '@semaphore-protocol/group';
 import * as v from '../../sdk/v2/index.mjs';
 import * as w from '../../sdk/v2/wasm.mjs';
-import { activate, admin, anchor, coord, d, e, entry, fill, genesis, keys, open, sign, vectors } from './fixtures.mjs';
+import { activate, admin, anchor, coord, d, e, entry, fill, genesis, keys, leanImtRoot, open, sign, vectors } from './fixtures.mjs';
 
 const proofs = JSON.parse(
   await readFile(
@@ -105,7 +104,7 @@ function buildScaleLogFixture(totalLeaves = 5120, extraPolls = 0) {
   // Leaf 0: OpenEpoch with long deadline so synced state remains fresh at nowSecs = 100.
   {
     const epoch = e;
-    const base = new Group([]).root;
+    const base = leanImtRoot([]);
     const heads = builder.typeHeads;
     const auditNote = [heads.map(h => [String(h.count), String(h.lastSeq), hex(h.chainHash)]), String(base), '1000000', 'normal'];
     const payload = {
@@ -495,7 +494,7 @@ test('large EnrollmentSeal syncStateLog: multi-join, split-seal, and >MAX_ENROLL
     push(activate(cur));
     for (const batch of sealBatches) {
       const members = [...cur.epochRecord(e).enrollmentMembers, ...batch.map(r => BigInt(r.commitment_c))];
-      const merkleRootE = new Group([...new Set(members)]).root;
+      const merkleRootE = leanImtRoot([...new Set(members)]);
       const item = entry(cur, 'EnrollmentSeal', { epoch: e, batchCount: batch.length, merkleRootE }, { batchDigest: batch });
       item.leaf.coordSig = sign(
         coord,
@@ -675,7 +674,7 @@ test('max-size PollSeal syncStateLog: real votes, 65,536-vote (~74 MiB) boundary
     push(open(cur));
     push(activate(cur));
     const members = realJoins.map(r => BigInt(r.commitment_c));
-    const merkleRootE = new Group([...new Set(members)]).root;
+    const merkleRootE = leanImtRoot([...new Set(members)]);
     const sealItem = entry(cur, 'EnrollmentSeal', { epoch: e, batchCount: realJoins.length, merkleRootE }, { batchDigest: realJoins });
     sealItem.leaf.coordSig = sign(
       coord,
@@ -754,8 +753,8 @@ test('max-size PollSeal syncStateLog: real votes, 65,536-vote (~74 MiB) boundary
     try {
       const sample = realVotes[0];
       const maxChoiceB64 = v.encodeBase64(fill(v.MAX_VOTE_ENCRYPTED_CHOICE_BYTES, 0xab));
-      const prefix = `{"encrypted_choice":"${maxChoiceB64}","epoch":"${sample.epoch}","merkle_root_e_p":"${sample.merkle_root_e_p}","nullifier":"`;
-      const suffix = `","poll_id":"${sample.poll_id}","semaphore_proof":"${sample.semaphore_proof}"}`;
+      const prefix = `{"encrypted_choice":"${maxChoiceB64}","epoch":"${sample.epoch}","member_proof":"${sample.member_proof}","merkle_root_e_p":"${sample.merkle_root_e_p}","nullifier":"`;
+      const suffix = `","poll_id":"${sample.poll_id}"}`;
       const parts = new Array(v.MAX_POLL_SEAL_VOTES);
       for (let i = 0; i < v.MAX_POLL_SEAL_VOTES; i++) {
         // Strictly ascending 76-digit decimal nullifiers so big-endian 32-byte order is strictly ascending.
@@ -764,8 +763,8 @@ test('max-size PollSeal syncStateLog: real votes, 65,536-vote (~74 MiB) boundary
       const maxPollJson = `[${parts.join(',')}]`;
       const maxPollBytes = new TextEncoder().encode(maxPollJson);
       assert.ok(
-        maxPollBytes.byteLength > 64 * 1024 * 1024,
-        `Expected >64 MiB max-size PollSeal blob, got ${maxPollBytes.byteLength}`,
+        maxPollBytes.byteLength > 60 * 1024 * 1024,
+        `Expected >60 MiB max-size PollSeal blob, got ${maxPollBytes.byteLength}`,
       );
       assert.ok(
         maxPollBytes.byteLength <= v.MAX_POLL_SEAL_BLOB_BYTES,

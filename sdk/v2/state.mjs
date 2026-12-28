@@ -193,6 +193,7 @@ export class V2ClientState {
   get relayUrl() { return this.#wasm.summary().relay_url; }
   get gatewayDigest() { return this.#wasm.summary().gateway_digest; }
   get recoveryRootPk() { return structuredClone(this.#wasm.summary().recovery_root_pk); }
+  get proofSystem() { return this.#wasm.summary().proof_system; }
   get verifyingKeyDigests() { return structuredClone(this.#wasm.summary().verifying_key_digests); }
   get treeSize() { return BigInt(this.#wasm.summary().tree_size); }
   get rootHash() { return hexToBytes(this.#wasm.summary().root_hash); }

@@ -9,7 +9,7 @@ impl V2GenesisDoc {
         let config = doc.config()?;
         let mut public = Self::from(&config);
         if let Some(pins) = doc.0.get("verifying_key_digests") {
-            let pins: [Sha256Digest; 3] = serde_json::from_value(pins.clone())?;
+            let pins: [Sha256Digest; 4] = serde_json::from_value(pins.clone())?;
             public.0["verifying_key_digests"] = json!(pins);
         }
         if public.0 != doc.0 {
@@ -38,6 +38,7 @@ impl V2GenesisDoc {
             initial_epoch: serde_json::from_value(v["initial_epoch"].clone())?,
             directory: serde_json::from_value(v["directory"].clone())?,
             bans: serde_json::from_value(v["bans"].clone())?,
+            proof_system: serde_json::from_value(v["proof_system"].clone())?,
             verifying_key_digests: match v.get("verifying_key_digests") {
                 None | Some(Value::Null) => None,
                 Some(pins) => Some(serde_json::from_value(pins.clone())?),
@@ -71,7 +72,8 @@ impl From<&GenesisConfig> for V2GenesisDoc {
         let mut doc = json!({
             "deployment_id":g.deployment_id,"origin":g.origin,"coord_checkpoint_pk":g.coord_checkpoint_pk,
             "admin_set":g.admin_set,"policy":g.policy,"witnesses":g.witnesses,"transport_mode":g.transport_mode,
-            "recovery_root_pk":g.recovery_root_pk,"initial_epoch":g.initial_epoch,"directory":g.directory,"bans":g.bans
+            "recovery_root_pk":g.recovery_root_pk,"initial_epoch":g.initial_epoch,"directory":g.directory,"bans":g.bans,
+            "proof_system":g.proof_system
         });
         if let Some(pins) = g.verifying_key_digests {
             doc["verifying_key_digests"] = json!(pins);

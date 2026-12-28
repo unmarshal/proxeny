@@ -5,7 +5,6 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex as hex } from '@noble/hashes/utils.js';
-import { Group } from '@semaphore-protocol/group';
 import * as v from '../../sdk/v2/index.mjs';
 import * as w from '../../sdk/v2/wasm.mjs';
 import {
@@ -20,6 +19,7 @@ import {
   genesis,
   governance,
   inputs,
+  leanImtRoot,
   open,
   sign,
   vectors,
@@ -62,7 +62,7 @@ function extraJoin({ c, r, l, proof, chunk }) {
 
 function seal(state, join) {
   const members = [...state.epochRecord(e).enrollmentMembers, BigInt(join.commitment_c)];
-  const merkleRootE = new Group([...new Set(members)]).root;
+  const merkleRootE = leanImtRoot([...new Set(members)]);
   const item = entry(state, 'EnrollmentSeal', { epoch: e, batchCount: 1, merkleRootE }, { batchDigest: [join] });
   item.leaf.coordSig = sign(
     coord,
@@ -422,7 +422,7 @@ test('WASM facade enforces strict typeof and byte-cap guards without hanging', (
     const offlineState = v.V2ClientState.fromGenesis(noDigestGenesis, vectors.vkeys);
     assert.deepEqual(
       offlineState.verifyingKeyDigests,
-      ['join_gate', 'claim_gate', 'ban_chunk_gate'].map(k => vectors.vkeyDigests[k]),
+      ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate'].map(k => vectors.vkeyDigests[k]),
     );
 
     // Conflicting verifyingKeys must neither hit wrong vkeyCache entry nor bypass bind_replay_verifying_keys
@@ -430,6 +430,9 @@ test('WASM facade enforces strict typeof and byte-cap guards without hanging', (
     const altVkeys = structuredClone(vectors.vkeys);
     altVkeys.join_gate.vk_alpha_1 = structuredClone(altVkeys.join_gate.IC[0]);
     assert.notEqual(w.getOrPrepareVkeysHandle(vectors.vkeys), w.getOrPrepareVkeysHandle(altVkeys));
+    const altMemberVkeys = structuredClone(vectors.vkeys);
+    altMemberVkeys.member_gate.vk_alpha_1 = structuredClone(altMemberVkeys.member_gate.IC[0]);
+    assert.notEqual(w.getOrPrepareVkeysHandle(vectors.vkeys), w.getOrPrepareVkeysHandle(altMemberVkeys));
     const item = open(offlineState);
     const itemRaw = v.encodeStateLeaf(item.leaf);
     assert.throws(

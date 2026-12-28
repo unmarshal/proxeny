@@ -23,7 +23,7 @@ use proxeny_core::{
         tlog::{CheckpointBody, SignedNote, VerifiedCheckpoint, WitnessKey},
         types::{
             AdmitKind, AuthSeq, AuthorityGovKind, BanEntry, Bn254Scalar, Ed25519PubKeyBytes,
-            Ed25519SigBytes, Epoch, LogSeq, ModerationKind, PersonaSlot, Sha256Digest,
+            Ed25519SigBytes, Epoch, LogSeq, ModerationKind, PersonaSlot, ProofSystem, Sha256Digest,
         },
     },
 };
@@ -503,8 +503,9 @@ struct GenesisDto {
     initial_epoch: Option<Epoch>,
     directory: Vec<Bn254Scalar>,
     bans: Vec<BanEntry>,
+    proof_system: ProofSystem,
     #[serde(default)]
-    verifying_key_digests: Option<[Sha256Digest; 3]>,
+    verifying_key_digests: Option<[Sha256Digest; 4]>,
 }
 
 pub fn parse_genesis_json(json: &str) -> Result<GenesisConfig, BridgeError> {
@@ -514,7 +515,13 @@ pub fn parse_genesis_json(json: &str) -> Result<GenesisConfig, BridgeError> {
             "Expected genesis JSON object",
         )));
     };
-    for required in ["recovery_root_pk", "initial_epoch", "directory", "bans"] {
+    for required in [
+        "recovery_root_pk",
+        "initial_epoch",
+        "directory",
+        "bans",
+        "proof_system",
+    ] {
         if !obj.contains_key(required) {
             return Err(BridgeError::bad(format!(
                 "Missing required genesis field: {required}"
@@ -539,6 +546,7 @@ pub fn parse_genesis_json(json: &str) -> Result<GenesisConfig, BridgeError> {
         initial_epoch: dto.initial_epoch,
         directory: dto.directory,
         bans: dto.bans,
+        proof_system: dto.proof_system,
         verifying_key_digests: dto.verifying_key_digests,
     })
 }
@@ -547,13 +555,16 @@ pub fn parse_vkeys_json(
     join_json: &str,
     claim_json: &str,
     ban_chunk_json: &str,
+    member_json: &str,
 ) -> Result<PreparedV2VerifyingKeys, BridgeError> {
     let join: Value = deserialize_bounded_json(join_json, MAX_VKEY_JSON_BYTES, "join_gate vkey")?;
     let claim: Value =
         deserialize_bounded_json(claim_json, MAX_VKEY_JSON_BYTES, "claim_gate vkey")?;
     let ban_chunk: Value =
         deserialize_bounded_json(ban_chunk_json, MAX_VKEY_JSON_BYTES, "ban_chunk_gate vkey")?;
-    PreparedV2VerifyingKeys::from_snarkjs_values(&join, &claim, &ban_chunk)
+    let member: Value =
+        deserialize_bounded_json(member_json, MAX_VKEY_JSON_BYTES, "member_gate vkey")?;
+    PreparedV2VerifyingKeys::from_snarkjs_values(&join, &claim, &ban_chunk, &member)
         .map_err(BridgeError::from)
 }
 
@@ -1614,7 +1625,8 @@ struct StateSummaryDto {
     policy: Policy,
     transport_mode: TransportMode,
     recovery_root_pk: Option<proxeny_core::v2::payloads::HybridPubKey>,
-    verifying_key_digests: Option<[String; 3]>,
+    proof_system: ProofSystem,
+    verifying_key_digests: Option<[String; 4]>,
     tree_size: String,
     root_hash: String,
     type_heads: Vec<TypeHeadDto>,
@@ -1771,6 +1783,7 @@ pub fn state_summary_to_json(state: &V2ProtocolState) -> Result<String, BridgeEr
         policy: state.policy().clone(),
         transport_mode: state.transport_mode(),
         recovery_root_pk: state.recovery_root_pk().cloned(),
+        proof_system: state.proof_system(),
         verifying_key_digests: state
             .verifying_key_digests()
             .map(|digests| digests.map(|d| d.to_hex())),

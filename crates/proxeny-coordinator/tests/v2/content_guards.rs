@@ -687,6 +687,90 @@ fn intro_deposit_rejects_unclaimed_peer_key() {
 }
 
 #[test]
+fn intro_deposit_verifies_member_gate_proof_and_rejects_tampered_proof() {
+    use proxeny_core::v2::intro::{
+        IntroDepositBinding, IntroRole, hash_intro_ciphertext, intro_deposit_signing_value,
+    };
+    static TIME: AtomicU64 = AtomicU64::new(120);
+    let dir = Dir::new();
+    let g = fixture();
+    let app = dir.create(&g, || Ok(TIME.load(Ordering::SeqCst)));
+    let claim_seq = enroll_primary(&app, &dir, &g, &TIME);
+    let mut comp_blob = VECTORS["blobDigests"]["personaClaimProof"]["value"].clone();
+    let other = &PROOFS["competitor"];
+    for (idx, field) in [
+        "tag_nonce",
+        "persona_tag",
+        "nullifier",
+        "link_tag_l",
+        "persona_pk_field",
+    ]
+    .iter()
+    .enumerate()
+    {
+        comp_blob["claim_gate_inputs"][*field] = other["inputs"][idx].clone();
+    }
+    comp_blob["proof"] = other["proof"].clone();
+    comp_blob["ban_chunks"][0]["proof"] = other["chunk"].clone();
+    let _peer_seq = claim_as(&app, &g.deployment_id, &comp_blob, 13);
+
+    let intro = &PROOFS["intro_deposit"];
+    let hid: Sha256Digest = from_value(intro["hid"].clone()).unwrap();
+    let role: IntroRole = from_value(intro["role"].clone()).unwrap();
+    let req_pk: Ed25519PubKeyBytes = from_value(intro["req_pk"].clone()).unwrap();
+    let resp_pk: Ed25519PubKeyBytes = from_value(intro["resp_pk"].clone()).unwrap();
+    let ct = hex::decode(intro["ciphertext"].as_str().unwrap()).unwrap();
+    let nullifier: Bn254Scalar = from_value(intro["nullifier"].clone()).unwrap();
+    let binding = IntroDepositBinding {
+        deployment_id: &g.deployment_id,
+        epoch: epoch(),
+        hid,
+        role,
+        keys: [req_pk, resp_pk],
+        package_hash: hash_intro_ciphertext(&ct).unwrap(),
+        claim_seq,
+        merkle_root: root("commitmentRoot"),
+        nullifier,
+    };
+    let persona_sig = sign_value(&key(0x33), &intro_deposit_signing_value(&binding));
+    let base_body = json!({
+        "hid": hid,
+        "role": role.label(),
+        "req_pk": req_pk,
+        "resp_pk": resp_pk,
+        "claim_seq": claim_seq,
+        "merkle_root": root("commitmentRoot"),
+        "nullifier": nullifier,
+        "proof": intro["proof"],
+        "ciphertext": intro["ciphertext"],
+        "persona_sig": persona_sig,
+    });
+    let deposit_path = format!("epochs/{}/intros/deposit", epoch().get());
+
+    // Tampered member_gate proof (wrong proof bytes from content post) MUST fail closed.
+    let mut bad_proof = base_body.clone();
+    bad_proof["proof"] = PROOFS["content"]["post"]["proof"].clone();
+    assert_eq!(
+        app.post(&deposit_path, &bad_proof, &[TOKEN], 400)["error"],
+        "Invalid membership proof"
+    );
+
+    // Tampered persona signature MUST fail closed before proof verification.
+    let mut bad_sig = base_body.clone();
+    bad_sig["persona_sig"] = json!(sign_value(&key(13), &intro_deposit_signing_value(&binding)));
+    assert_eq!(
+        app.post(&deposit_path, &bad_sig, &[TOKEN], 400)["error"],
+        "Invalid introduction signature"
+    );
+
+    // Valid member_gate proof + Ed25519 signature MUST succeed.
+    let res = app.post(&deposit_path, &base_body, &[TOKEN], 200);
+    assert_eq!(res["hid"], json!(hid));
+    assert_eq!(res["exists"], true);
+    assert_eq!(res["committed"], false);
+}
+
+#[test]
 fn intro_ack_and_cancel_succeed_while_frozen() {
     use proxeny_core::v2::intro::{
         INTRO_KEY_WRAP_BYTES, IntroAction, IntroRole, MIN_INTRO_CIPHERTEXT_BYTES, derive_intro_hid,
@@ -858,13 +942,13 @@ fn anonymous_content_endpoint_enforces_kind_target_privacy_and_proof_guards() {
         "Wrong content epoch",
     );
 
-    // Domain-separated Semaphore proof guard: a valid attributed-path proof for the EXACT SAME
+    // Domain-separated membership proof guard: a valid attributed-path proof for the EXACT SAME
     // ciphertext MUST fail closed on `/anonymous` with the exact Groth16 verification error.
     let exact_ct = hex::encode([7u8; 32]);
     reject(
         "content/board/anonymous",
         &base_anon(Value::Null, &exact_ct, "0"),
-        "Invalid Semaphore membership proof",
+        "Invalid membership proof",
     );
 }
 

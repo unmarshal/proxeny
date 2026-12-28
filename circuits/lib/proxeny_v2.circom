@@ -1,7 +1,6 @@
 pragma circom 2.1.5;
 
 include "poseidon.circom";
-include "babyjub.circom";
 include "bitify.circom";
 include "comparators.circom";
 include "@zk-kit/circuits/circom/binary-merkle-root.circom";
@@ -12,6 +11,8 @@ function TAG_TERM_SK() { return 2; }
 function TAG_BAN_TAG() { return 3; }
 function TAG_LINK_TAG() { return 4; }
 function TAG_CLAIM_NULLIFIER() { return 5; }
+function TAG_EPOCH_COMM() { return 6; }
+function TAG_NULLIFIER() { return 7; }
 
 /// Enforces `in != 0` in 1 R1CS constraint.
 template ForceNonZero() {
@@ -43,8 +44,8 @@ template DeriveDirectoryId() {
     directory_id <== h.out;
 }
 
-/// Derives the epoch-scoped BabyJubjub scalar `sk_e` (250 bits < BabyJubjub subOrder)
-/// and Semaphore v4 identity commitment `C_e = Poseidon(2)(BabyPbk(sk_e))`.
+/// Derives the epoch-scoped secret scalar `sk_e = Poseidon(4)(TAG_TERM_SK, D_hash, s, e)`
+/// and hash-only epoch commitment `C_e = Poseidon(2)(TAG_EPOCH_COMM, sk_e)`.
 template DeriveEpochCommitment() {
     signal input D_hash;
     signal input s;
@@ -57,24 +58,11 @@ template DeriveEpochCommitment() {
     hSk.inputs[1] <== D_hash;
     hSk.inputs[2] <== s;
     hSk.inputs[3] <== e;
-
-    // Canonical 254-bit decomposition prevents alias wrap-around mod p.
-    component bits = Num2Bits_strict();
-    bits.in <== hSk.out;
-
-    // Truncate to 250 bits so `sk_e < 2^250 < BabyJubjub.subOrder` unconditionally.
-    component b2n = Bits2Num(250);
-    for (var i = 0; i < 250; i++) {
-        b2n.in[i] <== bits.out[i];
-    }
-    sk_e <== b2n.out;
-
-    component pbk = BabyPbk();
-    pbk.in <== sk_e;
+    sk_e <== hSk.out;
 
     component hComm = Poseidon(2);
-    hComm.inputs[0] <== pbk.Ax;
-    hComm.inputs[1] <== pbk.Ay;
+    hComm.inputs[0] <== TAG_EPOCH_COMM();
+    hComm.inputs[1] <== sk_e;
     C_e <== hComm.out;
 }
 

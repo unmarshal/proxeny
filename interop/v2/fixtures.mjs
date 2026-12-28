@@ -1,7 +1,10 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
-import { Group } from '@semaphore-protocol/group';
+import { LeanIMT } from '@zk-kit/lean-imt';
+import { poseidon2 } from 'poseidon-lite';
 import * as v from '../../sdk/v2/index.mjs';
+
+const leanImt = members => new LeanIMT((a, b) => poseidon2([a, b]), members.map(BigInt));
 
 // Only public test material lives here. Bytes on the JSON boundary are hex
 // unless the protocol specifies base64. Field elements and u64s use decimal.
@@ -51,7 +54,7 @@ export function hierarchy(i) {
   const adminKem = v.deriveAdminKemKeypair(entropy, d);
   const rootS = v.deriveRootSecretS(entropy, d);
   const dHash = v.deploymentHash(d);
-  const { secretScalar, commitment } = v.semaphoreScalarAdapter(dHash, rootS, e);
+  const [secretScalar, commitment] = v.deriveEpochCommitment(dHash, rootS, e);
   const directoryId = v.deriveDirectoryId(dHash, rootS);
   const directoryMembers = buildTreeMembers(
     dHash,
@@ -67,8 +70,8 @@ export function hierarchy(i) {
     i.otherSecrets,
     (dh, sec, ep) => v.deriveEpochCommitment(dh, sec, ep)[1],
   );
-  const directoryGroup = new Group(directoryMembers);
-  const commitmentGroup = new Group(commitmentMembers);
+  const directoryGroup = leanImt(directoryMembers);
+  const commitmentGroup = leanImt(commitmentMembers);
   const personaPk = ed25519.getPublicKey(hexToBytes(i.personaSeed));
   const kemPub = v.encodeBase64(epochKem.publicKey);
   const adminKemPub = v.encodeBase64(adminKem.publicKey);
@@ -81,7 +84,6 @@ export function hierarchy(i) {
     directoryTargetIndex: 3,
     directoryRoot: directoryGroup.root,
     secretScalar,
-    babyPbk: v.babyPbk(secretScalar),
     commitment,
     commitmentMembers,
     commitmentTargetIndex: 3,
@@ -135,8 +137,8 @@ export function gateInputs(i, k, bans) {
     packed_tag_nonce: chunk.map(p => p[0]),
     banned_tag: chunk.map(p => p[1]),
   });
-  const rProof = padMerkleProof(new Group(k.directoryMembers).generateMerkleProof(k.directoryTargetIndex));
-  const cProof = padMerkleProof(new Group(k.commitmentMembers).generateMerkleProof(k.commitmentTargetIndex));
+  const rProof = padMerkleProof(leanImt(k.directoryMembers).generateProof(k.directoryTargetIndex));
+  const cProof = padMerkleProof(leanImt(k.commitmentMembers).generateProof(k.commitmentTargetIndex));
   const primaryBans = packed(head);
   const join = {
     D_hash: k.dHash,
@@ -193,9 +195,22 @@ export function gateInputs(i, k, bans) {
 }
 
 export function compactProof({ pi_a: a, pi_b: b, pi_c: c }) {
-  return [a[0], a[1], ...b[0], ...b[1], c[0], c[1]]
+  const hex = [a[0], a[1], ...b[0], ...b[1], c[0], c[1]]
     .map(n => BigInt(n).toString(16).padStart(64, '0'))
     .join('');
+  return v.encodeBase64(hexToBytes(hex));
+}
+
+export function unpackCompactProof(encoded) {
+  const hex = bytesToHex(v.decodeBase64(encoded));
+  const [ax, ay, bx, bx1, by, by1, cx, cy] = hex.match(/.{64}/gu).map(n => BigInt('0x' + n).toString());
+  return {
+    protocol: 'groth16',
+    curve: 'bn128',
+    pi_a: [ax, ay, '1'],
+    pi_b: [[bx, bx1], [by, by1], ['1', '0']],
+    pi_c: [cx, cy, '1'],
+  };
 }
 
 export function preimages(i, k) {
@@ -243,7 +258,7 @@ export function leafBodies(i, k, p, claimProof) {
       nullifier: k.nullifiers[0],
       linkTagL: k.claim0L,
       merkleRootE: k.commitmentRoot,
-      claimProofDigest: hexToBytes(v.digest(hexToBytes(claimProof))),
+      claimProofDigest: hexToBytes(v.digest(v.decodeBase64(claimProof))),
       personaSig: p.claim.sig,
     },
     { personaPk: k.personaPk, claimSeq: 4n, claimEpoch: e, ciphertextDigest: fill(0xa5), personaSig: p.name.sig },

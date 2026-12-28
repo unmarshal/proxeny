@@ -1,6 +1,6 @@
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::AeadInPlace};
 use ark_bn254::Fr;
-use ark_ff::{AdditiveGroup, BigInt, PrimeField};
+use ark_ff::{AdditiveGroup, PrimeField};
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use ed25519_dalek::{Signature, VerifyingKey};
 use hkdf::Hkdf;
@@ -26,6 +26,8 @@ pub const TAG_TERM_SK: u64 = 2;
 pub const TAG_BAN_TAG: u64 = 3;
 pub const TAG_LINK_TAG: u64 = 4;
 pub const TAG_CLAIM_NULLIFIER: u64 = 5;
+pub const TAG_EPOCH_COMM: u64 = 6;
+pub const TAG_NULLIFIER: u64 = 7;
 
 #[must_use]
 pub fn is_valid_v2_ed25519_point(bytes: [u8; 32]) -> bool {
@@ -363,26 +365,28 @@ pub fn derive_directory_id(d_hash: Fr, s: Fr) -> Fr {
     poseidon_hash3(Fr::from(TAG_DIR_ID), d_hash, s)
 }
 
+/// Maps an arbitrary canonical JSON statement into a field scalar via SHA-256 mod r.
 #[must_use]
-pub fn derive_epoch_secret_scalar(d_hash: Fr, s: Fr, e: Epoch) -> Fr {
-    let mut limbs = poseidon_hash4(Fr::from(TAG_TERM_SK), d_hash, s, Fr::from(e.get()))
-        .into_bigint()
-        .0;
-    // Circom keeps bits 0 through 249 of the canonical field integer.
-    limbs[3] &= (1_u64 << 58) - 1;
-    Fr::from_bigint(BigInt(limbs)).expect("250 bits fit in BN254 Fr")
+pub fn signal_scalar(value: &Value) -> Bn254Scalar {
+    Bn254Scalar::from_fr(Fr::from_be_bytes_mod_order(&Sha256::digest(canonical(
+        value,
+    ))))
 }
 
 #[must_use]
-pub fn baby_pbk(sk: Fr) -> (Fr, Fr) {
-    babyjubjub::multiply_base8(sk)
+pub fn derive_epoch_secret_scalar(d_hash: Fr, s: Fr, e: Epoch) -> Fr {
+    poseidon_hash4(Fr::from(TAG_TERM_SK), d_hash, s, Fr::from(e.get()))
 }
 
 #[must_use]
 pub fn derive_epoch_commitment(d_hash: Fr, s: Fr, e: Epoch) -> (Fr, Fr) {
     let sk_e = derive_epoch_secret_scalar(d_hash, s, e);
-    let (x, y) = baby_pbk(sk_e);
-    (sk_e, poseidon_hash2(x, y))
+    (sk_e, poseidon_hash2(Fr::from(TAG_EPOCH_COMM), sk_e))
+}
+
+#[must_use]
+pub fn derive_member_nullifier(scope: Fr, sk_e: Fr) -> Fr {
+    poseidon_hash3(Fr::from(TAG_NULLIFIER), scope, sk_e)
 }
 
 #[must_use]
@@ -684,248 +688,25 @@ pub fn pack_ban_chunks(entries: &[BanEntry]) -> ([BanEntry; 16], Vec<[BanEntry; 
     (primary, overflow)
 }
 
-mod babyjubjub {
-    use std::hint::black_box;
-
-    use ark_bn254::Fr;
-    use ark_ff::{BigInt, MontFp, PrimeField};
-
-    // Arkworks' field reductions and inversion may branch on operands. Keep this
-    // fixed-base multiplication on a fixed schedule from scalar to affine point.
-    #[derive(Clone, Copy)]
-    struct Field([u64; 4]);
-
-    impl Field {
-        const ONE: Self = Self(Fr::R.0);
-        const ZERO: Self = Self([0; 4]);
-        const A: Self = Self::from_fr(MontFp!("168700"));
-        const D: Self = Self::from_fr(MontFp!("168696"));
-
-        const fn from_fr(value: Fr) -> Self {
-            Self(value.0.0)
-        }
-
-        const fn to_fr(self) -> Fr {
-            Fr::new_unchecked(BigInt(self.0))
-        }
-
-        fn select(self, other: Self, bit: u64) -> Self {
-            let mask = black_box(0_u64.wrapping_sub(bit));
-            Self(std::array::from_fn(|i| {
-                (self.0[i] & !mask) | (other.0[i] & mask)
-            }))
-        }
-
-        fn reduce(self) -> Self {
-            let (difference, borrow) = self.subtract_limbs(Self(Fr::MODULUS.0));
-            difference.select(self, borrow)
-        }
-
-        fn add_limbs(self, other: Self) -> Self {
-            let mut carry = 0;
-            Self(std::array::from_fn(|i| {
-                let (low, high) =
-                    split_word(u128::from(self.0[i]) + u128::from(other.0[i]) + u128::from(carry));
-                carry = high;
-                low
-            }))
-        }
-
-        fn add(self, other: Self) -> Self {
-            // The sum of two reduced BN254 scalars fits in four limbs.
-            self.add_limbs(other).reduce()
-        }
-
-        fn subtract_limbs(self, other: Self) -> (Self, u64) {
-            let mut borrow = 0;
-            let difference = std::array::from_fn(|i| {
-                let (limb, b1) = self.0[i].overflowing_sub(other.0[i]);
-                let (limb, b2) = limb.overflowing_sub(borrow);
-                borrow = u64::from(b1 | b2);
-                limb
-            });
-            (Self(difference), borrow)
-        }
-
-        fn sub(self, other: Self) -> Self {
-            let (difference, borrow) = self.subtract_limbs(other);
-            let correction = Self::ZERO.select(Self(Fr::MODULUS.0), borrow);
-            // The limb subtraction already wrapped by 2^256 when it borrowed.
-            difference.add_limbs(correction)
-        }
-
-        fn mul(self, other: Self) -> Self {
-            let mut wide = [0_u64; 8];
-            for (i, limb) in self.0.into_iter().enumerate() {
-                let mut carry = 0;
-                for (word, rhs) in wide[i..i + 4].iter_mut().zip(other.0) {
-                    (*word, carry) = multiply_add(*word, limb, rhs, carry);
-                }
-                wide[i + 4] = carry;
-            }
-
-            // Cancel one low limb per round with Fr's Montgomery factor.
-            // The result before the final subtraction is below 2 * MODULUS.
-            for i in 0..4 {
-                let factor = wide[i].wrapping_mul(Fr::INV);
-                let mut carry = 0;
-                for (word, modulus) in wide[i..i + 4].iter_mut().zip(Fr::MODULUS.0) {
-                    (*word, carry) = multiply_add(*word, factor, modulus, carry);
-                }
-                for word in &mut wide[i + 4..] {
-                    (*word, carry) = split_word(u128::from(*word) + u128::from(carry));
-                }
-            }
-
-            Self(wide[4..].try_into().expect("four high limbs")).reduce()
-        }
-
-        fn square(self) -> Self {
-            self.mul(self)
-        }
-
-        fn invert(self) -> Self {
-            let mut exponent = Fr::MODULUS.0;
-            // The low limb of the public modulus is greater than two.
-            exponent[0] -= 2;
-            let mut inverse = Self::ONE;
-            for word in exponent.into_iter().rev() {
-                for bit in (0..64).rev() {
-                    inverse = inverse.square();
-                    if (word >> bit) & 1 == 1 {
-                        inverse = inverse.mul(self);
-                    }
-                }
-            }
-            inverse
-        }
-    }
-
-    fn split_word(wide: u128) -> (u64, u64) {
-        let bytes = wide.to_le_bytes();
-        let (low, high) = bytes.split_at(8);
-        (
-            u64::from_le_bytes(low.try_into().expect("low limb")),
-            u64::from_le_bytes(high.try_into().expect("high limb")),
-        )
-    }
-
-    fn multiply_add(acc: u64, lhs: u64, rhs: u64, carry: u64) -> (u64, u64) {
-        split_word(u128::from(acc) + u128::from(lhs) * u128::from(rhs) + u128::from(carry))
-    }
-
-    #[derive(Clone, Copy)]
-    struct Point {
-        x: Field,
-        y: Field,
-        z: Field,
-    }
-
-    impl Point {
-        const IDENTITY: Self = Self {
-            x: Field::ZERO,
-            y: Field::ONE,
-            z: Field::ONE,
-        };
-        const BASE8: Self = Self {
-            x: Field::from_fr(MontFp!(
-                "5299619240641551281634865583518297030282874472190772894086521144482721001553"
-            )),
-            y: Field::from_fr(MontFp!(
-                "16950150798460657717958625567821834550301663161624707787222815936182638968203"
-            )),
-            z: Field::ONE,
-        };
-
-        fn add(self, other: Self) -> Self {
-            // Complete projective twisted-Edwards addition (add-2008-bbjlp).
-            // BabyJubjub's a is a square and d is a nonsquare in Fr.
-            let z_product = self.z.mul(other.z);
-            let z_squared = z_product.square();
-            let xx = self.x.mul(other.x);
-            let yy = self.y.mul(other.y);
-            let dxy = Field::D.mul(xx).mul(yy);
-            let minus = z_squared.sub(dxy);
-            let plus = z_squared.add(dxy);
-            let cross = self.x.add(self.y).mul(other.x.add(other.y)).sub(xx).sub(yy);
-            Self {
-                x: z_product.mul(minus).mul(cross),
-                y: z_product.mul(plus).mul(yy.sub(Field::A.mul(xx))),
-                z: minus.mul(plus),
-            }
-        }
-
-        fn select(self, other: Self, bit: u64) -> Self {
-            Self {
-                x: self.x.select(other.x, bit),
-                y: self.y.select(other.y, bit),
-                z: self.z.select(other.z, bit),
-            }
-        }
-    }
-
-    pub(super) fn multiply_base8(scalar: Fr) -> (Fr, Fr) {
-        // A Montgomery multiply by the raw integer one yields canonical bits.
-        let limbs = Field::from_fr(scalar).mul(Field([1, 0, 0, 0])).0;
-        let mut point = Point::IDENTITY;
-        for word in limbs.into_iter().rev() {
-            for bit in (0..64).rev() {
-                let doubled = point.add(point);
-                let incremented = doubled.add(Point::BASE8);
-                point = doubled.select(incremented, (word >> bit) & 1);
-            }
-        }
-        let z_inverse = point.z.invert();
-        (
-            point.x.mul(z_inverse).to_fr(),
-            point.y.mul(z_inverse).to_fr(),
-        )
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn montgomery_arithmetic_matches_arkworks() {
-        use ark_ff::{AdditiveGroup, Field as _};
-        use sha2::{Digest as _, Sha512};
-
-        let values = [Fr::ZERO, Fr::ONE, -Fr::ONE, Fr::from(u64::MAX)]
-            .into_iter()
-            .chain((0_u8..32).map(|i| Fr::from_be_bytes_mod_order(&Sha512::digest([i]))))
-            .collect::<Vec<_>>();
-        for &a in &values {
-            let lhs = Field::from_fr(a);
-            if let Some(inverse) = a.inverse() {
-                assert_eq!(lhs.invert().to_fr(), inverse);
-            }
-            for &b in &values {
-                let rhs = Field::from_fr(b);
-                assert_eq!(lhs.add(rhs).to_fr(), a + b);
-                assert_eq!(lhs.sub(rhs).to_fr(), a - b);
-                assert_eq!(lhs.mul(rhs).to_fr(), a * b);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use ark_bn254::Fr;
-    use ark_ff::{AdditiveGroup, Field};
+    use ark_ff::AdditiveGroup;
     use curve25519_dalek::{constants::EIGHT_TORSION, edwards::EdwardsPoint, scalar::Scalar};
     use ed25519_dalek::{Signer as _, SigningKey};
     use serde_json::json;
     use sha2::{Digest, Sha512};
 
     use super::{
-        WrapTarget, admission_cert_preimage, baby_pbk, ban_list_digest, deployment_hash,
+        WrapTarget, admission_cert_preimage, ban_list_digest, deployment_hash,
         derive_admin_kem_seed, derive_backchain_wrap_key, derive_claim_nullifier,
         derive_directory_id, derive_epoch_commitment, derive_epoch_kem_seed, derive_hkdf,
-        derive_link_tag, derive_persona_log_key, derive_persona_tag, derive_read_token,
-        derive_root_secret_s, derive_wrap_owner_seed, enrollment_seal_sig_preimage,
-        epoch_activate_sig_preimage, gateway_config_sig_preimage, is_valid_v2_ed25519_point,
-        kem_pub_field, mod_accept_sig_preimage, open_prev_key_wrap, pack_ban_chunks,
-        persona_claim_sig_preimage, persona_name_sig_preimage, persona_pk_field,
-        poll_seal_sig_preimage, qr_sas_6digit, read_token_hash, seal_prev_key_wrap,
+        derive_link_tag, derive_member_nullifier, derive_persona_log_key, derive_persona_tag,
+        derive_read_token, derive_root_secret_s, derive_wrap_owner_seed,
+        enrollment_seal_sig_preimage, epoch_activate_sig_preimage, gateway_config_sig_preimage,
+        is_valid_v2_ed25519_point, kem_pub_field, mod_accept_sig_preimage, open_prev_key_wrap,
+        pack_ban_chunks, persona_claim_sig_preimage, persona_name_sig_preimage, persona_pk_field,
+        poll_seal_sig_preimage, qr_sas_6digit, read_token_hash, seal_prev_key_wrap, signal_scalar,
         verify_ed25519_strict_bytes, verify_ed25519_strict_value,
     };
     use crate::{
@@ -1168,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn field_derivations_match_circom_poseidon_and_babyjubjub() {
+    fn field_derivations_match_circom_poseidon_hash_only() {
         let d: DeploymentId = "test-v2".parse().unwrap();
         let e = Epoch::new(42).unwrap();
         let d_hash = deployment_hash(&d);
@@ -1184,24 +965,20 @@ mod tests {
         let (sk, commitment) = derive_epoch_commitment(d_hash, s, e);
         assert_eq!(
             sk,
-            decimal("1676187249455005704815394569097080730463734285293106863897376011318546918157")
+            super::poseidon_hash4(Fr::from(super::TAG_TERM_SK), d_hash, s, Fr::from(e.get()))
         );
         assert_eq!(
             commitment,
-            decimal(
-                "15239784712994903631761035260108824907474484189258106698889927183736023489182"
-            )
+            super::poseidon_hash2(Fr::from(super::TAG_EPOCH_COMM), sk)
         );
+        let scope = signal_scalar(&json!(["proxeny-poll-v2", "test-v2", "42"])).to_fr();
         assert_eq!(
-            baby_pbk(sk),
-            (
-                decimal(
-                    "9341190183879215565037297030248246501704827371209854152337047190121190279328"
-                ),
-                decimal(
-                    "21240729916799007338737650236299461280263077449915822460396693965572710442764"
-                )
-            )
+            derive_member_nullifier(scope, sk),
+            super::poseidon_hash3(Fr::from(super::TAG_NULLIFIER), scope, sk)
+        );
+        assert_ne!(
+            derive_member_nullifier(scope, sk),
+            derive_member_nullifier(scope + Fr::from(1_u64), sk)
         );
         assert_eq!(
             derive_persona_tag(d_hash, s, Fr::from(12)),
@@ -1221,40 +998,6 @@ mod tests {
                 "14672998611427858422963252769549661847341525835544201952849212358506043119379"
             )
         );
-    }
-
-    #[test]
-    fn babyjubjub_scalar_boundaries_and_curve_equation() {
-        assert_eq!(baby_pbk(Fr::ZERO), (Fr::ZERO, Fr::ONE));
-        assert_eq!(
-            baby_pbk(Fr::ONE),
-            (
-                decimal(
-                    "5299619240641551281634865583518297030282874472190772894086521144482721001553"
-                ),
-                decimal(
-                    "16950150798460657717958625567821834550301663161624707787222815936182638968203"
-                )
-            )
-        );
-        assert_eq!(
-            baby_pbk(-Fr::ONE),
-            (
-                decimal(
-                    "7362884839257358439600513521542733175957879507662749762288223082977809546081"
-                ),
-                decimal(
-                    "21621157049467811072299892668055256679022315121389262535170094419266195341807"
-                )
-            )
-        );
-        for value in [2, 3, 255, 65536, u64::MAX] {
-            let (x, y) = baby_pbk(Fr::from(value));
-            assert_eq!(
-                Fr::from(168700) * x.square() + y.square(),
-                Fr::ONE + Fr::from(168696) * x.square() * y.square()
-            );
-        }
     }
 
     #[test]

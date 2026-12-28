@@ -9,7 +9,7 @@ pub struct ContentSubmission<'a> {
     pub persona_sig: Ed25519SigBytes,
     pub merkle_root: Bn254Scalar,
     pub nullifier: Bn254Scalar,
-    pub proof: &'a V2Groth16Proof,
+    pub proof: &'a ProofBytes,
 }
 
 impl ContentSubmission<'_> {
@@ -32,10 +32,10 @@ impl ContentSubmission<'_> {
         &self,
         id: &DeploymentId,
         kind: ContentKind,
-    ) -> Result<(String, String)> {
+    ) -> Result<(Bn254Scalar, Bn254Scalar)> {
         Ok((
-            signal(&self.signing_value(id, kind)?),
-            signal(&json!([
+            signal_scalar(&self.signing_value(id, kind)?),
+            signal_scalar(&json!([
                 "proxeny-content-scope-v2",
                 id,
                 self.epoch,
@@ -76,7 +76,7 @@ pub struct AnonymousContentSubmission<'a> {
     pub anon_slot: u16,
     pub merkle_root: Bn254Scalar,
     pub nullifier: Bn254Scalar,
-    pub proof: &'a V2Groth16Proof,
+    pub proof: &'a ProofBytes,
 }
 
 impl AnonymousContentSubmission<'_> {
@@ -99,10 +99,10 @@ impl AnonymousContentSubmission<'_> {
         &self,
         id: &DeploymentId,
         kind: ContentKind,
-    ) -> Result<(String, String)> {
+    ) -> Result<(Bn254Scalar, Bn254Scalar)> {
         Ok((
-            signal(&self.signing_value(id, kind)?),
-            signal(&json!([
+            signal_scalar(&self.signing_value(id, kind)?),
+            signal_scalar(&json!([
                 "proxeny-anon-content-slot-v2",
                 id,
                 self.epoch,

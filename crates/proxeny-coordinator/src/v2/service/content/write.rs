@@ -49,7 +49,10 @@ impl V2Node {
     ) -> Result<()> {
         gate::cap(
             RouteBodyClass::Standard,
-            s.ciphertext.len().saturating_add(256 + 32 * 4 + 16),
+            s.ciphertext
+                .len()
+                .saturating_add(s.proof.len())
+                .saturating_add(32 * 4 + 16),
         )?;
         self.reserve_content(s.epoch, s.ciphertext, credential)?
             .store_anonymous(kind, s)
@@ -63,7 +66,10 @@ impl V2Node {
     ) -> Result<()> {
         gate::cap(
             RouteBodyClass::Standard,
-            s.ciphertext.len().saturating_add(256 + 64 + 32 * 4 + 16),
+            s.ciphertext
+                .len()
+                .saturating_add(s.proof.len())
+                .saturating_add(64 + 32 * 4 + 16),
         )?;
         self.reserve_content(s.epoch, s.ciphertext, credential)?
             .store(kind, s)
@@ -76,7 +82,7 @@ impl V2Node {
     ) -> Result<ContentPermit<'_>> {
         let rt = self.lock();
         let epoch = rt.live_epoch()?;
-        ContentPermit::reserve(rt, epoch, body, credential)
+        ContentPermit::reserve(rt, Arc::clone(&self.keys), epoch, body, credential)
     }
 
     pub(super) fn reserve_content(
@@ -85,13 +91,14 @@ impl V2Node {
         body: &[u8],
         credential: CallerCredential<'_>,
     ) -> Result<ContentPermit<'_>> {
-        ContentPermit::reserve(self.lock(), epoch, body, credential)
+        ContentPermit::reserve(self.lock(), Arc::clone(&self.keys), epoch, body, credential)
     }
 }
 
 impl<'a> ContentPermit<'a> {
     fn reserve(
         mut rt: MutexGuard<'a, NodeRuntime>,
+        keys: Arc<PreparedV2VerifyingKeys>,
         epoch: Epoch,
         body: &[u8],
         credential: CallerCredential<'_>,
@@ -104,13 +111,14 @@ impl<'a> ContentPermit<'a> {
             credential,
         }
         .reserve_verification(&mut rt)?;
-        Ok(ContentPermit { rt, epoch })
+        Ok(ContentPermit { rt, keys, epoch })
     }
 }
 
 // Keep admission and the corresponding write in one tenant snapshot.
 pub(in crate::v2) struct ContentPermit<'a> {
     pub(super) rt: MutexGuard<'a, NodeRuntime>,
+    pub(super) keys: Arc<PreparedV2VerifyingKeys>,
     pub(super) epoch: Epoch,
 }
 
@@ -119,12 +127,18 @@ impl ContentPermit<'_> {
         if self.epoch != s.epoch {
             return Err(invalid("Wrong content epoch"));
         }
+        let keys = Arc::clone(&self.keys);
         self.rt.sql(WritePolicy::ActiveOnly, |db, state, now| {
             let time = quantize_timestamp_60s(now);
             let (_, scope) = s.proof_statement(state.deployment_id(), kind)?;
             db.execute(
                 "INSERT INTO v2_content_nullifiers VALUES(?,?,?,?)",
-                params![s.epoch.get(), scope, s.nullifier.to_decimal(), time],
+                params![
+                    s.epoch.get(),
+                    scope.to_decimal(),
+                    s.nullifier.to_decimal(),
+                    time
+                ],
             )?;
             if kind == ContentKind::BoardComment {
                 let parent = s
@@ -139,7 +153,7 @@ impl ContentPermit<'_> {
             if kind == ContentKind::Poll && state.sealed_poll(&s.object_id).is_some() {
                 return Err(invalid("Poll ID already sealed"));
             }
-            verify_content(state, kind, s)?;
+            verify_content(state, &keys.as_v2_keys(), kind, s)?;
             if kind == ContentKind::Poll {
                 return submission::insert_poll(db, state, s, time);
             }
@@ -190,13 +204,19 @@ impl ContentPermit<'_> {
         if self.epoch != s.epoch {
             return Err(invalid("Wrong content epoch"));
         }
+        let keys = Arc::clone(&self.keys);
         self.rt.sql(WritePolicy::ActiveOnly, |db, state, now| {
             let time = quantize_timestamp_60s(now);
-            verify_anonymous_content(state, kind, s)?;
+            verify_anonymous_content(state, &keys.as_v2_keys(), kind, s)?;
             let (_, scope) = s.proof_statement(state.deployment_id(), kind)?;
             db.execute(
                 "INSERT INTO v2_content_nullifiers VALUES(?,?,?,?)",
-                params![s.epoch.get(), scope, s.nullifier.to_decimal(), time],
+                params![
+                    s.epoch.get(),
+                    scope.to_decimal(),
+                    s.nullifier.to_decimal(),
+                    time
+                ],
             )?;
             db.execute(
                 &format!(

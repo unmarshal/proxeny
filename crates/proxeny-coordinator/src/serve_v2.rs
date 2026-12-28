@@ -134,6 +134,7 @@ impl ServeV2 {
             &load("join_gate")?,
             &load("claim_gate")?,
             &load("ban_chunk_gate")?,
+            &load("member_gate")?,
         )?))
     }
 

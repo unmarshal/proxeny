@@ -1027,7 +1027,7 @@ test('bootV2Session enforces pre-flight transport check, shared open lease, lock
     sessionId: 'race-tab-a',
   });
   const claimEntropy = v.wireHex(inputs.entropy);
-  const { commitment: tabACommitment } = v.semaphoreScalarAdapter(
+  const [, tabACommitment] = v.deriveEpochCommitment(
     v.deploymentHash(d),
     v.deriveRootSecretS(claimEntropy, d),
     e,
@@ -2085,6 +2085,7 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
     join_gate: vectors.vkeys.join_gate,
     claim_gate: vectors.vkeys.claim_gate,
     ban_chunk_gate: vectors.vkeys.ban_chunk_gate,
+    member_gate: vectors.vkeys.member_gate,
   });
 
   // 2. Origin protocol stickiness: fresh origin halts non-compromise on non-v2 config; sticky origin raises downgrade alarm.
@@ -2416,7 +2417,7 @@ test('origin protocol stickiness, cross-tab alarms, trap recovery, persisted tra
   const pS1 = apply(proofState0, pItem1);
   const pItem2 = activate(pS1);
   const pS2 = apply(pS1, pItem2);
-  const merkleRootE = new (await import('@semaphore-protocol/group')).Group([BigInt(sealJoin.commitment_c)]).root;
+  const merkleRootE = BigInt(sealJoin.commitment_c);
   const sealRawBlob = v.canonical([sealJoin]);
   const sealDigest = v.digest(sealRawBlob);
   const sealLeaf = {

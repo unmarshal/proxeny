@@ -316,14 +316,39 @@ test('parseV2CommunityConfig enforces every trust, schema, key, URL, and pinned-
 
   const gWithVk = {
     ...structuredClone(fixtureGenesis),
-    verifying_key_digests: ['aa'.repeat(32), 'bb'.repeat(32), 'cc'.repeat(32)],
+    verifying_key_digests: ['aa'.repeat(32), 'bb'.repeat(32), 'cc'.repeat(32), 'dd'.repeat(32)],
   };
   assert.throws(
     () => v.parseV2CommunityConfig(makeV2Config({
       genesis: gWithVk,
-      verifying_key_digests: ['aa'.repeat(32), 'bb'.repeat(32), 'dd'.repeat(32)],
+      verifying_key_digests: ['aa'.repeat(32), 'bb'.repeat(32), 'cc'.repeat(32), 'ee'.repeat(32)],
     })),
     /verifying_key_digests differs from genesis pin/,
+  );
+  for (const wrongLen of [
+    ['aa'.repeat(32), 'bb'.repeat(32), 'cc'.repeat(32)],
+    ['aa'.repeat(32), 'bb'.repeat(32), 'cc'.repeat(32), 'dd'.repeat(32), 'ee'.repeat(32)],
+  ]) {
+    assert.throws(
+      () => v.parseV2CommunityConfig(makeV2Config({
+        genesis: gWithVk,
+        verifying_key_digests: wrongLen,
+      })),
+      /Expected four verifying_key_digests/,
+    );
+  }
+
+  // Unknown or omitted proof_system must fail closed
+  const badProofSystemGenesis = { ...structuredClone(fixtureGenesis), proof_system: 'unknown-curve' };
+  assert.throws(
+    () => v.parseV2CommunityConfig(makeV2Config({ genesis: badProofSystemGenesis })),
+    /Unsupported proof_system/,
+  );
+  const missingProofSystemGenesis = structuredClone(fixtureGenesis);
+  delete missingProofSystemGenesis.proof_system;
+  assert.throws(
+    () => v.parseV2CommunityConfig(makeV2Config({ genesis: missingProofSystemGenesis })),
+    /Unsupported proof_system/,
   );
 
   // Artifact manifest lockdown: no path overrides and no non-default digest overrides

@@ -1,12 +1,87 @@
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
+use sha2::{Digest, Sha256};
 
 use super::crypto::{ban_sentinel, is_valid_v2_ed25519_point};
 use crate::{
     Rejection,
     crypto::{decimal_less_than, unhex},
-    groth16::SCALAR_FIELD as FIELD,
 };
+
+pub const SCALAR_FIELD: &str =
+    "21888242871839275222246405745257275088548364400416034343698204186575808495617";
+
+/// Hard wire-layer ceiling on opaque proof bytes before proof-system-specific decoding.
+pub const MAX_WIRE_PROOF_BYTES: usize = 512 * 1024;
+
+/// Active zero-knowledge proof system pinned in genesis.
+/// Match exhaustively so adding future backends (e.g. BLS12-381 Groth16 or Halo2-IPA)
+/// forces every verifier and framing bound to handle them explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProofSystem {
+    Bn254Groth16,
+}
+
+impl ProofSystem {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bn254Groth16 => "bn254-groth16",
+        }
+    }
+
+    #[must_use]
+    pub const fn max_proof_bytes(self) -> usize {
+        match self {
+            Self::Bn254Groth16 => 256,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_proof_base64_len(self) -> usize {
+        self.max_proof_bytes().div_ceil(3) * 4
+    }
+}
+
+/// Length-agnostic, non-empty proof payload carried on the wire.
+/// Decoded into concrete proof structures only inside the active `ProofSystem` verifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofBytes(Vec<u8>);
+
+impl ProofBytes {
+    /// # Errors
+    /// Rejects empty proof payloads and payloads exceeding `MAX_WIRE_PROOF_BYTES`.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Rejection> {
+        if bytes.is_empty() {
+            return Err(Rejection::bad("Empty proof bytes"));
+        }
+        if bytes.len() > MAX_WIRE_PROOF_BYTES {
+            return Err(Rejection::bad("Proof bytes exceed wire limit"));
+        }
+        Ok(Self(bytes))
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn digest(&self) -> Sha256Digest {
+        Sha256Digest::from_bytes(Sha256::digest(&self.0).into())
+    }
+}
 
 const BN254_R: [u8; 32] = [
     0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58, 0x5d,
@@ -174,7 +249,7 @@ impl Bn254Scalar {
     }
 
     pub fn from_decimal(value: &str) -> Result<Self, Rejection> {
-        if !decimal_less_than(value, FIELD) {
+        if !decimal_less_than(value, SCALAR_FIELD) {
             return Err(Rejection::bad("Invalid BN254 scalar"));
         }
         value
@@ -340,9 +415,34 @@ mod tests {
 
     use super::{
         AdmitKind, AuthSeq, AuthorityGovKind, BN254_R, BanEntry, Bn254Scalar, Ed25519PubKeyBytes,
-        Ed25519SigBytes, Epoch, LogSeq, ModerationKind, PersonaSlot, Sha256Digest, StateLeafClass,
+        Ed25519SigBytes, Epoch, LogSeq, MAX_WIRE_PROOF_BYTES, ModerationKind, PersonaSlot,
+        ProofBytes, ProofSystem, SCALAR_FIELD as FIELD, Sha256Digest, StateLeafClass,
     };
-    use crate::groth16::SCALAR_FIELD as FIELD;
+
+    #[test]
+    fn proof_system_and_proof_bytes_enforce_wire_bounds() {
+        assert_eq!(ProofSystem::Bn254Groth16.as_str(), "bn254-groth16");
+        assert_eq!(ProofSystem::Bn254Groth16.max_proof_bytes(), 256);
+        assert_eq!(ProofSystem::Bn254Groth16.max_proof_base64_len(), 344);
+        assert_eq!(
+            serde_json::from_str::<ProofSystem>(r#""bn254-groth16""#).unwrap(),
+            ProofSystem::Bn254Groth16
+        );
+        assert!(serde_json::from_str::<ProofSystem>(r#""unknown-system""#).is_err());
+
+        assert_eq!(
+            ProofBytes::from_bytes(Vec::new()),
+            Err(crate::Rejection::bad("Empty proof bytes"))
+        );
+        assert_eq!(
+            ProofBytes::from_bytes(vec![1; MAX_WIRE_PROOF_BYTES + 1]),
+            Err(crate::Rejection::bad("Proof bytes exceed wire limit"))
+        );
+        let ok = ProofBytes::from_bytes(vec![0xab; 4]).unwrap();
+        assert_eq!(ok.len(), 4);
+        assert!(!ok.is_empty());
+        assert_ne!(ok.digest(), Sha256Digest::ZERO);
+    }
 
     #[test]
     fn handle_normalization_and_boundaries() {

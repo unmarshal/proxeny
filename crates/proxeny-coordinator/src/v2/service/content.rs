@@ -1,18 +1,13 @@
 use super::*;
 use gate::Gate;
-use proxeny_core::{
-    groth16::signal,
-    v2::{
-        crypto::{self, verify_ed25519_strict_value},
-        groth16::V2Groth16Proof,
-        payloads::{
-            ModeratedObjectKind, ModerationPayload, PollSealBlob, VoteRecord,
-            quantize_timestamp_60s,
-        },
-        pow::{CallerCredential, PowScope, RouteBodyClass},
-        state::poll_vote_statement,
-        types::{Bn254Scalar, PersonaSlot},
+use proxeny_core::v2::{
+    crypto::{self, signal_scalar, verify_ed25519_strict_value},
+    payloads::{
+        ModeratedObjectKind, ModerationPayload, PollSealBlob, VoteRecord, quantize_timestamp_60s,
     },
+    pow::{CallerCredential, PowScope, RouteBodyClass},
+    state::{V2VerifyingKeys, poll_vote_statement, verify_member_proof},
+    types::{Bn254Scalar, PersonaSlot, ProofBytes},
 };
 use serde_json::json;
 use std::collections::HashSet;

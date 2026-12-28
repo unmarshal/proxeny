@@ -332,7 +332,7 @@ export function mountBoardController({
       ...sealArgs,
     });
     if (isAnonymousWrite) {
-      // Anonymous posts/edits/deletes authenticate strictly via Semaphore membership (zero claim_seq on the wire).
+      // Anonymous posts/edits/deletes authenticate strictly via member_gate membership (zero claim_seq on the wire).
       // Persist the chosen slot AFTER proof generation succeeds and BEFORE transmitting over the wire,
       // failing closed if the vault cannot persist the burned slot.
       const slotBucket = `${String(ep)}:${kind}`;

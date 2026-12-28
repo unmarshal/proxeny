@@ -10,9 +10,6 @@ import { gzipSync } from 'node:zlib';
 
 import { sha512 } from '@noble/hashes/sha2.js';
 import { utf8ToBytes } from '@noble/hashes/utils.js';
-import { Group } from '@semaphore-protocol/group';
-import { generateProof as generateSemaphoreProof, verifyProof as verifySemaphoreProof } from '@semaphore-protocol/proof';
-import { Base8, mulPointEscalar } from '@zk-kit/baby-jubjub';
 import { LeanIMT } from '@zk-kit/lean-imt';
 import { poseidon2 } from 'poseidon-lite/poseidon2';
 import { poseidon3 } from 'poseidon-lite/poseidon3';
@@ -39,6 +36,8 @@ const TAG_TERM_SK = 2n;
 const TAG_BAN_TAG = 3n;
 const TAG_LINK_TAG = 4n;
 const TAG_CLAIM_NULLIFIER = 5n;
+const TAG_EPOCH_COMM = 6n;
+const TAG_NULLIFIER = 7n;
 
 const canonical = value => utf8ToBytes(JSON.stringify(value));
 
@@ -240,11 +239,9 @@ function probeHeadroom() {
 }
 
 function deriveEpochSecretAndCommitment(DHash, s, e) {
-  const skRaw = poseidon4([TAG_TERM_SK, DHash, s, e]);
-  const skE = skRaw & ((1n << 250n) - 1n);
-  const pub = mulPointEscalar(Base8, skE);
-  const Ce = poseidon2([pub[0], pub[1]]);
-  return { skE, pub, Ce };
+  const skE = poseidon4([TAG_TERM_SK, DHash, s, e]);
+  const Ce = poseidon2([TAG_EPOCH_COMM, skE]);
+  return { skE, Ce };
 }
 
 function padProofInputs(proof, maxDepth = 16) {
@@ -343,6 +340,7 @@ async function main() {
     path.join(__dirname, 'join_gate.circom'),
     path.join(__dirname, 'claim_gate.circom'),
     path.join(__dirname, 'ban_chunk_gate.circom'),
+    path.join(__dirname, 'member_gate.circom'),
   ];
   const artifacts = {};
   for (const file of circuitFiles) {
@@ -686,27 +684,91 @@ async function main() {
     );
   }
 
-  // --- Semaphore-16 Scalar Adapter Interop ---
-  const zkDir = process.env.PROXENY_ZK_ARTIFACTS;
-  assert(zkDir, 'PROXENY_ZK_ARTIFACTS env var must be set in nix develop');
-  const semArtifacts = {
-    wasm: path.join(zkDir, 'semaphore-16.wasm'),
-    zkey: path.join(zkDir, 'semaphore-16.zkey'),
+  // --- Hash-Only MemberGate Soundness & Interop ---
+  const memberProof = padProofInputs(cTree.generateProof(0));
+  const memberMsg = fieldHash(['proxeny-v2-message']);
+  const memberScope = fieldHash(['proxeny-v2-scope']);
+  const memberNullifier = poseidon3([TAG_NULLIFIER, memberScope, skE]);
+  const memberInput = {
+    merkle_tree_root: cTree.root,
+    nullifier: memberNullifier,
+    message: memberMsg,
+    scope: memberScope,
+    sk_e: skE,
+    depth: memberProof.depth,
+    index: memberProof.index,
+    siblings: memberProof.siblings,
   };
-  const semGroup = new Group(cLeaves);
-  assert.equal(semGroup.root, cTree.root, 'Semaphore Group root must match LeanIMT root');
-  const adaptedIdentity = { secretScalar: skE, commitment: Ce };
-  const semProof = await generateSemaphoreProof(
-    adaptedIdentity,
-    semGroup,
-    'proxeny-v2-message',
-    'proxeny-v2-scope',
-    16,
-    semArtifacts,
+  const memberRes = await snarkjs.groth16.fullProve(
+    memberInput,
+    artifacts.member_gate.wasmPath,
+    artifacts.member_gate.zkeyPath,
   );
-  const semOk = await verifySemaphoreProof(semProof);
-  assert(semOk, 'Semaphore-16 verification failed for DeriveEpochCommitment scalar adapter');
-  console.log('Semaphore-16 scalar adapter interop: PASS');
+  assert(
+    await snarkjs.groth16.verify(artifacts.member_gate.vkey, memberRes.publicSignals, memberRes.proof),
+    'member_gate valid proof failed',
+  );
+  await expectVerifyFalse('member_gate tampered message rejected', () =>
+    snarkjs.groth16.verify(
+      artifacts.member_gate.vkey,
+      [String(cTree.root), String(memberNullifier), String(memberMsg + 1n), String(memberScope)],
+      memberRes.proof,
+    ),
+  );
+  await expectConstraintReject('member_gate wrong nullifier rejected', () =>
+    snarkjs.groth16.fullProve(
+      { ...memberInput, nullifier: memberNullifier + 1n },
+      artifacts.member_gate.wasmPath,
+      artifacts.member_gate.zkeyPath,
+    ),
+  );
+  await expectConstraintReject('member_gate wrong root rejected', () =>
+    snarkjs.groth16.fullProve(
+      { ...memberInput, merkle_tree_root: cTree.root + 1n },
+      artifacts.member_gate.wasmPath,
+      artifacts.member_gate.zkeyPath,
+    ),
+  );
+  await expectConstraintReject('member_gate wrong sk_e rejected', () =>
+    snarkjs.groth16.fullProve(
+      { ...memberInput, sk_e: skE + 1n },
+      artifacts.member_gate.wasmPath,
+      artifacts.member_gate.zkeyPath,
+    ),
+  );
+  await expectConstraintReject('member_gate tampered sibling rejected', () => {
+    const badSiblings = [...memberInput.siblings];
+    badSiblings[0] = badSiblings[0] + 1n;
+    return snarkjs.groth16.fullProve(
+      { ...memberInput, siblings: badSiblings },
+      artifacts.member_gate.wasmPath,
+      artifacts.member_gate.zkeyPath,
+    );
+  });
+  await expectConstraintReject('member_gate depth=17 root=0 exploit blocked', () =>
+    snarkjs.groth16.fullProve(
+      {
+        ...memberInput,
+        merkle_tree_root: 0n,
+        depth: 17n,
+        index: 0n,
+        siblings: Array(16).fill(0n),
+      },
+      artifacts.member_gate.wasmPath,
+      artifacts.member_gate.zkeyPath,
+    ),
+  );
+  await testHandEditedWitness(artifacts.member_gate, memberInput);
+  await expectVerifyFalse('member_gate forged degenerate proof rejected', () =>
+    snarkjs.groth16.verify(artifacts.member_gate.vkey, memberRes.publicSignals, {
+      pi_a: artifacts.member_gate.vkey.vk_alpha_1,
+      pi_b: artifacts.member_gate.vkey.vk_beta_2,
+      pi_c: ['1', '2', '1'],
+      protocol: 'groth16',
+      curve: 'bn128',
+    }),
+  );
+  console.log('Hash-only member_gate soundness & interop: PASS');
 
   // --- Latency Benchmark (median of 5 runs) ---
   const bench = {};
@@ -720,9 +782,11 @@ async function main() {
     })(),
     claim_gate: claimInput0,
     ban_chunk_gate: banInput,
+    member_gate: memberInput,
   };
 
-  for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate']) {
+  const circuitNames = ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate'];
+  for (const name of circuitNames) {
     const a = artifacts[name];
     let latest;
     const proveMs = await medianMs(5, async () => {
@@ -734,11 +798,11 @@ async function main() {
     bench[name] = { proveMs, verifyMs };
   }
 
-  console.log('\n### Phase 0 Spike 1 Measurements (`pot14`, limit 16,384)\n');
+  console.log('\n### 4-Circuit Hash-Only Measurements (`pot14`, limit 16,384)\n');
   console.log('| Circuit | Public | Private | Constraints | Limit Margin | WASM gzip | zkey gzip | Prove (median) | Verify (median) |');
   console.log('|---|---:|---:|---:|---:|---:|---:|---:|---:|');
   let totalGzip = 0;
-  for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate']) {
+  for (const name of circuitNames) {
     const a = artifacts[name];
     const b = bench[name];
     totalGzip += a.wasmGzip + a.zkeyGzip;
@@ -746,10 +810,7 @@ async function main() {
       `| \`${name}\` | ${a.publicInputs} | ${a.privateInputs} | ${a.constraints} | ${POT14_LIMIT - a.constraints} | ${(a.wasmGzip / 1024).toFixed(1)} KiB | ${(a.zkeyGzip / (1024 * 1024)).toFixed(2)} MiB | ${b.proveMs.toFixed(1)} ms | ${b.verifyMs.toFixed(1)} ms |`,
     );
   }
-  const semWasmGz = gzipSync(fs.readFileSync(semArtifacts.wasm)).length;
-  const semZkeyGz = gzipSync(fs.readFileSync(semArtifacts.zkey)).length;
-  totalGzip += semWasmGz + semZkeyGz;
-  console.log(`\nTotal 4-circuit prover bundle (gzipped WASM + zkey): ${(totalGzip / (1024 * 1024)).toFixed(2)} MiB (includes semaphore-16 ${(semZkeyGz / (1024 * 1024)).toFixed(2)} MiB zkey)`);
+  console.log(`\nTotal 4-circuit prover bundle (gzipped WASM + zkey): ${(totalGzip / (1024 * 1024)).toFixed(2)} MiB`);
 
   console.log('\n### Chunk-0 Ban Capacity Headroom Probes (`pot14`, limit 16,384)\n');
   for (const h of headroom) {
@@ -761,7 +822,7 @@ async function main() {
     ptau: { filename: 'ppot_0080_14.ptau', sizeBytes: ptau.size, sha256: ptau.sha256 },
     totalGzipBytes: totalGzip,
     circuits: Object.fromEntries(
-      ['join_gate', 'claim_gate', 'ban_chunk_gate'].map(name => {
+      circuitNames.map(name => {
         const a = artifacts[name];
         const b = bench[name];
         return [name, {
@@ -772,6 +833,8 @@ async function main() {
           margin: POT14_LIMIT - a.totalRows,
           wasmGzipBytes: a.wasmGzip,
           zkeyGzipBytes: a.zkeyGzip,
+          wasmSha256: sha256File(a.wasmPath),
+          zkeySha256: sha256File(a.zkeyPath),
           proveMedianMs: Number(b.proveMs.toFixed(1)),
           verifyMedianMs: Number(b.verifyMs.toFixed(1)),
           vkeySha256: createHash('sha256').update(JSON.stringify(a.vkey)).digest('hex'),

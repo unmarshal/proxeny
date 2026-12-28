@@ -6,8 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex as hex } from '@noble/hashes/utils.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
-import { Group } from '@semaphore-protocol/group';
+import { LeanIMT } from '@zk-kit/lean-imt';
+import { poseidon2 } from 'poseidon-lite';
 import * as v from '../../sdk/v2/index.mjs';
+
+const leanImtRoot = members => new LeanIMT((a, b) => poseidon2([a, b]), members.map(BigInt)).root ?? 0n;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
@@ -50,6 +53,7 @@ const moderatorRogue = signingKeys(15);
 const genesis = {
   deployment_id: d,
   origin: 'fixture-log',
+  proof_system: v.ProofSystem.Bn254Groth16,
   coord_checkpoint_pk: hex(ed25519.getPublicKey(coord)),
   admin_set: {
     members: [{ signing: admin.public, admin_kem_pub: keys.adminKemPub }],
@@ -73,7 +77,7 @@ const genesis = {
   initial_epoch: String(e),
   directory: keys.directoryMembers,
   bans: vectors.bans[2].entries,
-  verifying_key_digests: ['join_gate', 'claim_gate', 'ban_chunk_gate'].map(k => vectors.vkeyDigests[k]),
+  verifying_key_digests: ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate'].map(k => vectors.vkeyDigests[k]),
 };
 
 const blobPool = new Map();
@@ -174,7 +178,7 @@ function makeGov(
 
 function makeOpen(state, overrides = {}, noteOverrides = {}, govOpts = {}) {
   const epochNum = state.latestEpoch === null ? e : state.latestEpoch + 1n;
-  const base = new Group(state.admissionRoster(epochNum)).root;
+  const base = leanImtRoot(state.admissionRoster(epochNum));
   const heads = state.typeHeads;
   const openBoardKey = overrides._boardKey ?? (epochNum === e ? boardKey : boardKeyNext);
   const payloadOverrides = { ...overrides };
@@ -234,7 +238,7 @@ function extraJoin({ c, r, l, proof, chunk }) {
 
 function makeSeal(state, batch, { epochNum = state.liveEpoch ?? e, seed = coord, merkleRootE, batchCount } = {}) {
   const members = [...state.epochRecord(epochNum).enrollmentMembers, ...batch.map(j => BigInt(j.commitment_c))];
-  const computedRoot = merkleRootE ?? new Group([...new Set(members)]).root;
+  const computedRoot = merkleRootE ?? leanImtRoot([...new Set(members)]);
   const count = batchCount ?? batch.length;
   const item = buildItem(state, 'EnrollmentSeal', {
     epoch: epochNum,

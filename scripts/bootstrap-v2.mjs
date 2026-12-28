@@ -76,7 +76,7 @@ export async function runInit(flags) {
   mkdirSync(outDir, { recursive: true });
   const vkeysDir = join(outDir, 'vkeys');
   mkdirSync(vkeysDir, { recursive: true });
-  for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate']) {
+  for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate']) {
     writeFileSync(join(vkeysDir, `${name}_vkey.json`), JSON.stringify(sdk.DEFAULT_V2_VERIFYING_KEYS[name]));
   }
 
@@ -105,6 +105,7 @@ export async function runInit(flags) {
   const genesis = {
     deployment_id: deploymentId,
     origin,
+    proof_system: sdk.ProofSystem.Bn254Groth16,
     coord_checkpoint_pk: coordPkHex,
     admin_set: {
       members: [{
@@ -138,6 +139,7 @@ export async function runInit(flags) {
       sdk.hashValue(sdk.DEFAULT_V2_VERIFYING_KEYS.join_gate),
       sdk.hashValue(sdk.DEFAULT_V2_VERIFYING_KEYS.claim_gate),
       sdk.hashValue(sdk.DEFAULT_V2_VERIFYING_KEYS.ban_chunk_gate),
+      sdk.hashValue(sdk.DEFAULT_V2_VERIFYING_KEYS.member_gate),
     ],
   };
 

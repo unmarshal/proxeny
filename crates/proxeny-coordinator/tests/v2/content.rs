@@ -66,7 +66,7 @@ pub(super) fn exercise(app: &Client, g: &GenesisConfig, seq: LogSeq) {
     let newer = submission(g, seq, ContentKind::BoardPost, "post", seal_roots[2]);
     assert_eq!(
         app.post("content/board", &newer, &[TOKEN], 400)["error"],
-        "Invalid Semaphore membership proof"
+        "Invalid membership proof"
     );
     for (path, tag, kind) in [
         ("board", "post", ContentKind::BoardPost),

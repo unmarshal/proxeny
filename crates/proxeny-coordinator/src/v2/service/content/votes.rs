@@ -22,6 +22,7 @@ impl write::ContentPermit<'_> {
         {
             return Err(invalid("Invalid vote epoch or ciphertext"));
         }
+        let keys = Arc::clone(&self.keys);
         self.rt.sql(WritePolicy::ActiveOnly, |db, state, now| {
             db.execute(
                 "INSERT INTO v2_poll_votes VALUES(?,?,?,?,?)",
@@ -35,11 +36,12 @@ impl write::ContentPermit<'_> {
             )?;
             membership(
                 state,
+                &keys.as_v2_keys(),
                 epoch,
                 vote.merkle_root_e_p,
                 vote.nullifier,
-                &poll_vote_statement(state.deployment_id(), &vote),
-                &vote.semaphore_proof,
+                poll_vote_statement(state.deployment_id(), &vote),
+                &vote.member_proof,
             )
         })
     }

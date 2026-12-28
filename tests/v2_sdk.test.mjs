@@ -21,7 +21,8 @@ const adminPqSeed = random(32);
 const pq = ml_dsa65.keygen(adminPqSeed);
 const admin = { index: 0, ed25519: random(32), mldsa65: pq.secretKey };
 const genesis = {
-  deployment_id: deploymentId, origin, coord_checkpoint_pk: bytesToHex(ed25519.getPublicKey(operatorSeed)),
+  deployment_id: deploymentId, origin, proof_system: sdk.ProofSystem.Bn254Groth16,
+  coord_checkpoint_pk: bytesToHex(ed25519.getPublicKey(operatorSeed)),
   admin_set: { members: [{ signing: { ed25519: bytesToHex(ed25519.getPublicKey(admin.ed25519)), mldsa65: bytesToHex(pq.publicKey) },
     admin_kem_pub: sdk.encodeBase64(sdk.deriveAdminKemKeypair(adminEntropy, deploymentId).publicKey) }],
   threshold_m: '1', admin_notes_key_version: '1', admin_notes_key_hash: '00'.repeat(32) },
@@ -269,7 +270,7 @@ async function exercise(baseUrl, verifyingKeys) {
   assert.equal(respPage.items[0].ciphertext, bytesToHex(anonRespCt));
   assert.ok(recipient.paths.has('/v2/content/board/anonymous'));
   assert.ok(recipient.paths.has('/v2/content/responses/anonymous'));
-  console.log('6. Submitted attributed + Semaphore-only anonymous board/responses content and decoded padded pages');
+  console.log('6. Submitted attributed + member_gate anonymous board/responses content and decoded padded pages');
 
   session = await syncAdmin(token(1, firstKey));
   const beforeRollover = member;
@@ -370,6 +371,92 @@ async function exercise(baseUrl, verifyingKeys) {
   assert.equal(cold.evidence.size, 0);
   console.log('9. Reopened member and cold-booted through moderation and the voted PollSeal at epoch 3');
 
+  // Enroll both member and direct-admitted peer into epoch 3 and verify live member_gate intro deposit (positive + negative).
+  const thirdToken = token(3, thirdKey);
+  await sdk.joinEpoch({ transport: recipient.transport, state: member.state, epoch: 3, entropy, credential: thirdToken });
+  await sdk.joinEpoch({ transport: recipient.transport, state: member.state, epoch: 3, entropy: handoffEntropy, credential: thirdToken });
+  await sdk.sealEpoch({ transport, state: session.state, epoch: 3, operatorSeed });
+  member = await syncMember(thirdToken);
+  session = await syncAdmin(thirdToken);
+  const ep3Member = await sdk.claimPersona({
+    personaSeed: secret(random(32)),
+    transport: recipient.transport,
+    state: member.state,
+    epoch: 3,
+    slot: 0,
+    entropy,
+    credential: thirdToken,
+  });
+  const ep3Peer = await sdk.claimPersona({
+    personaSeed: secret(random(32)),
+    transport: recipient.transport,
+    state: member.state,
+    epoch: 3,
+    slot: 0,
+    entropy: handoffEntropy,
+    credential: thirdToken,
+  });
+  await published(transport, ep3Peer.claimSeq + 1n);
+  member = await syncMember(thirdToken);
+  session = await syncAdmin(thirdToken);
+  const memberPkHex = bytesToHex(ep3Member.personaPk).toLowerCase();
+  const peerPkHex = bytesToHex(ep3Peer.personaPk).toLowerCase();
+  const [reqPkHex, respPkHex] = memberPkHex < peerPkHex ? [memberPkHex, peerPkHex] : [peerPkHex, memberPkHex];
+  const introRole = memberPkHex === reqPkHex ? 'requester' : 'responder';
+  const introHid = sdk.hashValue(['proxeny-intro-hid-v2', deploymentId, '3', reqPkHex, respPkHex]);
+  const introCt = random(64);
+  // Tampered proof bytes on depositIntro MUST be rejected by serve-v2 with HTTP 400 Invalid membership proof.
+  await assert.rejects(
+    sdk.depositIntro({
+      transport: {
+        ...recipient.transport,
+        depositIntro(ep, body, cred) {
+          const rawProof = sdk.decodeBase64(body.proof);
+          rawProof[rawProof.length - 1] ^= 1;
+          return recipient.transport.depositIntro(ep, { ...body, proof: sdk.encodeBase64(rawProof) }, cred);
+        },
+      },
+      state: member.state,
+      epoch: 3,
+      hid: introHid,
+      role: introRole,
+      reqPkHex,
+      respPkHex,
+      ciphertext: introCt,
+      claimSeq: ep3Member.claimSeq,
+      personaSeed: ep3Member.personaSeed,
+      entropy,
+      credential: thirdToken,
+    }),
+    err => err instanceof sdk.V2HttpError && err.status === 400 && /Invalid membership proof/i.test(err.message),
+  );
+  const deposited = await sdk.depositIntro({
+    transport: recipient.transport,
+    state: member.state,
+    epoch: 3,
+    hid: introHid,
+    role: introRole,
+    reqPkHex,
+    respPkHex,
+    ciphertext: introCt,
+    claimSeq: ep3Member.claimSeq,
+    personaSeed: ep3Member.personaSeed,
+    entropy,
+    credential: thirdToken,
+  });
+  assert.equal(deposited.hid, introHid);
+  assert.equal(deposited.exists, true);
+  assert.equal(deposited.committed, false);
+  const listedIntros = await sdk.listIntros({
+    transport: recipient.transport,
+    state: member.state,
+    epoch: 3,
+    personaSeed: ep3Member.personaSeed,
+    credential: thirdToken,
+  });
+  assert.equal(listedIntros.intros.length, 1);
+  assert.equal(listedIntros.intros[0].hid, introHid);
+
   const operator = { transport, state: session.state, operatorSeed };
   await sdk.freezeWitnessTransition(operator);
   await sdk.unfreezeWitnessTransition(operator);
@@ -401,7 +488,7 @@ let child;
 try {
   const verifyingKeys = {};
   const vkeysDir = process.env.PROXENY_V2_CIRCUITS ?? 'circuits/build';
-  for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate']) {
+  for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate']) {
     verifyingKeys[name] = JSON.parse(await readFile(join(vkeysDir, name + '_vkey.json'), 'utf8'));
   }
   const file = join(dir, 'genesis.json');

@@ -25,6 +25,7 @@ static KEYS: LazyLock<Arc<PreparedV2VerifyingKeys>> = LazyLock::new(|| {
             &keys["join_gate"],
             &keys["claim_gate"],
             &keys["ban_chunk_gate"],
+            &keys["member_gate"],
         )
         .unwrap(),
     )

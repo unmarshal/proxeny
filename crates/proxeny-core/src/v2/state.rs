@@ -2,8 +2,7 @@
 //! configuration and pinned circuit keys. Live appends also check the supplied clock.
 #![warn(clippy::pedantic, clippy::nursery)]
 
-use ark_bn254::{Bn254, Fq, Fr};
-use ark_ff::PrimeField;
+use ark_bn254::{Bn254, Fr};
 use ark_groth16::PreparedVerifyingKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,16 +15,16 @@ use std::{
 use super::{
     audit::ClientTrustAnchor,
     crypto,
-    groth16::{PreparedV2VerifyingKeys, V2Groth16Proof},
+    groth16::{MemberGatePublicInputs, PreparedV2VerifyingKeys},
     payloads::{
         AdminKeyWrap, AdminMember, AdminQuorumCert, AdminSetConfig, AdmissionCertPayload,
         AuthorityGovPayload, AuthorityGovRecord, EnrollmentSealBlob, GatewayConfigPayload,
         HybridPubKey, HybridSignature, IndexedHybridSig, JoinProofRecord,
-        MAX_ENROLLMENT_SEAL_BLOB_BYTES, MAX_ENROLLMENT_SEAL_RECORDS, MAX_POLL_SEAL_BLOB_BYTES,
-        MAX_POLL_SEAL_VOTES, ModerationActorRole, ModerationPayload, OpenEpochKeyWrap,
-        PendingRecovery, PersonaClaimProofBlob, Policy, PollSealBlob, RecoveryCheckpoints,
-        RecoveryClock, TransportMode, VerifiedPollClose, VoteRecord, WitnessSetPayload,
-        XWingPublicKey, canonical_json_digest, decode_verified_json_payload,
+        MAX_ENROLLMENT_SEAL_BLOB_BYTES, MAX_ENROLLMENT_SEAL_RECORDS, MAX_POLL_SEAL_VOTES,
+        ModerationActorRole, ModerationPayload, OpenEpochKeyWrap, PendingRecovery,
+        PersonaClaimProofBlob, Policy, PollSealBlob, RecoveryCheckpoints, RecoveryClock,
+        TransportMode, VerifiedPollClose, VoteRecord, WitnessSetPayload, XWingPublicKey,
+        canonical_json_digest, decode_verified_json_payload, max_poll_seal_blob_bytes,
         verify_admin_quorum_cert, verify_mod_accept, verify_payload_digest,
     },
     poseidon::poseidon_hash2,
@@ -36,7 +35,7 @@ use super::{
     tlog::{self, CheckpointBody, IncrementalMerkleTree},
     types::{
         AuthSeq, AuthorityGovKind, BanEntry, Bn254Scalar, Ed25519PubKeyBytes, Ed25519SigBytes,
-        Epoch, LogSeq, PersonaSlot, Sha256Digest,
+        Epoch, LogSeq, PersonaSlot, ProofBytes, ProofSystem, Sha256Digest,
     },
     wire_evidence::governance as decode_gov_auth,
 };
@@ -145,9 +144,11 @@ impl TimeCheck {
 }
 
 pub struct V2VerifyingKeys<'a> {
+    pub proof_system: ProofSystem,
     pub join_gate: &'a PreparedVerifyingKey<Bn254>,
     pub claim_gate: &'a PreparedVerifyingKey<Bn254>,
     pub ban_chunk_gate: &'a PreparedVerifyingKey<Bn254>,
+    pub member_gate: &'a PreparedVerifyingKey<Bn254>,
 }
 
 pub struct GenesisConfig {
@@ -163,7 +164,8 @@ pub struct GenesisConfig {
     pub initial_epoch: Option<Epoch>,
     pub directory: Vec<Bn254Scalar>,
     pub bans: Vec<BanEntry>,
-    pub verifying_key_digests: Option<[Sha256Digest; 3]>,
+    pub proof_system: ProofSystem,
+    pub verifying_key_digests: Option<[Sha256Digest; 4]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,8 +427,9 @@ pub enum LeafEvidence<'a> {
 
 #[derive(Clone)]
 pub struct V2ProtocolState {
-    proof_keys: Option<Arc<[PreparedVerifyingKey<Bn254>; 3]>>,
-    verifying_key_digests: Option<[Sha256Digest; 3]>,
+    proof_system: ProofSystem,
+    proof_keys: Option<Arc<[PreparedVerifyingKey<Bn254>; 4]>>,
+    verifying_key_digests: Option<[Sha256Digest; 4]>,
     pub(super) deployment_id: DeploymentId,
     pub(super) origin: String,
     pub(super) coord_checkpoint_pk: Ed25519PubKeyBytes,
@@ -495,6 +498,7 @@ impl V2ProtocolState {
             return Err(Rejection::bad("Zero verifying key digest"));
         }
         Ok(Self {
+            proof_system: g.proof_system,
             proof_keys: None,
             verifying_key_digests: g.verifying_key_digests,
             deployment_id: g.deployment_id,
@@ -838,15 +842,23 @@ impl V2ProtocolState {
     }
 
     #[must_use]
-    pub const fn verifying_key_digests(&self) -> Option<[Sha256Digest; 3]> {
+    pub const fn proof_system(&self) -> ProofSystem {
+        self.proof_system
+    }
+
+    #[must_use]
+    pub const fn verifying_key_digests(&self) -> Option<[Sha256Digest; 4]> {
         self.verifying_key_digests
     }
 
-    /// Pins and binds prepared Groth16 verifying keys against optional genesis digest pins.
+    /// Pins and binds prepared verifying keys against genesis proof system and digest pins.
     ///
     /// # Errors
-    /// Rejects keys whose digests differ from the genesis pins or from previously bound keys.
+    /// Rejects keys whose proof system or digests differ from genesis pins or prior bindings.
     pub fn bind_verifying_keys(&mut self, keys: &PreparedV2VerifyingKeys) -> Result<(), Rejection> {
+        if keys.proof_system() != self.proof_system {
+            return Err(Rejection::bad("Verifying keys proof system mismatch"));
+        }
         let digests = keys.digests();
         if let Some(expected) = self.verifying_key_digests
             && expected != digests
@@ -856,7 +868,8 @@ impl V2ProtocolState {
         let shared = keys.shared_keys();
         if let Some(pinned) = &self.proof_keys
             && !Arc::ptr_eq(pinned, &shared)
-            && (&pinned[0], &pinned[1], &pinned[2]) != (&shared[0], &shared[1], &shared[2])
+            && (&pinned[0], &pinned[1], &pinned[2], &pinned[3])
+                != (&shared[0], &shared[1], &shared[2], &shared[3])
         {
             return Err(Rejection::bad(
                 "Verifying keys differ from authenticated replay",
@@ -946,6 +959,9 @@ impl V2ProtocolState {
     }
 
     pub(super) fn check_proof_keys(&self, keys: &V2VerifyingKeys<'_>) -> Result<(), Rejection> {
+        if keys.proof_system != self.proof_system {
+            return Err(Rejection::bad("Verifying keys proof system mismatch"));
+        }
         if self.verifying_key_digests.is_some() && self.proof_keys.is_none() {
             return Err(Rejection::bad(
                 "Genesis verifying-key pins require bound verifying keys",
@@ -954,10 +970,16 @@ impl V2ProtocolState {
         if let Some(pinned) = &self.proof_keys {
             let same_ptr = std::ptr::eq(&raw const pinned[0], keys.join_gate)
                 && std::ptr::eq(&raw const pinned[1], keys.claim_gate)
-                && std::ptr::eq(&raw const pinned[2], keys.ban_chunk_gate);
+                && std::ptr::eq(&raw const pinned[2], keys.ban_chunk_gate)
+                && std::ptr::eq(&raw const pinned[3], keys.member_gate);
             if !same_ptr
-                && (&pinned[0], &pinned[1], &pinned[2])
-                    != (keys.join_gate, keys.claim_gate, keys.ban_chunk_gate)
+                && (&pinned[0], &pinned[1], &pinned[2], &pinned[3])
+                    != (
+                        keys.join_gate,
+                        keys.claim_gate,
+                        keys.ban_chunk_gate,
+                        keys.member_gate,
+                    )
             {
                 return Err(Rejection::bad(
                     "Verifying keys differ from authenticated replay",
@@ -1024,7 +1046,9 @@ impl V2ProtocolState {
         let next = step_type_heads(&self.type_heads, leaf).map_err(|_| mismatch)?;
         let proof_leaf = matches!(
             leaf,
-            StateLeaf::EnrollmentSeal { .. } | StateLeaf::PersonaClaim { .. }
+            StateLeaf::EnrollmentSeal { .. }
+                | StateLeaf::PersonaClaim { .. }
+                | StateLeaf::PollSeal { .. }
         );
         let bound_keys = if proof_leaf {
             let k = keys.ok_or(Rejection::bad("Missing pinned verification keys"))?;
@@ -1069,6 +1093,7 @@ impl V2ProtocolState {
                 k.join_gate.clone(),
                 k.claim_gate.clone(),
                 k.ban_chunk_gate.clone(),
+                k.member_gate.clone(),
             ]));
         }
         Arc::make_mut(&mut self.heads_history).push(self.type_heads);
@@ -1150,14 +1175,17 @@ impl V2ProtocolState {
                 self.accept_moderator(leaf, *persona_pk_hash, persona, keys, signatures)?;
             }
             (StateLeaf::GatewayConfig { .. }, E::Gateway(raw)) => self.apply_gateway(leaf, raw)?,
-            (StateLeaf::PollSeal { epoch, poll_id, .. }, E::Poll { raw, history }) => self
-                .seal_poll(
+            (StateLeaf::PollSeal { epoch, poll_id, .. }, E::Poll { raw, history }) => {
+                let k = keys.ok_or(Rejection::bad("Missing pinned verification keys"))?;
+                self.seal_poll(
                     leaf,
                     *epoch,
                     Sha256Digest::from_bytes(*poll_id),
                     raw,
                     &history,
-                )?,
+                    k,
+                )?;
+            }
             (
                 StateLeaf::EpochActivate {
                     epoch, coord_sig, ..
@@ -1908,6 +1936,7 @@ impl V2ProtocolState {
             );
         }
         record.verify_proofs(
+            self.proof_system,
             epoch,
             &self.deployment_id,
             &state.frozen_bans,
@@ -2034,6 +2063,7 @@ impl V2ProtocolState {
             );
         }
         blob.verify_claim(
+            self.proof_system,
             &self.deployment_id,
             leaf,
             &state.frozen_bans,
@@ -2327,6 +2357,7 @@ impl V2ProtocolState {
         poll: Sha256Digest,
         raw: &[u8],
         history: &PollHistory<'_>,
+        keys: &V2VerifyingKeys<'_>,
     ) -> Result<(), Rejection> {
         let StateLeaf::PollSeal { vote_count, .. } = leaf else {
             return Err(Rejection::bad("Expected poll seal"));
@@ -2337,7 +2368,7 @@ impl V2ProtocolState {
         {
             return Err(Rejection::bad("Poll seal vote count exceeds limit"));
         }
-        if raw.len() > MAX_POLL_SEAL_BLOB_BYTES {
+        if raw.len() > max_poll_seal_blob_bytes(self.proof_system) {
             return Err(Rejection::bad("Poll seal blob exceeds byte limit"));
         }
         let live = self.live_epoch.ok_or(Rejection::bad("No live epoch"))?;
@@ -2357,12 +2388,14 @@ impl V2ProtocolState {
                 return Err(Rejection::bad("Unknown vote root"));
             }
             let (message, scope) = poll_vote_statement(&self.deployment_id, vote);
-            verify_semaphore_proof(
+            verify_member_proof(
+                self.proof_system,
+                keys.member_gate,
                 vote.merkle_root_e_p,
                 vote.nullifier,
-                &message,
-                &scope,
-                &vote.semaphore_proof,
+                message,
+                scope,
+                &vote.member_proof,
             )
         })?;
         let seal = PollSealBlob::decode_verified(
@@ -2659,43 +2692,40 @@ pub fn migration_origin_preimage(governance_value: &Value, origin: &str) -> Valu
 }
 
 #[must_use]
-pub fn poll_vote_statement(d: &DeploymentId, vote: &VoteRecord) -> (String, String) {
+pub fn poll_vote_statement(d: &DeploymentId, vote: &VoteRecord) -> (Bn254Scalar, Bn254Scalar) {
     let epoch = vote.epoch.get().to_string();
-    let message = crate::groth16::signal(&json!([
+    let message = crypto::signal_scalar(&json!([
         "proxeny-vote-msg-v2",
         d.as_str(),
         epoch,
         vote.poll_id,
         tlog::encode_base64(&vote.encrypted_choice)
     ]));
-    let scope =
-        crate::groth16::signal(&json!(["proxeny-poll-v2", d.as_str(), epoch, vote.poll_id]));
+    let scope = crypto::signal_scalar(&json!(["proxeny-poll-v2", d.as_str(), epoch, vote.poll_id]));
     (message, scope)
 }
 
-/// Verify a Semaphore-16 proof against the caller's bound message and scope.
+/// Verify a hash-only `member_gate` proof against the caller's bound message and scope.
 ///
 /// # Errors
-/// Rejects a proof that does not authenticate these public inputs.
-pub fn verify_semaphore_proof(
+/// Rejects a proof that does not authenticate these public inputs under `proof_system`.
+pub fn verify_member_proof(
+    proof_system: ProofSystem,
+    vkey: &PreparedVerifyingKey<Bn254>,
     merkle_root_e: Bn254Scalar,
     nullifier: Bn254Scalar,
-    message: &str,
-    scope: &str,
-    proof: &V2Groth16Proof,
+    message: Bn254Scalar,
+    scope: Bn254Scalar,
+    proof: &ProofBytes,
 ) -> Result<(), Rejection> {
-    let bytes = proof.to_bytes();
-    let fields = bytes.as_chunks::<32>().0;
-    // The leaf blob is in snarkjs order; Semaphore's Solidity verifier swaps each Fq2 pair.
-    let points = [0, 1, 3, 2, 5, 4, 6, 7].map(|i: usize| Fq::from_be_bytes_mod_order(&fields[i]));
-    if !crate::groth16::verify(
-        merkle_root_e.to_fr(),
-        nullifier.to_fr(),
+    let inputs = MemberGatePublicInputs {
+        merkle_tree_root: merkle_root_e,
+        nullifier,
         message,
         scope,
-        points,
-    ) {
-        return Err(Rejection::bad("Invalid Semaphore membership proof"));
+    };
+    if !super::groth16::verify_member_gate(proof_system, vkey, proof, &inputs) {
+        return Err(Rejection::bad("Invalid membership proof"));
     }
     Ok(())
 }
@@ -2787,6 +2817,7 @@ mod tests {
             initial_epoch: Some(epoch),
             directory: vec![],
             bans: vec![],
+            proof_system: ProofSystem::Bn254Groth16,
             verifying_key_digests: None,
         })
         .unwrap();

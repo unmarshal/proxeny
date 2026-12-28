@@ -5,8 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex as hex } from '@noble/hashes/utils.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
-import { Group } from '@semaphore-protocol/group';
+import { LeanIMT } from '@zk-kit/lean-imt';
+import { poseidon2 } from 'poseidon-lite';
 import * as v from '../../sdk/v2/index.mjs';
+
+const leanImtRoot = members => new LeanIMT((a, b) => poseidon2([a, b]), members.map(BigInt)).root ?? 0n;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
@@ -311,6 +314,7 @@ function buildReplayVectors() {
   const genesis = {
     deployment_id: d,
     origin: 'interop-wire-log-v1',
+    proof_system: v.ProofSystem.Bn254Groth16,
     coord_checkpoint_pk: hex(coordPk),
     admin_set: {
       members: [{ signing: admin.public, admin_kem_pub: keys.adminKemPub }],
@@ -334,7 +338,7 @@ function buildReplayVectors() {
     initial_epoch: String(e),
     directory: keys.directoryMembers,
     bans: vectors.bans[2].entries,
-    verifying_key_digests: ['join_gate', 'claim_gate', 'ban_chunk_gate'].map(name => vectors.vkeyDigests[name]),
+    verifying_key_digests: ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate'].map(name => vectors.vkeyDigests[name]),
   };
 
   let state = v.V2ClientState.fromGenesis(genesis, vectors.vkeys);
@@ -384,7 +388,7 @@ function buildReplayVectors() {
 
   function makeOpen(epochNum, opensAtSecs, prevKeyWrap = null) {
     const ep = BigInt(epochNum);
-    const base = new Group(state.admissionRoster(ep)).root;
+    const base = leanImtRoot(state.admissionRoster(ep));
     const heads = state.typeHeads;
     const deadline = opensAtSecs + 86400;
     const auditNote = [heads.map(h => [String(h.count), String(h.lastSeq), hex(h.chainHash)]), String(base), String(deadline), 'normal'];
@@ -445,7 +449,7 @@ function buildReplayVectors() {
   let enrollMembers = [];
   for (const [idx, join] of joins.entries()) {
     enrollMembers = [...enrollMembers, BigInt(join.commitment_c)];
-    const merkleRootE = new Group(enrollMembers).root;
+    const merkleRootE = leanImtRoot(enrollMembers);
     const sealLeaf = makeLeaf('EnrollmentSeal', { epoch: e, batchCount: 1, merkleRootE }, { batchDigest: [join] });
     sealLeaf.leaf.coordSig = signEd(coordSeed, v.enrollmentSealSigPreimage(d, state.treeSize, e, 1, sealLeaf.leaf.batchDigest, merkleRootE));
     pushStep(`enrollment_seal_${idx}`, sealLeaf);

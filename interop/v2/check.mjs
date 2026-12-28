@@ -4,11 +4,9 @@ import { mock } from 'node:test';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToNumberLE, numberToBytesLE } from '@noble/curves/utils.js';
 import { hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
-import { verifyProof } from '@semaphore-protocol/proof';
-import { Base8, mulPointEscalar } from '@zk-kit/baby-jubjub';
 import { curves, groth16 } from 'snarkjs';
 import * as v from '../../sdk/v2/index.mjs';
-import { inputs, hierarchy, banCases, compactProof, preimages, leafBodies, jsonText } from './fixtures.mjs';
+import { inputs, hierarchy, banCases, compactProof, unpackCompactProof, preimages, leafBodies, jsonText } from './fixtures.mjs';
 
 import { canonicalObject, canonicalNonBmpObject, handles, proposedAdminSet, personaNameFixture, m2Preimages, wrapRecord, tailChunk } from './m2-fixtures.mjs';
 
@@ -87,9 +85,6 @@ assert.notEqual(k.claim0L, k.claim1L);
 const nonceA = v.randomLinkNonce(new Uint8Array(32));
 assert(nonceA === 1n);
 
-for (const sk of [0n, 1n, (1n << 250n) - 1n, k.secretScalar, v.BN254_R - 1n]) {
-  assert.deepEqual(v.babyPbk(sk), mulPointEscalar(Base8, sk));
-}
 const wrap = hexToBytes(f.prev_key_wrap);
 const previous = hexToBytes(i.previousKey);
 eq(await v.sealPrevKeyWrap(k.backchainKey, previous, i.deployment, i.epoch, hexToBytes(i.nonce)), f.prev_key_wrap);
@@ -295,23 +290,19 @@ eq(await wrapRecord(k), blobs.wrapRecord.value);
 eq(proposedAdminSet(k), f.proposedAdminSet);
 eq(m2Preimages(k, heads, blobs, f.proposedAdminSet), f.m2Preimages);
 eq(v.adminKeyWrapAad(i.deployment, i.epoch, 0, v.decodeBase64(k.adminKemPub)), f.m2Preimages.adminKeyWrapAad);
-assert.throws(() => v.wrapBatchScopeDecimal(i.deployment, i.epoch, 16));
-
-// Convert compact snarkjs Fq2 components back to Solidity calldata order.
-function membershipProof(compact, root, nullifier, [message, scope]) {
-  const coords = compact.match(/.{64}/gu).map(n => BigInt('0x' + n).toString());
-  return { merkleTreeDepth: 16, merkleTreeRoot: root, nullifier, message, scope,
-    points: [0, 1, 3, 2, 5, 4, 6, 7].map(j => coords[j]) };
-}
+assert.throws(() => v.wrapBatchScopeScalar(i.deployment, i.epoch, 16));
 
 const curve = await curves.getCurveFromName('bn128');
 try {
-  assert.equal(f.semaphore.merkleTreeRoot, String(k.commitmentRoot));
-  assert.equal(f.semaphore.merkleTreeDepth, 16);
-  assert(await verifyProof(f.semaphore));
-  assert(!await verifyProof({ ...f.semaphore, message: '9' }));
+  assert.equal(f.memberGate.merkleTreeRoot, String(k.commitmentRoot));
+  assert.equal(f.memberGate.nullifier, String(v.deriveMemberNullifier(BigInt(f.memberGate.scope), k.secretScalar)));
+  assert(await groth16.verify(f.vkeys.member_gate, f.memberGate.publicSignals, unpackCompactProof(f.memberGate.proof)));
+  const badSignals = [...f.memberGate.publicSignals];
+  badSignals[2] = '9';
+  assert(!await groth16.verify(f.vkeys.member_gate, badSignals, unpackCompactProof(f.memberGate.proof)));
   const names = ['join_gate', 'claim_gate', 'claim_gate', 'ban_chunk_gate'];
   assert.deepEqual(f.gates.map(g => g.name), names);
+  assert.deepEqual(Object.keys(f.vkeys).sort(), ['ban_chunk_gate', 'claim_gate', 'join_gate', 'member_gate']);
   for (const [name, vk] of Object.entries(f.vkeys)) {
     assert.equal(v.hashValue(vk), f.vkeyDigests[name]);
     assert.notEqual(JSON.stringify(vk.vk_delta_2), JSON.stringify(vk.vk_gamma_2));
@@ -338,7 +329,7 @@ try {
     }
     const signals = [...prefix, ...chunk.map(p => p[0]), ...chunk.map(p => p[1])].map(String);
     assert.deepEqual(signals, gate.publicSignals);
-    assert.equal(gate.compact.length, 512);
+    assert.equal(v.decodeBase64(gate.compact).length, 256);
     assert.equal(compactProof(gate.proof), gate.compact);
     assert(await groth16.verify(vk, signals, gate.proof));
     const changedSignal = [...signals];
@@ -367,17 +358,19 @@ try {
     eq(chunks, [tailChunk(bans, chunks[0].proof)]);
     const signals = [...f.gates[3].publicSignals];
     signals[1] = L;
-    const [ax, ay, bx, bx1, by, by1, cx, cy] = chunks[0].proof.match(/.{64}/gu).map(n => BigInt('0x' + n).toString());
-    assert(await groth16.verify(f.vkeys.ban_chunk_gate, signals,
-      { pi_a: [ax, ay, '1'], pi_b: [[bx, bx1], [by, by1], ['1', '0']], pi_c: [cx, cy, '1'], protocol: 'groth16', curve: 'bn128' }));
+    assert(await groth16.verify(f.vkeys.ban_chunk_gate, signals, unpackCompactProof(chunks[0].proof)));
   }
   for (const vote of blobs.pollSeal.value) {
-    const statement = v.pollVoteStatement(i.deployment, i.epoch, hexToBytes(vote.poll_id), v.decodeBase64(vote.encrypted_choice));
-    assert(await verifyProof(membershipProof(vote.semaphore_proof, vote.merkle_root_e_p, vote.nullifier, statement)));
+    const [message, scope] = v.pollVoteStatement(i.deployment, i.epoch, hexToBytes(vote.poll_id), v.decodeBase64(vote.encrypted_choice));
+    const signals = [vote.merkle_root_e_p, vote.nullifier, String(message), String(scope)];
+    assert(await groth16.verify(f.vkeys.member_gate, signals, unpackCompactProof(vote.member_proof)));
   }
   const auth = blobs.wrapBatch.value.auth;
-  assert(await verifyProof(membershipProof(auth.semaphore_proof, auth.merkle_root_e, auth.nullifier,
-    [f.m2Preimages.wrapBatchMessage, f.m2Preimages.wrapBatchScope])));
+  assert(await groth16.verify(
+    f.vkeys.member_gate,
+    [auth.merkle_root_e, auth.nullifier, f.m2Preimages.wrapBatchMessage, f.m2Preimages.wrapBatchScope],
+    unpackCompactProof(auth.member_proof),
+  ));
 
   const forged = f.reject.groth16.forgedProof;
   assert.equal(await groth16.verify(f.vkeys[forged.gate], forged.publicSignals, forged.proof), false);

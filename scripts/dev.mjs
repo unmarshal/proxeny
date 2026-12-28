@@ -106,7 +106,7 @@ async function main() {
   const pwaUrl = `http://127.0.0.1:${PWA_PORT}`;
 
   mkdirSync(vkeysDir, { recursive: true });
-  for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate']) {
+  for (const name of ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate']) {
     writeFileSync(join(vkeysDir, `${name}_vkey.json`), JSON.stringify(sdk.DEFAULT_V2_VERIFYING_KEYS[name]));
   }
 
@@ -149,6 +149,7 @@ async function main() {
     liveGenesis = {
       deployment_id: deploymentId,
       origin: `proxeny.local/dev/${bytesToHex(randomBytes(4))}`,
+      proof_system: sdk.ProofSystem.Bn254Groth16,
       coord_checkpoint_pk: coordPkHex,
       admin_set: {
         members: [{
@@ -182,6 +183,7 @@ async function main() {
         sdk.hashValue(sdk.DEFAULT_V2_VERIFYING_KEYS.join_gate),
         sdk.hashValue(sdk.DEFAULT_V2_VERIFYING_KEYS.claim_gate),
         sdk.hashValue(sdk.DEFAULT_V2_VERIFYING_KEYS.ban_chunk_gate),
+        sdk.hashValue(sdk.DEFAULT_V2_VERIFYING_KEYS.member_gate),
       ],
     };
 

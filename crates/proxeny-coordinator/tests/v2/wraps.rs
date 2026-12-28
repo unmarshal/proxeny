@@ -16,7 +16,7 @@ fn member(seq: LogSeq) -> WrapBatchBlob {
             batch_slot: 0,
             merkle_root_e: root("commitmentRoot"),
             nullifier: from_value(PROOFS["wrap"]["nullifier"].clone()).unwrap(),
-            semaphore_proof: Box::new(from_value(PROOFS["wrap"]["proof"].clone()).unwrap()),
+            member_proof: from_value(PROOFS["wrap"]["proof"].clone()).unwrap(),
         },
     }
 }

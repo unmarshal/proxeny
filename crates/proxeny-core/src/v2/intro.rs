@@ -5,8 +5,8 @@ use std::str::FromStr;
 use crate::{
     Rejection,
     crypto::DeploymentId,
-    groth16::signal,
     v2::{
+        crypto::signal_scalar,
         payloads::canonical_json_bytes,
         types::{Bn254Scalar, Ed25519PubKeyBytes, Epoch, LogSeq, Sha256Digest},
     },
@@ -240,9 +240,9 @@ pub fn intro_deposit_signing_value(b: &IntroDepositBinding<'_>) -> Value {
     ])
 }
 
-/// Semaphore ZK proof `(message, scope)` pair for an escrowed contact deposit.
+/// `member_gate` ZK proof `(message, scope)` pair for an escrowed contact deposit.
 #[must_use]
-pub fn intro_deposit_proof_statement(b: &IntroDepositBinding<'_>) -> (String, String) {
+pub fn intro_deposit_proof_statement(b: &IntroDepositBinding<'_>) -> (Bn254Scalar, Bn254Scalar) {
     let msg = intro_deposit_signing_value(b);
     let scope = json!([
         "proxeny-intro-scope-v2",
@@ -252,7 +252,7 @@ pub fn intro_deposit_proof_statement(b: &IntroDepositBinding<'_>) -> (String, St
         b.role.label(),
         b.package_hash,
     ]);
-    (signal(&msg), signal(&scope))
+    (signal_scalar(&msg), signal_scalar(&scope))
 }
 
 /// Canonical signing payload for `Accept`, `Ack`, and `Cancel` escrow actions.

@@ -12,21 +12,6 @@ let
     exec ${pkgs.nodejs_24}/bin/node ${pkgs.rolldown}/lib/node_modules/rolldown/bin/cli.mjs "$@"
   '';
 
-  zkArtifacts = pkgs.linkFarm "proxeny-zk-artifacts" (
-    lib.mapAttrsToList
-      (name: sha256: {
-        inherit name;
-        path = pkgs.fetchurl {
-          url = "https://snark-artifacts.pse.dev/semaphore/4.13.0/${name}";
-          inherit sha256;
-        };
-      })
-      {
-        "semaphore-16.wasm" = "06df31461d17db86897fc234f0e6e5f5e2f6add1b8c821b5c6ae75030b3e0d7c";
-        "semaphore-16.zkey" = "948763c7315a337b7722c0344a28af4be66fbbc618474d6dbe9036e799d1a3b5";
-      }
-  );
-
   npmRoot = lib.cleanSourceWith {
     src = ../.;
     name = "proxeny-npm-root";
@@ -89,7 +74,6 @@ let
     ];
     PROXENY_WASM_PKG_DIR = proxeny-core-wasm;
     PROXENY_EXPECTED_WASM_SHA256 = expectedWasmSha256;
-    PROXENY_ZK_ARTIFACTS = zkArtifacts;
     ROLLDOWN_BIN = lib.getExe rolldown;
     strictDeps = true;
   };
@@ -128,7 +112,6 @@ let
 in
 {
   inherit
-    zkArtifacts
     nodeModules
     rolldown
     mkPwa

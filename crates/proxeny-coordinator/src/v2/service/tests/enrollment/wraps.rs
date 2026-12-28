@@ -17,9 +17,7 @@ pub(super) fn upload_member(node: &V2Node, epoch: Epoch, seq: LogSeq) -> WrapBat
             batch_slot: 0,
             merkle_root_e: root("commitmentRoot"),
             nullifier: serde_json::from_value(PROOFS["wrap"]["nullifier"].clone()).unwrap(),
-            semaphore_proof: Box::new(
-                serde_json::from_value(PROOFS["wrap"]["proof"].clone()).unwrap(),
-            ),
+            member_proof: serde_json::from_value(PROOFS["wrap"]["proof"].clone()).unwrap(),
         },
     };
     let raw = canonical_json_bytes(&batch).unwrap();

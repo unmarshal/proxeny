@@ -23,6 +23,7 @@
   "genesis": {
     "deployment_id": "proxeny-local",
     "origin": "proxeny-local-v2",
+    "proof_system": "bn254-groth16",
     "coord_checkpoint_pk": "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
     "admin_set": {
       "members": [
@@ -60,9 +61,10 @@
     ],
     "bans": [],
     "verifying_key_digests": [
-      "ec1e02b38c6a4a3c2f650b6a5faa79d9fd61782307a8086a06b6192b4e2f7665",
-      "ada4d66923e78899c05f6fca72d47004edfb8e7e9f8428a62686003dbecb6d07",
-      "1853ce47d410de7164c4d131d5a32fa036a51a9b56a19d6def0b339f1327b2c0"
+      "43b06556cd67ac92a1d902fcd2637ffc94e2aacfa55daa11c7edb9a618fb7fc5",
+      "c2b7d1f8bf26b360da015b98d3ca798254a1b795354e81456975a5a4d0b00cb4",
+      "d72c81802443a364d6b2d75843a627bc07d3400bdb32f30aa55add5433e59bc9",
+      "1f672faa90d3bf6628e7c41648463eb62ad89b885fc713ca4393e7a6c4fc8835"
     ]
   },
   "anchor": {

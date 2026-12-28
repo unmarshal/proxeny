@@ -3,10 +3,9 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex as hex } from '@noble/hashes/utils.js';
-import { Group } from '@semaphore-protocol/group';
 import * as v from '../../sdk/v2/index.mjs';
 import { activate, admin, alarm, apply, boardKey, coord, d, e, entry, fill, genesis, governance,
-  inputs, nonceAt, open, policy, sign, signingKeys, vectors } from './fixtures.mjs';
+  inputs, leanImtRoot, nonceAt, open, policy, sign, signingKeys, vectors } from './fixtures.mjs';
 
 const A = v.AuditAlarmKind;
 const proofs = JSON.parse(await readFile(process.env.PROXENY_REPLAY_FIXTURE ??
@@ -25,7 +24,7 @@ function extraJoin({ c, r, l, proof, chunk }) {
 function seal(state, join) {
   const members = [...state.epochRecord(e).enrollmentMembers, BigInt(join.commitment_c)];
   // A second submission of the same member fails before its proposed root is applied.
-  const merkleRootE = new Group([...new Set(members)]).root;
+  const merkleRootE = leanImtRoot([...new Set(members)]);
   const item = entry(state, 'EnrollmentSeal', { epoch: e, batchCount: 1, merkleRootE }, { batchDigest: [join] });
   item.leaf.coordSig = sign(coord, v.enrollmentSealSigPreimage(d, state.treeSize, e, 1, item.leaf.batchDigest, merkleRootE));
   return item;
@@ -196,9 +195,9 @@ test('a bound moderator exhausts the per-epoch hide cap', () => {
   reject(used, moderation(used, { ...action, object_id: '22'.repeat(32) }, moderator, 'bound_moderator'), 'Moderation cap exceeded');
 });
 test('pinned verification keys and content-addressed companion bytes', () => {
-  assert.throws(() => v.V2ClientState.fromGenesis({ ...genesis, verifying_key_digests: Array(3).fill('00'.repeat(32)) }, vectors.vkeys),
+  assert.throws(() => v.V2ClientState.fromGenesis({ ...genesis, verifying_key_digests: Array(4).fill('00'.repeat(32)) }, vectors.vkeys),
     { message: 'Zero verifying key digest' });
-  assert.throws(() => v.V2ClientState.fromGenesis({ ...genesis, verifying_key_digests: Array(3).fill('ff'.repeat(32)) }, vectors.vkeys),
+  assert.throws(() => v.V2ClientState.fromGenesis({ ...genesis, verifying_key_digests: Array(4).fill('ff'.repeat(32)) }, vectors.vkeys),
     { message: 'Verifying keys differ from genesis pins' });
   const item = policy(initial);
   item.companions.blobs.set(hex(item.leaf.payloadDigest), v.canonical(null));

@@ -7,7 +7,6 @@ use proxeny_core::{
     Rejection,
     v2::{
         crypto::verify_ed25519_strict_value,
-        groth16::V2Groth16Proof,
         intro::{
             IntroAction, IntroActionOutcome, IntroDepositBinding, IntroDepositDecision, IntroParty,
             IntroRecord, IntroRole, decide_intro_action, decide_intro_deposit, derive_intro_hid,
@@ -17,15 +16,16 @@ use proxeny_core::{
         },
         payloads::{canonical_json_bytes, quantize_timestamp_60s},
         pow::{CallerCredential, PowScope, RouteBodyClass},
-        state::verify_semaphore_proof,
+        state::{V2VerifyingKeys, verify_member_proof},
         types::{
             Bn254Scalar, Ed25519PubKeyBytes, Ed25519SigBytes, Epoch, LogSeq, PersonaSlot,
-            Sha256Digest,
+            ProofBytes, Sha256Digest,
         },
     },
 };
 use rusqlite::{Connection, Row, params};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub struct IntroDepositSubmission<'a> {
     pub epoch: Epoch,
@@ -38,7 +38,7 @@ pub struct IntroDepositSubmission<'a> {
     pub persona_sig: Ed25519SigBytes,
     pub merkle_root: Bn254Scalar,
     pub nullifier: Bn254Scalar,
-    pub proof: &'a V2Groth16Proof,
+    pub proof: &'a ProofBytes,
 }
 
 pub struct IntroActionSubmission<'a> {
@@ -135,6 +135,7 @@ fn load_intros_for_persona(
 
 fn verify_intro_deposit(
     state: &proxeny_core::v2::state::V2ProtocolState,
+    vkeys: &V2VerifyingKeys<'_>,
     s: &IntroDepositSubmission<'_>,
 ) -> super::Result<(Sha256Digest, String)> {
     if state.live_epoch() != Some(s.epoch) {
@@ -196,8 +197,16 @@ fn verify_intro_deposit(
         return Err(invalid("Proof outside live enrollment seal window"));
     }
     let (message, scope) = intro_deposit_proof_statement(&binding);
-    verify_semaphore_proof(s.merkle_root, s.nullifier, &message, &scope, s.proof)?;
-    Ok((pkg_hash, scope))
+    verify_member_proof(
+        state.proof_system(),
+        vkeys.member_gate,
+        s.merkle_root,
+        s.nullifier,
+        message,
+        scope,
+        s.proof,
+    )?;
+    Ok((pkg_hash, scope.to_decimal()))
 }
 
 fn store_intro_deposit(
@@ -359,8 +368,9 @@ impl V2Node {
         }
         .reserve_verification(&mut rt)?;
 
+        let keys = Arc::clone(&self.keys);
         rt.sql(WritePolicy::ActiveOnly, |db, state, now| {
-            let (pkg_hash, scope) = verify_intro_deposit(state, s)?;
+            let (pkg_hash, scope) = verify_intro_deposit(state, &keys.as_v2_keys(), s)?;
             let existing = load_intro(db, s.epoch, s.hid)?;
             let decision =
                 decide_intro_deposit(existing.as_ref(), s.role, [s.req_pk, s.resp_pk], pkg_hash)?;

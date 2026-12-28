@@ -3,8 +3,11 @@ import { readFile } from 'node:fs/promises';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex as hex } from '@noble/hashes/utils.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
-import { Group } from '@semaphore-protocol/group';
+import { LeanIMT } from '@zk-kit/lean-imt';
+import { poseidon2 } from 'poseidon-lite';
 import * as v from '../../sdk/v2/index.mjs';
+
+export const leanImtRoot = members => new LeanIMT((a, b) => poseidon2([a, b]), members.map(BigInt)).root ?? 0n;
 
 export const vectors = JSON.parse(await readFile(new URL('../../interop/v2/vectors.json', import.meta.url)));
 export const { inputs, keys } = vectors;
@@ -22,14 +25,15 @@ export function signingKeys(byte) {
 }
 export const admin = signingKeys(1);
 export const genesis = {
-  deployment_id: d, origin: 'fixture-log', coord_checkpoint_pk: hex(ed25519.getPublicKey(coord)),
+  deployment_id: d, origin: 'fixture-log', proof_system: v.ProofSystem.Bn254Groth16,
+  coord_checkpoint_pk: hex(ed25519.getPublicKey(coord)),
   admin_set: { members: [{ signing: admin.public, admin_kem_pub: keys.adminKemPub }],
     threshold_m: '1', admin_notes_key_version: '1', admin_notes_key_hash: '00'.repeat(32) },
   witnesses: { threshold_k: '0', witnesses: [] }, transport_mode: 'Direct', recovery_root_pk: null,
   policy: { mod_ban_cap: '1', mod_hide_cap: '1', mod_mute_cap: '1', mod_badge_cap: '1', pow_bits_default: '18',
     recovery_lock_secs: '86400', open_epoch_lead_secs_min: '0', open_epoch_lead_secs_max: '60' },
   initial_epoch: String(e), directory: keys.directoryMembers, bans: vectors.bans[2].entries,
-  verifying_key_digests: ['join_gate', 'claim_gate', 'ban_chunk_gate'].map(k => vectors.vkeyDigests[k]),
+  verifying_key_digests: ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate'].map(k => vectors.vkeyDigests[k]),
 };
 export const founding = () => v.V2ClientState.fromGenesis(genesis);
 export const anchor = { origin: genesis.origin, coordPk: ed25519.getPublicKey(coord), thresholdK: 0, witnesses: [] };
@@ -75,7 +79,7 @@ export const nonceAt = state => v.wireHex(state.treeSize.toString(16).padStart(3
 export const policy = state => governance(state, { kind: 'SetPolicy', ...state.policy });
 export function open(state, overrides = {}) {
   const epoch = state.latestEpoch === null ? e : state.latestEpoch + 1n;
-  const base = new Group(state.admissionRoster(epoch)).root;
+  const base = leanImtRoot(state.admissionRoster(epoch));
   const heads = state.typeHeads;
   const auditNote = [heads.map(h => [String(h.count), String(h.lastSeq), hex(h.chainHash)]), String(base), '100', 'normal'];
   const payload = { kind: 'OpenEpoch', epoch: String(epoch), opens_at_secs: '10', audit_checkpoint_size: String(state.treeSize),

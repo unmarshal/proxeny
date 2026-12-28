@@ -279,7 +279,9 @@ impl V2ProtocolState {
         }
         if matches!(
             leaf,
-            StateLeaf::EnrollmentSeal { .. } | StateLeaf::PersonaClaim { .. }
+            StateLeaf::EnrollmentSeal { .. }
+                | StateLeaf::PersonaClaim { .. }
+                | StateLeaf::PollSeal { .. }
         ) {
             let k = keys.ok_or(Rejection::bad("Missing pinned verification keys"))?;
             self.check_proof_keys(k)?;

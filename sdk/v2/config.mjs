@@ -43,7 +43,11 @@ export const V2TransportMode = Object.freeze({
   Tor: 'Tor',
 });
 
-const CIRCUIT_NAMES = ['join_gate', 'claim_gate', 'ban_chunk_gate', 'semaphore-16'];
+export const ProofSystem = Object.freeze({
+  Bn254Groth16: 'bn254-groth16',
+});
+
+const CIRCUIT_NAMES = ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate'];
 const parsedV2Configs = new WeakSet();
 
 export function isParsedV2Config(value) {
@@ -364,6 +368,9 @@ export function parseV2CommunityConfig(raw, { pageOrigin = null } = {}) {
     throw new Error('bootstrapUrl must not share origin with coordinatorUrl');
   }
 
+  if (!Object.values(ProofSystem).includes(raw.genesis?.proof_system)) {
+    throw new Error('Unsupported proof_system: ' + raw.genesis?.proof_system);
+  }
   // Reuse core state validation for full genesis cryptographic invariants.
   const state = V2ClientState.fromGenesis(raw.genesis);
   if (raw.genesis.deployment_id !== deploymentId) {
@@ -373,8 +380,8 @@ export function parseV2CommunityConfig(raw, { pageOrigin = null } = {}) {
 
   let verifyingKeyDigests = state.verifyingKeyDigests;
   if (raw.verifying_key_digests !== undefined) {
-    if (!Array.isArray(raw.verifying_key_digests) || raw.verifying_key_digests.length !== 3) {
-      throw new Error('Expected three verifying_key_digests');
+    if (!Array.isArray(raw.verifying_key_digests) || raw.verifying_key_digests.length !== 4) {
+      throw new Error('Expected four verifying_key_digests');
     }
     for (const hexPin of raw.verifying_key_digests) wireHex(hexPin, 32);
     if (verifyingKeyDigests && JSON.stringify(raw.verifying_key_digests) !== JSON.stringify(verifyingKeyDigests)) {
@@ -396,6 +403,7 @@ export function parseV2CommunityConfig(raw, { pageOrigin = null } = {}) {
     protocolVersion: 2,
     deploymentId,
     genesisHash,
+    proofSystem: raw.genesis.proof_system,
     communityName,
     coordinatorUrl,
     bootstrapUrl,

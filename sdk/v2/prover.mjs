@@ -1,9 +1,6 @@
-import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
-import { bytesToNumberBE, numberToBytesBE } from '@noble/curves/utils.js';
-import { keccak_256 } from '@noble/hashes/sha3.js';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { LeanIMT } from '@zk-kit/lean-imt';
 import { poseidon2 } from 'poseidon-lite';
-import { Group } from '@semaphore-protocol/group';
-import { generateProof, unpackGroth16Proof } from '@semaphore-protocol/proof';
 import { groth16 } from 'snarkjs';
 import * as cryptoV2 from './crypto.mjs';
 import { encodeBase64 } from './tlog.mjs';
@@ -28,7 +25,8 @@ function identity(entropy, deploymentId, epochNumber) {
   const s = cryptoV2.deriveRootSecretS(entropy, deploymentId);
   const D_hash = cryptoV2.deploymentHash(deploymentId);
   const e = epoch(integer(epochNumber));
-  return { s, D_hash, e, ...cryptoV2.semaphoreScalarAdapter(D_hash, s, e) };
+  const [secretScalar, commitment] = cryptoV2.deriveEpochCommitment(D_hash, s, e);
+  return { s, D_hash, e, secretScalar, commitment };
 }
 
 function membership(leaves, member) {
@@ -37,7 +35,9 @@ function membership(leaves, member) {
   if (new Set(members).size !== members.length) throw new Error('Duplicate member');
   const index = members.indexOf(member);
   if (index < 0) throw new Error('Missing member');
-  return new Group(members).generateMerkleProof(index);
+  const tree = new LeanIMT((a, b) => poseidon2([a, b]));
+  tree.insertMany(members);
+  return tree.generateProof(index);
 }
 
 function pathWitness(path, prefix) {
@@ -60,41 +60,37 @@ function columns(pairs) {
 }
 
 function wireProof({ pi_a, pi_b, pi_c }) {
-  // Rust consumes eight 32-byte big-endian coordinates in snarkjs coefficient order.
-  return [...pi_a.slice(0, 2), ...pi_b[0], ...pi_b[1], ...pi_c.slice(0, 2)]
+  // Length-agnostic ProofBytes wire format (padded base64 of 256-byte BN254 Groth16 coordinates).
+  const hex = [...pi_a.slice(0, 2), ...pi_b[0], ...pi_b[1], ...pi_c.slice(0, 2)]
     .map(n => BigInt(n).toString(16).padStart(64, '0')).join('');
+  return encodeBase64(hexToBytes(hex));
 }
 
 export const DEFAULT_ARTIFACT_MANIFEST = Object.freeze({
   join_gate: Object.freeze({
-    wasm: 'ec02105704ac712794b9138aaa83322a3347681c425d13bf0c762e186efc644b',
-    zkey: '0b4ff64e78ff3f257c85dd540d5fd782b56716f755196e21afb701acab61fc6d',
+    wasm: '4f5e80323fb4d6843c753a75a9cac36cd1e819c4c78ead6281d5d4796fd66d1b',
+    zkey: '3e3acd84c2d072ffdfa50d6c4618c98da47f9f9250ba09ca88362c32b7c721b7',
   }),
   claim_gate: Object.freeze({
-    wasm: 'b8c81aa057b1b7a5326b5a56037bf6032dd5694589345473c7a81579439ec74e',
-    zkey: '7b3918ccb3c1cd900b08222d4a69a5c5da506532bba5baad910c8899efba2500',
+    wasm: '958c18c0b12a21947ad9dfdbef62aab51a6fa8b9bbee110b63dcd676e2b6cdfe',
+    zkey: '72c93dd4cff3f905c26a8588f916de1309152f897b3e77cf97c8dd9797ca8b5a',
   }),
   ban_chunk_gate: Object.freeze({
-    wasm: '03cc2421fc3620485022b12c5561c16b070c336caf3046640361b4bea5581a63',
-    zkey: '33ba625ddb989250e8dc512cb8794e5f484bbd126ca10455b652a6575ce1ecc0',
+    wasm: '934556add3bd620fb3d7a0710564beeb642d300d1ae5ba414bc388d18300eef5',
+    zkey: '5a48a100510f2aea8f0bc87917c716a7df697809ee2766bbc0a43348581d3636',
   }),
-  'semaphore-16': Object.freeze({
-    wasm: '06df31461d17db86897fc234f0e6e5f5e2f6add1b8c821b5c6ae75030b3e0d7c',
-    zkey: '948763c7315a337b7722c0344a28af4be66fbbc618474d6dbe9036e799d1a3b5',
+  member_gate: Object.freeze({
+    wasm: '58110f4652bec9de2c2b46d5cf09148c85d777907533b37e12dac84b82de0477',
+    zkey: '0a18024ec2427e24408edf52935b4330d02ed59b247a48449d77380bff0f5549',
   }),
 });
 
 const verifiedArtifacts = new Map();
 
 function defaultSource(circuit, kind) {
-  let directory = globalThis.process?.env?.PROXENY_V2_CIRCUITS;
-  let base = '../../circuits/build/';
-  let file = kind === 'wasm' ? circuit + '_js/' + circuit + '.wasm' : circuit + '.zkey';
-  if (circuit === 'semaphore-16') {
-    directory = globalThis.process?.env?.PROXENY_ZK_ARTIFACTS;
-    base = '../../pwa/artifacts/';
-    file = circuit + '.' + kind;
-  }
+  const directory = globalThis.process?.env?.PROXENY_V2_CIRCUITS;
+  const base = '../../circuits/build/';
+  const file = kind === 'wasm' ? circuit + '_js/' + circuit + '.wasm' : circuit + '.zkey';
   return directory ? directory + '/' + file : new URL(base + file, import.meta.url);
 }
 
@@ -230,30 +226,49 @@ export async function proveBanChunkGate({ entropy, deploymentId, epoch, chunkInd
   return proveChunk(link, index, pairs, artifacts);
 }
 
-// Semaphore encodes nonnumeric text as a NUL-padded bytes32 string.
-function semaphoreScope(scope) {
-  if (scope instanceof Uint8Array) return bytesToNumberBE(scope);
-  if (typeof scope === 'string' && !/^(?:[0-9]+|0x[0-9a-f]+)$/iu.test(scope)) {
-    const text = utf8ToBytes(scope);
-    if (text.length > 31) throw new Error('Semaphore scope exceeds 31 UTF-8 bytes');
-    const padded = new Uint8Array(32);
-    padded.set(text);
-    return bytesToNumberBE(padded);
-  }
-  return BigInt(scope);
-}
-
-export async function proveSemaphoreMember({ entropy, deploymentId, epoch, enrollmentMembers, message, scope, artifacts }) {
+export async function proveMemberGate({ entropy, deploymentId, epoch, enrollmentMembers, message, scope, artifacts }) {
   const id = identity(entropy, deploymentId, epoch);
   const path = membership(enrollmentMembers, id.commitment);
-  const scopeField = bytesToNumberBE(keccak_256(numberToBytesBE(semaphoreScope(scope), 32))) >> 8n;
-  const nullifier = String(poseidon2([scopeField, id.secretScalar]));
-  const merkleTreeRoot = String(path.root);
-  const [wasm, zkey] = await loadArtifacts('semaphore-16', artifacts);
-  const proof = await generateProof(id, path, message, scope, 16, { wasm, zkey });
-  if (proof.merkleTreeRoot !== merkleTreeRoot) throw new Error('Unexpected Semaphore membership root');
-  if (proof.nullifier !== nullifier) throw new Error('Unexpected Semaphore nullifier');
-  return { ...proof, nullifier, merkleTreeRoot, proof: wireProof(unpackGroth16Proof(proof.points)) };
+  const messageScalar = scalar(message);
+  const scopeScalar = scalar(scope);
+  const nullifierScalar = cryptoV2.deriveMemberNullifier(scopeScalar, id.secretScalar);
+  const siblings = [...path.siblings];
+  while (siblings.length < 16) siblings.push(0n);
+  const [wasm, zkey] = await loadArtifacts('member_gate', artifacts);
+  const { proof, publicSignals } = await groth16.fullProve(
+    {
+      merkle_tree_root: path.root,
+      nullifier: nullifierScalar,
+      message: messageScalar,
+      scope: scopeScalar,
+      sk_e: id.secretScalar,
+      depth: path.siblings.length,
+      index: path.index,
+      siblings,
+    },
+    wasm,
+    zkey,
+  );
+  const expectedSignals = [
+    String(path.root),
+    String(nullifierScalar),
+    String(messageScalar),
+    String(scopeScalar),
+  ];
+  if (
+    !Array.isArray(publicSignals)
+    || publicSignals.length !== expectedSignals.length
+    || expectedSignals.some((expected, idx) => String(publicSignals[idx]) !== expected)
+  ) {
+    throw new Error('Unexpected member_gate public signals');
+  }
+  return {
+    merkleTreeRoot: expectedSignals[0],
+    nullifier: expectedSignals[1],
+    message: expectedSignals[2],
+    scope: expectedSignals[3],
+    proof: wireProof(proof),
+  };
 }
 
 export async function terminateProver() {

@@ -368,12 +368,14 @@ test('WasmProtocolState replays all 10 leaf classes with real Groth16 proofs, ha
     JSON.stringify(vectors.vkeys.join_gate),
     JSON.stringify(vectors.vkeys.claim_gate),
     JSON.stringify(vectors.vkeys.ban_chunk_gate),
+    JSON.stringify(vectors.vkeys.member_gate),
   );
   const vkeyPrepMs = performance.now() - tVkeyStart;
   assert.deepEqual(JSON.parse(vkeys.digests_json()), [
     vectors.vkeyDigests.join_gate,
     vectors.vkeyDigests.claim_gate,
     vectors.vkeyDigests.ban_chunk_gate,
+    vectors.vkeyDigests.member_gate,
   ]);
 
   const genesis = wire.replay.genesis;
@@ -612,6 +614,7 @@ test('Slice B WASM caps, null/empty guards, optional vkeys, pins, projections, a
     JSON.stringify(vectors.vkeys.join_gate),
     JSON.stringify(vectors.vkeys.claim_gate),
     JSON.stringify(vectors.vkeys.ban_chunk_gate),
+    JSON.stringify(vectors.vkeys.member_gate),
   );
   const genesis = wire.replay.genesis;
 

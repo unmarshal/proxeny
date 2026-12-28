@@ -9,6 +9,7 @@ pub static KEYS: LazyLock<Arc<PreparedV2VerifyingKeys>> = LazyLock::new(|| {
             &keys["join_gate"],
             &keys["claim_gate"],
             &keys["ban_chunk_gate"],
+            &keys["member_gate"],
         )
         .unwrap(),
     )
@@ -40,6 +41,7 @@ pub fn config() -> GenesisConfig {
     GenesisConfig {
         deployment_id: "slice-test".parse().unwrap(),
         origin: "test-log".into(),
+        proof_system: ProofSystem::Bn254Groth16,
         coord_checkpoint_pk: pk(2),
         admin_set: AdminSetConfig::new(
             vec![AdminMember {

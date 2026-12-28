@@ -30,15 +30,17 @@ use std::{
 static F: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../interop/v2/vectors.json")).unwrap()
 });
-static KEYS: LazyLock<[PreparedVerifyingKey<Bn254>; 3]> = LazyLock::new(|| {
-    ["join_gate", "claim_gate", "ban_chunk_gate"]
+static KEYS: LazyLock<[PreparedVerifyingKey<Bn254>; 4]> = LazyLock::new(|| {
+    ["join_gate", "claim_gate", "ban_chunk_gate", "member_gate"]
         .map(|k| parse_snarkjs_vkey(&F["vkeys"][k]).unwrap())
 });
 fn keys() -> V2VerifyingKeys<'static> {
     V2VerifyingKeys {
+        proof_system: ProofSystem::Bn254Groth16,
         join_gate: &KEYS[0],
         claim_gate: &KEYS[1],
         ban_chunk_gate: &KEYS[2],
+        member_gate: &KEYS[3],
     }
 }
 
@@ -180,6 +182,7 @@ fn genesis(k: u8) -> GenesisConfig {
     GenesisConfig {
         deployment_id: d(),
         origin: "old".into(),
+        proof_system: ProofSystem::Bn254Groth16,
         coord_checkpoint_pk: pk(0x44),
         admin_set: admins(&[1, 2], 2, 1),
         policy: Policy {
@@ -641,7 +644,7 @@ const fn corrupt(signature: &mut Ed25519SigBytes) {
     *signature = Ed25519SigBytes::from_bytes(bytes);
 }
 
-fn proof(v: &Value) -> V2Groth16Proof {
+fn proof(v: &Value) -> ProofBytes {
     serde_json::from_value(v.clone()).unwrap()
 }
 
@@ -1113,7 +1116,7 @@ fn close_and_seal_poll(r: &mut Replay) {
         merkle_root_e_p: key_scalar("commitmentRoot"),
         nullifier: scalar(&SUPPLEMENT["vote"]["nullifier"]),
         encrypted_choice: vec![1],
-        semaphore_proof: proof(&SUPPLEMENT["vote"]["proof"]),
+        member_proof: proof(&SUPPLEMENT["vote"]["proof"]),
     };
     assert_eq!(r.poll(std::slice::from_ref(&v)), Err(poll_alarm(r)));
     r.open(e(43), EmergencyMode::Normal, 4, key_scalar("directoryRoot"))
@@ -1169,7 +1172,7 @@ fn member_batch() -> WrapBatchBlob {
             batch_slot: 0,
             merkle_root_e: key_scalar("commitmentRoot"),
             nullifier: scalar(&SUPPLEMENT["wrap"]["nullifier"]),
-            semaphore_proof: Box::new(proof(&SUPPLEMENT["wrap"]["proof"])),
+            member_proof: proof(&SUPPLEMENT["wrap"]["proof"]),
         },
     }
 }
@@ -2328,7 +2331,7 @@ fn wrap_authentication_precedes_any_slot_write() {
             &mut wraps,
             &keys()
         ),
-        Err(Rejection::bad("Invalid Semaphore membership proof"))
+        Err(Rejection::bad("Invalid membership proof"))
     );
     if let WrapBatchAuth::Member { batch_slot, .. } = &mut batch.auth {
         *batch_slot = 16;
@@ -2487,6 +2490,7 @@ fn claim_uniqueness_distinguishes_join_links_from_spent_nullifiers() {
     let leaf = r.claim_leaf(e(42), &reused, slot, 0x33);
     reused
         .verify_claim(
+            ProofSystem::Bn254Groth16,
             &d(),
             &leaf,
             &fixture_bans(),
@@ -2531,31 +2535,40 @@ fn claim_requires_matching_raw_digest_signature_gate_and_overflow() {
     let slot = PersonaSlot::Primary;
     let original = claim_blob(slot);
     let mut blob = original.clone();
-    let mut bytes = blob.proof.to_bytes();
+    let mut bytes: [u8; 256] = blob.proof.as_bytes().try_into().unwrap();
     bytes[31] ^= 1;
     assert_eq!(
         V2Groth16Proof::from_bytes(&bytes).unwrap_err(),
         Rejection::bad("Groth16 G1 point is off curve")
     );
-    let mut wire = serde_json::to_value(&original).unwrap();
-    wire["proof"] = Value::String(hex::encode(bytes));
-    let wire = raw(&wire);
-    let mut leaf = r.claim_leaf(e(42), &original, slot, 0x33);
+    // Empty or malformed base64 proof fails at typed payload decode.
+    let mut bad_b64_wire = serde_json::to_value(&original).unwrap();
+    bad_b64_wire["proof"] = Value::String(String::new());
+    let bad_b64_wire = raw(&bad_b64_wire);
+    let mut bad_b64_leaf = r.claim_leaf(e(42), &original, slot, 0x33);
     let StateLeaf::PersonaClaim {
         claim_proof_digest, ..
-    } = &mut leaf
+    } = &mut bad_b64_leaf
     else {
         unreachable!()
     };
-    *claim_proof_digest = hash(&wire);
+    *claim_proof_digest = hash(&bad_b64_wire);
     rejected(
-        r.append(leaf, LeafEvidence::Claim(&wire)),
+        r.append(bad_b64_leaf, LeafEvidence::Claim(&bad_b64_wire)),
         "Invalid typed payload",
     );
 
+    // Off-curve bytes decode as opaque ProofBytes and fail BN254 verification.
+    blob.proof = ProofBytes::from_bytes(bytes.to_vec()).unwrap();
+    rejected(r.claim(&blob, slot, 0x33), "Invalid persona claim proof");
+
+    // Wrong-length ProofBytes also fails BN254 verification.
+    blob.proof = ProofBytes::from_bytes(bytes[..255].to_vec()).unwrap();
+    rejected(r.claim(&blob, slot, 0x33), "Invalid persona claim proof");
+
     // Substitute a well-formed A point to reach the pairing check.
-    bytes[..64].copy_from_slice(&claim_blob(PersonaSlot::Secondary).proof.to_bytes()[..64]);
-    blob.proof = V2Groth16Proof::from_bytes(&bytes).unwrap();
+    bytes[..64].copy_from_slice(&claim_blob(PersonaSlot::Secondary).proof.as_bytes()[..64]);
+    blob.proof = V2Groth16Proof::from_bytes(&bytes).unwrap().to_proof_bytes();
     rejected(r.claim(&blob, slot, 0x33), "Invalid persona claim proof");
     let mut blob = original.clone();
     blob.ban_chunks[0].entries[0] = BanEntry::tombstone();
@@ -3103,6 +3116,7 @@ fn seals_and_claims_use_the_epoch_snapshot_through_ban_and_revocation() {
     blob.ban_chunks = overflow(&v["oldTail"]);
     let leaf = r.claim_leaf(e(43), &blob, slot, 0x33);
     blob.verify_claim(
+        ProofSystem::Bn254Groth16,
         &d(),
         &leaf,
         &fixture_bans(),
@@ -4031,7 +4045,7 @@ fn poll_seal_binds_close_boundary_known_root_and_coordinator() {
         merkle_root_e_p: key_scalar("commitmentRoot"),
         nullifier: scalar(&SUPPLEMENT["vote"]["nullifier"]),
         encrypted_choice: vec![1],
-        semaphore_proof: proof(&SUPPLEMENT["vote"]["proof"]),
+        member_proof: proof(&SUPPLEMENT["vote"]["proof"]),
     };
     let mut empty = Replay::new(0);
     empty
@@ -4955,6 +4969,7 @@ fn banned_members_next_epoch_claim_cannot_reuse_the_pre_ban_witness() {
     let leaf = banned.claim_leaf(e(43), &blob, slot, 0x33);
     assert_eq!(
         blob.verify_claim(
+            ProofSystem::Bn254Groth16,
             &d(),
             &leaf,
             &banned.state.epoch(e(43)).unwrap().frozen_bans,
@@ -5293,12 +5308,14 @@ fn genesis_verifying_key_digests_must_be_bound_and_exact() {
         &F["vkeys"]["join_gate"],
         &F["vkeys"]["claim_gate"],
         &F["vkeys"]["ban_chunk_gate"],
+        &F["vkeys"]["member_gate"],
     )
     .unwrap();
     let expected = prepared.digests();
 
     let mut zero_cfg = genesis(0);
-    zero_cfg.verifying_key_digests = Some([Sha256Digest::ZERO, expected[1], expected[2]]);
+    zero_cfg.verifying_key_digests =
+        Some([Sha256Digest::ZERO, expected[1], expected[2], expected[3]]);
     assert_eq!(
         V2ProtocolState::new(zero_cfg).err(),
         Some(Rejection::bad("Zero verifying key digest"))
@@ -5309,10 +5326,25 @@ fn genesis_verifying_key_digests_must_be_bound_and_exact() {
         Sha256Digest::from_bytes([0xaa; 32]),
         expected[1],
         expected[2],
+        expected[3],
     ]);
     let mut bad_state = V2ProtocolState::new(bad_cfg).unwrap();
     assert_eq!(
         bad_state.bind_verifying_keys(&prepared),
+        Err(Rejection::bad("Verifying keys differ from genesis pins"))
+    );
+
+    // Tampering the 4th (member_gate) pin also fails closed.
+    let mut bad_member_cfg = genesis(0);
+    bad_member_cfg.verifying_key_digests = Some([
+        expected[0],
+        expected[1],
+        expected[2],
+        Sha256Digest::from_bytes([0xbb; 32]),
+    ]);
+    let mut bad_member_state = V2ProtocolState::new(bad_member_cfg).unwrap();
+    assert_eq!(
+        bad_member_state.bind_verifying_keys(&prepared),
         Err(Rejection::bad("Verifying keys differ from genesis pins"))
     );
 
@@ -5348,6 +5380,7 @@ fn genesis_verifying_key_digests_must_be_bound_and_exact() {
         &alt_join,
         &F["vkeys"]["claim_gate"],
         &F["vkeys"]["ban_chunk_gate"],
+        &F["vkeys"]["member_gate"],
     )
     .unwrap();
     assert_eq!(
@@ -5682,6 +5715,7 @@ fn slice_b_core_apis_projections_and_optional_keys() {
         &F["vkeys"]["join_gate"],
         &F["vkeys"]["claim_gate"],
         &F["vkeys"]["ban_chunk_gate"],
+        &F["vkeys"]["member_gate"],
     )
     .unwrap();
     let mut unpinned_replay_state = V2ProtocolState::new(genesis(0)).unwrap();
@@ -5954,109 +5988,110 @@ static SUPPLEMENT: LazyLock<Value> = LazyLock::new(|| {
   "extra": [
     {
       "id": "10061890079532316132541051670100546314195645076141415767956416250545692122578",
-      "c": "4876306699512943372117052789892854041194408632339365289804696606112265550889",
+      "c": "9839244475388349938937787280534669092743654965191137383663280401598473133322",
       "l": "20320819697322277280949654323286328813864673648858405815524422567159533329537",
       "r": "15677836484688926074617374322410984007780805374885371617115331671026507510760",
-      "proof": "16b4363a0ba7d40e4368c43776659d912d90bacfb063e58686aaa3bb3c5f9ba0246900279c6b4a3fab364101fccea1db063d23aebbdaff5d1aff54a7eeced7321db13da73c4e31f8f989be5fc4aad1888c2664d22e4e97f768de53e422c656a70469346435d1b1bb7655fb1f53ff60705cb528e3ea1219681ad1a7cdb8bcf89c051c966be0a5ab25cb8fb5b452caa2669fc75c515a6c1fe555cc502e68a9971c1764b6efaf6f49cff753e7941b449e1f95bf41dd18ac85246ec340c126928a0e0111a02d661afb73200ed5c7c138075a4ea54fd9393e89e1445e0090ebff52012493d579864c0a215b0184d305fc22866e1170e4aa896769cf9e23a440d1712c",
-      "chunk": "2527b2817208e9bbbc61cdca85db383cc1acba4550fbd10b280888072fbb56830d01b1e76f602da330e8428dc240a50b68f10299c02a6e5cd31d0b64077d06890a5652d02d89209d661a713026b79ee69c2d2fa1c375cbd4726e8cf7771dd87a2310642988604d91be3c4d1c54ce14a2cc81480e4a6ce804f417b5efcc9c292f1c3915ebe50925f5a0f9dcad341ee1896295bea8a05dab98f978be087526e10c2d4fc860869fc25176606585525beef0b2de06a71d4eeae80a32812dcd921e8b09b10fd63ba42059e436cb819c86752bdb05e3faf374bc7496a0c3011e86bc6b2a695246b53a42024598cfb90eb5ed6274c8af8cdc1923b3ccc1e18fe1f66ef7"
+      "proof": "HAwRTH468yRu4wsCAtzdhtPOmV0yhXMk/SkzDtk+OhErb9/fEDvtfXUIupmumAJURasuDyqfBboLqFILyxXcZCUmVCPI1hsEHXdncpa+3aRcG7CUeYrcDYvZJH9plxFlDUwscVDSTSIDmKhyJFf0pJQCVegKBawXBpMPojQcqZce2Axz1YyVT+8PLUcnjbhkaaGJcGBkTZErJLlJOTt5mwvu/vES37R+nN2zNcfen8TkCiYt4HBzaLLN3aweXPLhL9JO52QkfI+czVGyAyY5Wvzgue4x1NKiLFJubMq0q80BwOzzASSZBc+OCkpolF0pT9jQnSaRmd6DMXYmpVwWeg==",
+      "chunk": "J+DPNN86G0bpCZCxkvMA9hkGbXZpe1SMG3EHMVgiSzgG7mhBhVDBXFgqrk2xuMc3OQvNiG04IIdTV2X2M4P7shem+NEVq5VUDpcuojkyDGnrhBOFcx4vvebP67/YddT9GVc4LSq/gR5il5+ZCw7UGWdbVvvDkEAHmTU8cyfiUd4oZ3yCiRb7A3sUA15ujgbtN4B4MQuKkR8tox9rPjqegBSKyuCGxkrHSJKsGDEc0uTbc4Phyp/jmQ6x1vCVwg8LDubD6scqjdY2xtnL90G4wBjVUXI4xT+PsXYjnt34PPUIKVv+jm9MhUa2qFkVMfKRD8P+a9lrVguZlKVoBGkS6g=="
     },
     {
       "id": "5075983119444119104573635125581414482242616456140118286679784099218828781824",
-      "c": "9004754410635902602769544991051526556891777861864449671978068481440259935833",
+      "c": "5837101828418785818519293080185103053835750262426045612999828445873038386720",
       "l": "8399008305899568428596226483895247242266774424400655428575814000806498815048",
       "r": "15677836484688926074617374322410984007780805374885371617115331671026507510760",
-      "proof": "168b7ea9ae54553d3275f07214c4ba1829899b5efae81506b53aa13613dedbb313290b8f07cdc886254ac70e0ba82fdcebbf9403779a4fd3f4074bc897d46f6f0f5063a1c42b9cd4ef70081d4e70d90e8be3b2b20201ec98c7ea5a2ccddfe54623ef4aaaa6cdf720086d6f0fb5a6ed63cb66630b0c91fe117ce443cd0d27618f1767a5e4bfa9e51b4da6cd98c5e658f6ce8d672996bcf5fbb20671676cafa2a5034e4eeb665b4ef03e62ed1db0a8fb33ad711bd89e39e7b7d1bd365f8d8f86ef06b4a66fc739b426deadaee87e7b592f15d496f0d0ac4122538202445134d6fb01ca4eb395e21cde260ebd7ed34d0abd35a32c2fa61b97e47a40d7ceb9587e88",
-      "chunk": "1f86e12b3f24979f3243fa6696113c5b95e0a684ab18492dd74599ec6ad9596706ef8364be53c43fbc8e37708c3a46788ab5a46ba000037be606df32ebff3cf11740fc0650d0c4f298c60259e37e9b32712917ff0a2050b550757569e85cac8a1a436b6882295f50488eacef622e32ef457021c0e9a247897a17fab752f781931254b4929423fde144b96d4af9d58d2faf327af1b7c386194ade4063c7f2ddf90cedaccd3401e5bffe34fc129b6000610ab6334e7109f367f1350b57b4619fc22a725b231f3c8d634c2e78e772ae5008e9e9b4510cceaad8f8499f6d0ed843ad2a8b07dd73714f789484c264609579aa5d12d7b93fbd3372a811c59ffff59503"
+      "proof": "D776FgWAZD8N38z2FADVWUcCnEKSOCmSeRchZMGJhcgIJ9NcCE/ixDArhwikFFeUWZPRfbUXP71Qa1WoWo4YPjACPjvyqfP8WNN/TfPKh+ckEmfmqrH5lCiYlraOvObVE8lzK2uFG6TX8Jc2IhDU1PB1zRpcDpIzs39CtRFO7FEhAuv+gJYiGfzjyvN17DdbpIXbPaMEcODATpQz1nKq6AGQG64hiiCwKiyqqbYUEhVNZIyCbEk/S8O+9KEWrhDtDRxCovXJ7eq7PvK6STdD97kKfyNYFP/kEE7mEokCCcoG21+CXI7J56LPa1pZgLwjNfYiqfUak8+GuEImoaT/DA==",
+      "chunk": "BMB2cd6kxhYCuID4wsJPmD9EGPwq+vhB75/lfFiz1DkYrnElw8wvkcIMnfa8+6ocKC5rk8nlVi2SvirUm/cEmxA+Ph8nyKVIaoklEP3zPLkV4s5rYKyurUSFLeAyKkwyLvym6RBqVhpLuL7d+7GrEPPR/Rlk3OJKqz9rSJGcYpkQ3fY2cmgWdS8W0blx67FUM9G29O+7TkFKkG4iNp44TCmM2PWLYvKjh8EM7EK9ERSpT7OxHxOgQjhffBJsPiErHx06ouNkcBkbUM2MtxcxHy7mye6a1cfp2riXosMmOTMdJRudQVuv9dplhElWbks6O90lySVNwRGj4gDqZZfQpg=="
     },
     {
       "id": "16059855640360544758882235600441849218376274993564533319395955290207432427857",
-      "c": "9163984790497359431107383737626820893919230797713700247242302242022423131263",
+      "c": "7201322401293782949064865260021574879799513313427740739129213566861089239675",
       "l": "13658484447825660739703268575281796410591247458674840848518925013564779484963",
       "r": "15677836484688926074617374322410984007780805374885371617115331671026507510760",
-      "proof": "2d95dde88e2ea29ca75bcc274b3daddcaa0728f839c12df59a38473702b24ba3209c1c24d4623e6afaaed9a8993715dc2f4c6d7bd141e54dc8b553736a44689d3003037982faf3dbafafd5c0a0291381ff82008cc837e6f4bd2ae5346b54aba40c27662c66fec6872eac3600c93cb5866d2764b302a5c7b990bcdd6231866b0f0a1bd0ad2860d937220ffb9a721c3780222e269f60629fb3b77401aa289b2bd42c3ec9e40e7db29e64efc7ce90ae1ad1e3fc37a90081f3eac016f46eded882581b4ff3fe82b584da9f271866f19a63b570a2cbea6057f428fdb1fc063563840a18480306208af6df49bb36b2baca166852ec8afe1266b38b98038b0699d00047",
-      "chunk": "22c02f2a392f2ce118292c084b9db22f65ce577a7ae893fd25572d46693111472b2c549da66465427ece8768b8874b6529823b7fe4bc9cd14d5bc7476f56d0a61f44664fab7cc231ddb2db5c332b312998b7548c346127213b87096af8fcd92f03a2c5649bf5396732dfceff8ec267148dfa958204f43c3d95f76c0b38dd8f490f7da4733800b4f1faf6a66742f87f98cab7bd6e115b139347c6557bc2e7a1cc2616c795a7a8f8b35d2473ef10b8964f15fb3002c562d409d2740f360e3b312616059bfdb07233cc7c36f53240ebd13fc81d6492e496056a87f584c0dbee1d09265bc5d9cd680b2d421e258fe8ab7822708a67982b4fae599f9339be094da26d"
+      "proof": "J9U2pndT6sKskAqwSUyY/pPKQoKzX12SWpJ7XtAZyRwnMK4Yji8a3UsNYJ2OJkMla1Vim0O5U/gGgafbxFUWUhNr7xzZbhwfra5RsjbyjRS4Qj34ok1OfZYpNy9XlGL2BUyr7u7Yzy14TaNwYNfTwr3MuqFS6lVc5nEDgyLr9+oimRkMtGkfSXx7OsC4TK4Ai/FGczxyINo3pBi2HvuGaCJLN/8TGSd1ChiZcTV+6v07sNeYHbTH/Pgqy/Pl+KhvFximxKaV2PDo3kehQwuufIhbP/rdSj2ZNqw1YTKCSGMVtcyZq7lVKyCuh21TrFqpafb8vkde78yeSw05ChPCaw==",
+      "chunk": "GminPe+x2NF12No//8B75kqwRlQnOTo7SaaeatoSkmInCURTBPtsiBIShK2PAJNMUwE6NBJUO/mdNNGEdMY/LCZv086MTl0rvTRz88Ti5toPYDb19BiuwJsslssxT7iDEQ9XeAHTDDesPckxUwR6WJ8GXgDjkpqAoIdjX8pUtxgvTRvNJ2hiro4AaCj65MhHFS6r7MLlDZqm2tzmVHBBABHvO67kAvkp9T/DDQj2u3tFzxXLqHzvySSvbungOwbSJWbxF1XRP3MW+ZE0olwhwntVjf1znbdWoWdCsUwn64sP52VOzWJf5/5UlXidMjwxqITZ7O01QVbU2lGiahGUag=="
     },
     {
       "id": "13252762074157514286270487659325748751532169593411926367946706098207440340775",
-      "c": "9248928720650509399798968563970183687745013037003309326600507386860140420693",
+      "c": "16116549952043102455476480125799301831940186684521517217716142577885957145521",
       "l": "6296417443082061011462251526662913276259194271332239677924335406549517603832",
       "r": "15677836484688926074617374322410984007780805374885371617115331671026507510760",
-      "proof": "12e0a3df7d475934402971563fa5e70bdc34fbe9acf59d13a22263fda4d704d0042350563eed6b7e13158309305358dd786272ea16ef7d6a9391ac6b5473ed1307e0caebdbf58e1f072d10c34dbdaced26dcf6b13a2f4e50f01b8e675984530d11ae9daf4caff6bfca7acf5468f65c9aba7f3e8a8988f9dd17b3021c8b786cfd2d48ba7072dfd0b7acc6f9ab45aba6fc50ef87cb6ea2e2bebedaebf5747e98002140ff0e69e6a35d9ba96b0603aa4c5da0ad1df8708cc9ba1e51dbedd7b3e7741c485baa9703bd716f7fae4fbfd15d8d156fba6426d371f1c394410c64c52e66015455a34a9ad631a7d2bf3754d9fab5a6447a885314db115d4a2a444776ceda",
-      "chunk": "26fc8b7ebabf95f0e5408a8a69199a81da2dc4231520ad56a2d12deb1793bed10f6940f2570848cf9c69a7835c8efa42305787e4fca4eaa7790c5de8b57f117712f6c495b6ee8b4e0df894d5edd4ee053dc3a1648ff05d2d60cff483d062fb1805e0a080b985c04f1b770116ca939652d63543234b717cc0b7e5f36480b923ce18582e4b5cfd181cad0937846e0a6f4d29590859b84c9c401bf9599416d0cf8e0026a2bf23ae204ff3651a3de3000c9602047dfe00742bd9d689eb1eccd30dce1c1badc1df4abc71a30b0e07cc53c32cceb065bd44fd0eabdffb8d7efc37f5821a9912ac476176ab896eef9bb7186c4c7200535f9fdb052aa60d2c5be863fe27"
+      "proof": "HMA4pupE5qRAIU1ogPfX80Yf6wil/N9/Zx2puu2lBbgdJI+uE2Fa2TtD3+DMELw/24NGPBl5h2jeQVJMjSlz0QGEwutnBOQO3lyXMPFZZuzKWjsI3OnIrvyXgNmziP17CXh9D01ojLuvyRtz7KwPHjPfwos4w3rUhElhP7nxrOMFx52DqLX13a7QPaXVgGoq3eVq44rAw3bWBjPRAYB+VB9DhdYPCf8vIGFli//awOZ3GXDwNSrnqge5aNg48OK9EjWCx1tpyD9dtmB6W5AsI2sSZr0sO3v3xIlSY5TldGkq9BLCgMXYtx/59HQnJ26gKhSbWKHhtk6AVzApZRuLRQ==",
+      "chunk": "AjLIubBdWqTkQyHiUw7zRu4BKiDNGCbQ+mkRuCsA7t4kXp77HVUyAqyE+fsxHu4Xc0BJ4pCDyjaptTxhS279XgWbTAGIjN2QcgwHSoI+q3UJlTuWlCc7+SZiwx5lmLGNC6oyS1+XYs9A9CZHSEcp+RNdy0DkWgJHzAamScF6uKYOnLdLy8KpNqr/kIKIopMcGO5uRQd3hmq8kpAGXMOj2RnLl7v0+V+QOl5ruui3NZOoyl7/NhR+JHgi0ZKn0hnNGa2JT9+wPnb88W2b2fGILXjpi9qMBsubxPpBJ3sDEywaUfeVHzu6eg/GG3GjeYJaVUuc/dK3H/XDYrjPzwQ3Fg=="
     },
     {
       "id": "14216312943898601885682343827281797208600602869711895402452384108792628313660",
-      "c": "19114076662389602888793454200788891078373635310684262937363747054323545705208",
+      "c": "3815897792186360282950310386015931307565231121035094297525766631980870668620",
       "l": "16264905542171253535344992244103168994116491405823445246257095926625924904167",
       "r": "16306540034658527937519729857904132971733787342255536139683266810828483654114",
-      "proof": "2b90882af269e52a3addb91c2112e2978a3124c3b24672ef854e69695290acfc1fb8a335d60f41158d98fcdcb0aeec6cd98a6351919bec61107b5a7d5b9c8d7f2b8763571b869d5771f9a2db5ebd7da079e166ca9840cc7d16be9ea9045e66680ba78102d405b356bb6ba84ff4040f3fc7986f7e52c29c39e37ca46f29d10cbc145b9426ea8919c9c68293992da3e4554010b077d6eae009d110a702694bb29001516e09fd707cca78629932d9200f63a81dcdf5f6d7d5a7ee96389941a4d1f527f3662402c14ca27e53d04766e22449e152c88d26a5ea5decb1bdf1fcb17ea72ab8c47737f36c7682547c9745a273f72dc7904aa6b98d8cdf0343e65974ff28",
-      "chunk": "29c0b3b892123522399c0db162b1fd8e3d6035bc791944a97853717d06a537152814601ab6ff8071393c71b892fdb837ab73d0a9d497200bc5e8d654a9b8bba3097d169e54a1728b3c070fc5e03fe42f883f35d5cd1826fdf7216949a3d4b981182777eb20250496073f8b04cf03cf4c8a18b0e42a24f98284277e2f86cd7f631cb557447c6ee61a6d44afc939cbaf77aab32caa02eef1cfa49d3c3de15d7e1210d3a8fcc80dbec1158584d41904f736d41ed692866ff6fa62a2d1685d4ce8a51b757d63af7d12380e9deeaba86efbbc7d9a249ead900f43186d15510c064be120751fb95055ce4819d45f06ce5887a7d6e2fe7f387965c74f668a0d09cf48f9"
+      "proof": "GgqMwXNGY0jqTr/igxE/XZ7Lh2QKGlvFEsPvtvg6hUckcLE5V0SAgJhS6lpgXkc7A/PsJAEfAViVcbZp5WKYdClFuhIfcbcnV++bnqF53r2wEHp1Rn34+1O7q/Fto5hFEsGg0Xc4LDoO5jt34IP5xHgGgx2JvFuS+pZCSmqOoWYsUJzNWQ+20IX270if3DGWTqTWBvK26LyQFlrtWISuyQFMIAeV8paAS47lR1EhL9PhoEX7/0pW1IFVPwIXcFW3ITxkqwlrZc+dpHRPpFb7HH2e/k999Y5lg/H3Vi2MWVoent78U9gUVOGHXkTFB87YWiQsnkF/MFIg6jakjQO4wA==",
+      "chunk": "JyXz3lcSy2TizRj0bkeCTEU6sFpXK5aJ+WxqZoMPt+cmRtADWSAjRrUsHistj9oPovQFrbdng8+NBlm/BTrc6Cnbi0GwHT1OEHRmgn8UpRIwnBgf3pb3H3ycd5trmqfOEmw7FPHK8+Lb+NloDfFq1tFjvyg+l/wtG+aJ6g2k2iMnlt/6Wm9p2YkyC3cWx6+JXJvF88QnI4gRGNYwU/NQfCJa1GaAnGkAbsqWKyI7lWLsYkopeENS0Js5Va4nOYLDAq1Vs+TTBzHvvhomFLnr0x/uPPFkHZWVfgYmxdhEXxIpdEhuOfarICcmAjgEweVfHLaj8hV4q+30+oKxTYXNAA=="
     },
     {
       "id": "21718542602362163495139963209600883655168258672053736991065225730295283541809",
-      "c": "17131881411723888074233482125096336026019948586364174303968178388213606892909",
+      "c": "17452167942277182864941760796180745297465936623021563608743228549347391103941",
       "l": "4095851329958312523412434236236479687633535992465925262431039210653112499103",
       "r": "7762709040971228762261408643174513635213754872177742736381601890905899109639",
-      "proof": "1c01d2d6f1df05afd049917b8c109982db639d734406f49ba51407eec2c074bc157b650f85f22f5e8acf5f841d6460908e9d385d796e14491ecb2d2affae8e8823573cb7102bef71c3a4342692d963f6b6bdce213f2a39709b10132d804b004015f4fb24fc1edcb4bc39e27f2b8dda61b64cb36f5543f98504a82eca7337233609856eb57d97e1d86872ee649f23ecb7a0c9030098fd16f74a47cbc29caa01bc0f6685045ad0a4d2709f4326c28b55424180bc491ffa77c1b9808b05ac2eb8ff02715430350c55d2eba6ecc7ec188f2c3881efb7f8c29baec20e8066bf08cdda2fc4a0cbed84ed5d8a32b70e31ff0a4ce54c8a62dbcde1a5cc4a5d36cc738b57",
-      "chunk": "0c933c47b38002ba4c81785af931beb31c99deed994649e7db1ff23cac6c0a0c11d358c9fa75b8c38fdca8257adc7b103263ac0220553f36e28aaa75f30d8a7b03bb04cd22443c9b9c5fe379f173e82919352f42854a7ec1a91787a514d813272da360c46ba118616f08c6a129ffc39edbd8b1d5e7d66c2266812d7352cb4e1305f7d6c66d199564be9c37e1537aab801ac688103955ae509694a9b9653901442d91dbc2720f0f70d6103ae93e4438c47c28cedb26414d9ce3186a3ddfd18c672fce0339247512ecafaa7b18b0ec0a04574063ec5d5ed1da7c026fcf72ac844d0668e65153998031b19f46d535ea27d49b76d28b9c0c59e5a49d339b7f6807cf"
+      "proof": "LZwWfwNws9mLimZG/5GarTEQzPv5M9LPy6lzqXU9mU8HtXY0AtOMUN9IHjXGx0J0jGnI2FuT5Yg7LRo+60r3qhL1avgdaHPj5mfqyGUIKGpSrEkEdfQCabgD2Jh3bVO4LYPb8rqLf1wwKSOn313KMgRgMqQ9F7TE8c9QOGXgGYAiICL8+tTnVFaAJDIIb42tU41eaa+TeLdXyVzFoc50giJ9CsXZTjVciwIKE5beVAQ2uUwSIc2UCfqArQjZPEngAkwIohOmasza7hxA8dt7h35f9Tc5EvcHKBUfA2D9hworAt36SFUVRO4M3OV/mYKIMrDcD5/NDTNxj9k1eUI22w==",
+      "chunk": "DyidkM7xM0RBEJs7Z7FdGtTsrWcjkpqCfFzhFrKzkzgYveBVl6fhjFZEry6HWHV+Q+4ehgxvO+T2o23IAxT+ZCI9nX+3n5aWsD393XVcIshMZb/vDgABD8E8eX6xmPANLYzvMxeaagSoSpIcRiTldH7iJvbUeBhC+MjjNgclNCQbVmU2tNxqx1jKOnu+LLhUKexGBI08uEJbpisFBhATvR88Gr3MUfQROD+HJuYew8VLzdVbAjaNlVVJqW0/mHLMFX+XYW6atgS2Aj79o5+ZHcm/SBGud/q0+gPzr3iQ2qsmKRXj2ccQAnr/x9kFwpVVeZk63oeCrJRkxTjX/lMdCA=="
     },
     {
       "id": "15988250481960917627760838387279128067274031711666028387021535912271136858808",
-      "c": "11556250983460497531683771824652615881019023626134356638504934628185996505890",
+      "c": "18932659266003121149839609881973308887914374180437114956299123933059750439028",
       "l": "8451744925267787993129127282968159642280453118080408374354249531564112073214",
       "r": "14899129421848607258668697764042794083202142025779943521467307903721251508553",
-      "proof": "03c90c3a423d9deff79186e405f4f2819c5a5122f842fbdb82ec5d51a5d52b6407f7b45a7d3f00c11fb3c02913fc2e49e650e59bcbde1e853047be73c0d6f2162474c1d3e946f1d78f7472c0d8a63c314b79e3990af0fff47cd1a1b29c9051952199a732e080f8fb148132d001df6b616269b9faa3889ec8b717ad50ba097bd11c46a7175f2ef12d890dc34e1b0d5b56e639c808b20f7afa957cf08cacc8ba582813e1b36cfc060931407eb377a2004d97c1158ae83ca849292fe4c0277e2cd3001a255f12a8039f104db248bf6d039cec75bee755b1de41745b612e4908521005923ba49ccae0ab64518e7a158ed5c2db0493366d5bf3c347cb91950f4a1195",
-      "chunk": "221561a7417b6a338efd6be9e93ce855b34dde5a89bac7c9c6c99f8a6827b0100a0281fb50cb3ad071f7b9fbfa2f33280fec2a41dd14437c0e2c8112d0564581103edf4e59e83cbaf14e1cd04a52f4def87bc133155f9edc51325ebdaa2cb0df2f9eb64a808e69ccc64a0f8baaaab11680be5d7b6b8ae4eb6cd4217d7d5f1d6220a0c8a37ac827a1fc7e84124c0cfcd46b252ba2d17cefa008e3770276de81ca0de1ac97e0ad4de21d33c8249b29f686126d575d166d815ce366a46122c051d41ff494660a033b58620e69630120be8bcc14e6d31071a67e8df4a9eb81e03b3a0bbb4336c8043da772c95024725545ccbadee78cc178d32f7c5fb35bde03fd1c"
+      "proof": "CKxTPX4Pit9URdbdIGMMM2f7nC8effZxRDDK9RB8ahQlaZ8NzeuF2pdRVR8sEqjojNlPfjYR0uivuanTDGjBZiWEo+6G5bhen+N3dMx9J4cZ854RfT8LZlT9egDBiVH/FnFn79XVMeWFh+Kaqm/ud23NRUwMFV7ztkapUy3FlxQMmDeTQEab6dyftptxmFODqlMOTyx6H7YhmlOWMGtbsRS/xAal9hmfJX+DTiPYXWVMlteVm75ycOl/gJa0pzNyIAdiGUHHqtET4ktOXvM2nbkUI93UZYbBihT0xrk2SDURDiS6e6YPc7WH5g8LQ86/viLjZy2frB5XFlVpmnfbKw==",
+      "chunk": "C+B09YAZPNtFpwK1P8B01zrQky6wpRg68aGE3ceywDQP1oOMX6uy2Q0K3kRrjSGAgxjQaApaflbVzklwD1EpGSyjaJwHSth7lh0PWz+4ZfErF1khbKjBQJnFUCA/6VOuI+27W4jYzMjOyKspOtU/ouO5RDONevLUoDlUEO/XyzoM4Uxk+Iup+va6X7yol1OH3R8mViVGZVNvxVCIO/PZqCGQC6gH6QmkwXzXcEMd//wGLXHP2+JlMT5SOzC/ikbsGYwj7rqlmjC+wSO1CERPYaOB7Pxk9t58rgSZlt6LyBwhUAnzVZTNWFUihJPXEOJoxtCWYnY+IGBPAMN9OMyTzA=="
     }
   ],
   "bannedMember": {
-  "commitment": "5941130127613706225493036596602071187714781882659953623249969791892599051138",
-  "nullifier": "17918338108772536784593617929514100336447377241018140133534657196640568527286",
-  "kemPub": "grVN3uuFz3CcA6RGNOMyXXWZdOHMimVThNxHZeQt9yubsHWnGSDDDkGOOxEFSBmsHreW2wQ+Vww8ghMz52kajaEDNMoIRDU9NIE2ogYok1ecH7jLw/E4AUYUvilpk8HDnjJrBnEQTUFtxLm67UK+tyJ2jgpoTGkzL+W3xUAO3KIbW+edwzy6H5expwbOuESWQwAp6UgpKHITXdBg+yEyk0FQ5FoaYJhvE6JDpgZhIAY+djG9Q5ihOTphzUJW9RSdraeOXXY7i1pg/bcxJvGqKbY+HnlRqiJdnNVB6CVEOCmbHsqy7CUCT+nF/XA/Ekw+0rXGncuGFWJQABuQnjpXGptTWWwXYudwQKcrlRHKBdOl4rCbZ5I3yWqtx0Gyc9sqtkaQKJqinTPA2RAD82lz8lgSUPAuvVppPlMKs6rAf6J0c5Yibxq5teiRKKU2b0RDP7VsT1IzXKU7YFCZErkHyzJxoORgDekdP5gKpMA6EinLQlDPZ/MpQIiG9ER2YMIsrFI63EOAH1SEj7eYdOpXAsILXELAmoYI4+gAUoDB4PREOguVIKglfawAMWwjJ7QCzLmFuHTAYKZkHaN7gmWRFpZhngwsNOY7I7y9U9Bwa3U1Y+oLJeoz1HKaXvDGdEG0v3saHzd22AwCy5FP6vOYhUkr7afHOLOfizrCjOqy8GhprcM3g6E3Eux/Are3hNsnBGsaaGuu2ItsOwXBlrNwP/QW/mw1sTCWbpEirvcSK1pRKmFcP6vPFrViT+W7dEIBtVB4beJjWKu0IjfIgwlGnwyFSoCaWuBwukhooeIjNaEn1egVcxAj4geIVVBXsFmHgqBE1AjKjAhC6ObFqCUgJcCcVzjKywcpQ8AZ9qpp9TG89ozKppmqM0UPCKxo39IH40GDimk4isNZgEqiNwcvWRS8+QmyQnVUvqdoIHWC/VWviVRGG3ddlVBLoBUFvgQCB8Sk3Ix+4QMDVrtE+GYGfesYWTekl6qe6Xt2bozMSfgRZsp/XEHOVacGoxVc88Z3XJauCuSO+OQFZ5K9Q7MQ10gklsUbkke6AYWbn1lynxKSlBZgp7F4idAtXzdO3bstfmMMbnm3zAAasLdprmsJGptxfaUN6NnFuLvOEfYMGAE/F+tluuKzGLt1EjjIbOtrImoXppey41ICrlTBWId+SGg1DmFiiIA5jHg7xwwQeRtVuZgSdoi/MRRAHJsdgYCMAzpr7WGCI5umT/QqAGNhc7KNcBNDUwUBJuwbaim5uqqYTlwQ27tZjlw4cTp0pbcnqamlJkCQKbiGOdVPyHoCjgDLppxsHJMTJitWRyS10jfAn3k4RKU6xCSno2BwLphHl6SmCjZeRrYI5LyM4EekGwpW8QY0e3LEnMF8hIB2xsM4f5St2+oBHguyLjkPJoirBsa6cyfLBTJ98dKb7+FcJVjGpHAb8JWWZZOL7YTMunIWCVAv/vSyy5nIr3kg6RCXJoIorzFY4+ojYNrJRWhRTHprc+CLVGmZ0IkcAGDLcPRM8KlNofmFJmho37NOK3JWyH0WpHGVAI1s7eUMLpKfMOxwFwrIkihVtZC27WK0S0jKybrymHzipTt+x8hoSmS2vahaBsATzzMJvecutNXnCw==",
-  "ownerPk": "f99f3a6d92c2dd7a8425d720e33b808d74748e003c167a4f53a6da32ddb7102a",
-  "kemField": "3500236024598719909239965522396386177088369099984382517631218563292827043353",
-  "join": "19c8ecc07ac1929015a8fb8f2cf989e8b035a249cbf3cb0474a3647921af26d12530ee6fc4cbb870dd0e29560adb0545e6b4f605c75e3d85388f1ac2ab99036a126e099b5e6259e1a382ae914097cf73f9562bb11ea40d15d4dab8a836412ba72c49d98eecf806d45482749c62d6532dfe4079112e854da20a06a5b989058af126eafa28aac396cf212488b705e292090c9137be41dd11e99597cdbedeb4f018291513a2b040de425b5722c83468cf1f9b703b7e80f3c1cc8d64627cee2814232fbf1b2e416a945ba566c8755ed1c96c61937b88f04c8c1287132769caa87d432aab596d1fba9c3fe7194aae1fdfbbe9463e07ddf227d56ccd49cf33237fd4ef",
-  "claim": "26354a6e884ab76f951fd4456f8d32346beb61976870f3278e3a2c969f16019300c44f6fd19def77566d4f389b7cdb6cb9b71383f864bc5c30c41b0bcb62ca6a11bbaaedfabc8ef8bcf77dcabe1bbe21c6e14699bb2a8567cb40915f92efcda92712d441fd87eb5633f33143010a9907d64a940b72dbff611181c839468cbb040da4ab923eff0a7faf70e571784c368469d8f2b592a16a5674ddfae6490d94c60e4b8950319d507de4b5486f032d3df414d4f6bd1779f5b0dd8b9f35e2f648c429d8b339917a6fd42d31bd949898bfb31b84e553bc6c5c88d6a863dc7fe2020e18d5220c3359076ccfd37558ab1af998fdab7a4a107a7e880dacb1a36b7a01e3",
-  "joinLinkedClaim": "1a242f9f1b308e1293e91760a254611a392939b9762e2efd34f881d6f1f60a780384b627948d5405f597c9006b94a444c30b3e4fedc9a1276523bbfbda354044118965d118761d776ef2d5b482bb3783760efb90ddaaccfca6c7c60c802add10266c1e93d184205ffb8920bc19272f3150b0b750b14248e8bacbcd12cb1f7ef401c601f460d21d36fe51f16307382db34245e3f3e49a8d7ca2ec4dcdb128bd5d255deea28c0acd3d3554c713135ab0379c5c3cd0db57031e5b37976a7c50b6161bb6a4c0dfc7d9b725375b9a2b271c0466f943a01a904bc275f6fe0b85c317fd304a3e084e122fb80f02bb1e7346369a3d4e4f59307af17f4e1c221a6e027e9d"
-},
+    "commitment": "13824123607973742844359010277010208302611305441296714610318342907015277414637",
+    "nullifier": "17918338108772536784593617929514100336447377241018140133534657196640568527286",
+    "kemPub": "grVN3uuFz3CcA6RGNOMyXXWZdOHMimVThNxHZeQt9yubsHWnGSDDDkGOOxEFSBmsHreW2wQ+Vww8ghMz52kajaEDNMoIRDU9NIE2ogYok1ecH7jLw/E4AUYUvilpk8HDnjJrBnEQTUFtxLm67UK+tyJ2jgpoTGkzL+W3xUAO3KIbW+edwzy6H5expwbOuESWQwAp6UgpKHITXdBg+yEyk0FQ5FoaYJhvE6JDpgZhIAY+djG9Q5ihOTphzUJW9RSdraeOXXY7i1pg/bcxJvGqKbY+HnlRqiJdnNVB6CVEOCmbHsqy7CUCT+nF/XA/Ekw+0rXGncuGFWJQABuQnjpXGptTWWwXYudwQKcrlRHKBdOl4rCbZ5I3yWqtx0Gyc9sqtkaQKJqinTPA2RAD82lz8lgSUPAuvVppPlMKs6rAf6J0c5Yibxq5teiRKKU2b0RDP7VsT1IzXKU7YFCZErkHyzJxoORgDekdP5gKpMA6EinLQlDPZ/MpQIiG9ER2YMIsrFI63EOAH1SEj7eYdOpXAsILXELAmoYI4+gAUoDB4PREOguVIKglfawAMWwjJ7QCzLmFuHTAYKZkHaN7gmWRFpZhngwsNOY7I7y9U9Bwa3U1Y+oLJeoz1HKaXvDGdEG0v3saHzd22AwCy5FP6vOYhUkr7afHOLOfizrCjOqy8GhprcM3g6E3Eux/Are3hNsnBGsaaGuu2ItsOwXBlrNwP/QW/mw1sTCWbpEirvcSK1pRKmFcP6vPFrViT+W7dEIBtVB4beJjWKu0IjfIgwlGnwyFSoCaWuBwukhooeIjNaEn1egVcxAj4geIVVBXsFmHgqBE1AjKjAhC6ObFqCUgJcCcVzjKywcpQ8AZ9qpp9TG89ozKppmqM0UPCKxo39IH40GDimk4isNZgEqiNwcvWRS8+QmyQnVUvqdoIHWC/VWviVRGG3ddlVBLoBUFvgQCB8Sk3Ix+4QMDVrtE+GYGfesYWTekl6qe6Xt2bozMSfgRZsp/XEHOVacGoxVc88Z3XJauCuSO+OQFZ5K9Q7MQ10gklsUbkke6AYWbn1lynxKSlBZgp7F4idAtXzdO3bstfmMMbnm3zAAasLdprmsJGptxfaUN6NnFuLvOEfYMGAE/F+tluuKzGLt1EjjIbOtrImoXppey41ICrlTBWId+SGg1DmFiiIA5jHg7xwwQeRtVuZgSdoi/MRRAHJsdgYCMAzpr7WGCI5umT/QqAGNhc7KNcBNDUwUBJuwbaim5uqqYTlwQ27tZjlw4cTp0pbcnqamlJkCQKbiGOdVPyHoCjgDLppxsHJMTJitWRyS10jfAn3k4RKU6xCSno2BwLphHl6SmCjZeRrYI5LyM4EekGwpW8QY0e3LEnMF8hIB2xsM4f5St2+oBHguyLjkPJoirBsa6cyfLBTJ98dKb7+FcJVjGpHAb8JWWZZOL7YTMunIWCVAv/vSyy5nIr3kg6RCXJoIorzFY4+ojYNrJRWhRTHprc+CLVGmZ0IkcAGDLcPRM8KlNofmFJmho37NOK3JWyH0WpHGVAI1s7eUMLpKfMOxwFwrIkihVtZC27WK0S0jKybrymHzipTt+x8hoSmS2vahaBsATzzMJvecutNXnCw==",
+    "ownerPk": "f99f3a6d92c2dd7a8425d720e33b808d74748e003c167a4f53a6da32ddb7102a",
+    "kemField": "3500236024598719909239965522396386177088369099984382517631218563292827043353",
+    "join": "AwOuj8LcuuObnIAi4oeXAqwtCWqzkhlnVO3Ip9O471gYQzH3tSjTV92dnEZn5iPieGfzCrph9fKN32LXbEjojhCUQ+RYp3BhXXExZreBuPe34/DDxRQFdJIdv/SGPXBmLeiGYQA3bSWbt+yw0oXj++gFIKX8ZdN8lBydYXxYtEchXB5ykmYYcQnwJ8EcH7bMgXcZNmyqLikcsVT31Xv77iPR1tVKEehpL2mTxkQQMrjfmmhaQSkVAdQWIYnmaqucHg6sWwhO+QZ1ZRxRZOx47XJVG5zzGuFzAazVVG25hjoDjZCrwauomp+ZA8Xco44VkvE6nCeoQS6OunTc2p3bZQ==",
+    "claim": "C1ahfl3lpnXAzNrqEBsTrmXoqKjPzBXFPp/QbsGZa10fjEuCJtmmEV96IKwbqlq/18Af5Pj9QeUTNTu8LfbaeB/rSjpwkJGdPyF+aTCCLm735sWvGyufT2/t/efqQ4baFKEW2bbCLKVAEKKdCOR1gR0i3hPxddP55Aex9zK+/J8Kcb8LY5uDqu0X/Hl/AMb1y7/m0qRW7oidlwwN6MByBw0CQFrbnWzpY4oEssu1bo3Ci1RZLFQ51h/2D0Ivz9aBL/rHrftotb0gYZsZwawnri2U/fjFlPwrPzsOVz1c6B4avFhlrxQZVNgGaopBRgmn1JdFShSPX32yG04l4hRq6A==",
+    "joinLinkedClaim": "J8lK2+DD/Snw7tVQfXxV2biMmWCwsh0rBxdZHVPYv/oLDQNe1oZePcOhfTj+pAqhB3gw+jXW/XdqO2zM9N9+WgTl0vlp/ug2XPabT4DVqiNMPhLXq++LqO7q6APb9g/oLknHHqZPZcUbeAErdFg3pPNLbeZuIRB8ChCavumikzUkLHN+Lo8YjdOxBfjfaqrDHs27KwLmrWu6FQilTPdCcyJKvdrpAYdeskr1KUsfAX6IcHkWdvDeiCu/QntPzP/YLpmyie9L0LyEAsG6BneUOEfa8iavM1wN7YZ+iiajiGcmCP5286DBCGs5rf2TKjhvq4jJPEBVLjk8i1leWvXUqw=="
+  },
   "firstSealClaim": {
-  "nullifier": "4081382935119963138480991809828232339712707780159744017807608555121544919188",
-  "proof": "1597a07aa5be5b8a096a3230ddacce6d8bde08794275d822c3d9c8d5917b35211b05ea329460bb76b22194059f7fc1a7fefa087ef77b85a5493760f7769e7420291831e76c0a11024ec47ddae4d77039835af978c2ee63524b5504b327efcd1302fc5616122169279d9fc28ca92e6a119c7b235a5d80d4e437734a94b918e4c81ab7e6af0fbe5a2a3f33b6f90d387bcb65f9fde1468cdbe616ec1806e6447c3f2aa5f4fb88c825e3fecc6d15637f2a3bb2aadea81f7bd5d1dfc431fb726e778c20d5ffc499b58d4cbc4b4d98d8cca533765365f2d82b8f4073337f5294bcbaac16e4a9f1f47cbae42d83155a223ad3bfbfba4675449c44b70764d075da66ae58"
-},
+    "nullifier": "4081382935119963138480991809828232339712707780159744017807608555121544919188",
+    "proof": "BJgaCoAUXHrLYmroBGihoEC4LVxbhVWHzyXAQV8V73oXPzeIquyulFbq48NrH+gwDaPCF1e82sFm7TGBUFs9OAeAu/9+vRHSNByKlkqNwWLdWO6dBfQPD/cLC6aP60hXG9aXM5v0ZbeHS7agzDpvaKTtgqc8INcwHyaU1emZEB0iVJoAsE/qEAfy3HorJMh2ZtCYNt2vrvWfljTxjEKPjA2aFnEuYiQSl4Pt6lbsPFix+DeUhcJ63nFwDsJlROGLLeGnQmFHJ8IVp+e4aJcUx8shBUGKyMDhl83WrM42rjgRjAQSMeg6czmh/hGFgx5doQnj5eudCd6omsFbbZBw2A=="
+  },
   "epoch43": {
-  "commitment": "7576723175331687014951659825139363166430075974124755190059949422480248862348",
-  "joinL": "14040888560953989230951255950489289237866252191580452736012033822593792984911",
-  "claimL": "4897369528660325830572516811083431969923879446256019807442798282340481040872",
-  "tag": "8685941813396077728734818099550501174262549351761239463922845408834413716466",
-  "nullifier": "8583464313529770500201573490697196480790290818569058816183669582772536032761",
-  "join": "15eaa10c390407b57d342ff94b4b3b6bb2069d7e16e8885d79a97e14d0a9b79b00400198542e6571af6377c92a2fe4ba1527f918230b65921939409975c0b8780e65f4118415537867633e86f0766786e475db3790bb28053f090ef8c2647e0818c00f7704ed421bd85c5140d5e407df6e8d0cab5ca647f5806a0b097b92cb9220802c13c9ef751f6cbf89093439204f706fb5c9d19e47237edce92135be690e26bf0a8957530251b06cf3643bef7279a241662281d6bc64a4b249692cb895cc12fcf971296e6bfd7e062444b1b2fdb7880b0515751ca0e46ac0369ecd7919cf2f9e4104e46aba1ecd96c5e4454ac90f2ddc1afdab66c44c8c4ca24aa86856cd",
-  "joinTail": "1ae322e5dc07cf6a8f68e08995d116b9983bcd9095b38ada2fe38d6c73aac5e60ec824da2025be385e919e64a688223a956429e728945b5ba70f900296209be728cc482f20c150dc3a4f308a19dad41506c370253da9522205a0be98ec7313480f04c29e44de175431833ee6b824dbc3e5709f6ef27c3c9955e976f448ca361b16fb5251c1686aa3982cc14d9e3e14366d38bd9f1bbce188ece1fe6ac9eb3331075d21c2b8a2579b69123f54e7a3c712db16e54a8138e3fe8ddf38a849ae38331804f817f1af1a70d618dfa590b1be98c8649b925140fc270329e50902a6b7930822b08164e775b2ad9faa9bab76431e1f77d69a84348154745b0f3d7d03e9d5",
-  "claim": "0ae606403cb1dc17faab3e11a75bcd1e4575393d165483a0b6e972a5847ecb9a2ecb2209a5c8eacd7378d75a183118321fdd8152ba6f427246c8ffacf24b6b0d11725c06615a35e3164bc478343fe1c7bfe6d87a6aa37a90c6585b76af994adf10c251b5ab56f7b985e7ed1f26a1f2ab6af300bfafa22ba9cd3ac21a0fd9b52b24895f6b5966723a3a503e467446e5a9b0e71c9f59f2df577ddd90de17e0460f15b76885919353af187dc353cebba5976bc3cd869126ad8a41f0b3a2e68ff4ad172e5d0c0a5d22ee63e8d04162ff65edb503fc0c306153adad505bf6d91a60291eee6d6c44b1eec778c9c8938cece01e9f549ee3fc51cf7fa38550117b2d6312",
-  "oldTail": "19d4f42bd7a8c46016fb91edb84929b126324363bef8b90abd8b5d841c263bfc0d518a5fd61c1f6f477236fae1650fd2703677aab220dc1e12e50c8b8dd195fb17c421fb18a3063f4ad927f711fae4db13621e805087d59b3cd289d11b04af7423f8b02db126c702b4660c70d3535898c86f76df59cac6ca1bec1f23a73746cb2f349a7ac72180cecb47d4625da08ed8720dc3d34f28ed0d1c2d39e2f429b3341324ec1194ecf1d2401b3c822c08ab4df7a4655d86545806baa4282ff9b4f1d30992bb47b9b120f1d7d1d6b9ced95452f24a35a19550231dd4338b555cf8565d2a8487f3fa13b3eb9b0bcf60e97c7304dc9a53bf72a3c2484a74b764bb8f5ac2",
-  "newTail": "21b1ef2dd440d3eb014d390000185775be609dada41471bdc480f64b1c5b29a9023712f1e05f0f2211a11d861335d440cdb360d6e07bf37018f3b704816ef4141bef4f671b7b64594510e866611bc4238a305f9df7fc690fd7fbcf0efd10a30017dbf34ea35029a12b05730f7a1afcaee26b665859748acddffe226cebee8af602b3824212836465025a670406132b8c015234eee1784132120125cc5d74961e05273372c1c7c66d806ba3da85e5fc0fe6bbfe1a41e7f84eb1d79cd9f152ad290aa55ac36810f2406d2fc3414f7f4e347c7b9eefbc733d89c09a6e023c96c341253ada3a03bc79aee02387939ecacf013bbad70d96a02ddfbdb1b9aaa4164ab8"
-},
+    "commitment": "2601283299237401677192390578472121836943809543761731753289472406076738244874",
+    "joinL": "14040888560953989230951255950489289237866252191580452736012033822593792984911",
+    "claimL": "4897369528660325830572516811083431969923879446256019807442798282340481040872",
+    "tag": "8685941813396077728734818099550501174262549351761239463922845408834413716466",
+    "nullifier": "8583464313529770500201573490697196480790290818569058816183669582772536032761",
+    "join": "D4kany/x8yoCnzsZyXUgmTIpJdthhuYFD0IUd/nzsLYP6e1dlMF9TjJlRLuL6gFwEEOrtn+f6UziM+rM4qVu+xJH4UJ1oQEjONcVyu6EEa41OqkQiRHergrGDdh3h1xDGcMZqyRec1C3fP/lIZpIKcK/zx/OVSZIQHYdAo34/MoGeRHLR4t+4mykzmabeORtFtDR97MKk/8cs8QXUfiygBupNbFwGYebE6qHHxiyHDEGsmOD+LPIwSS+dq25/dQdKu/q5Dis+rTnk5YJVk3kuo/Ffez0WMTJSNwqHNtr78sNwowaQ43mmgy0YYbxdDiZ6VFSqZIWFVwntW7P14GSCQ==",
+    "joinTail": "KPa1yCV1kJAFDBekEIKJ6Ncs6ACpri65IkUUYs8Wq0wvH7yTFBacVleZC0CA2oA+s4rhjrTNtFBRHj8DfKttxwP9N7MxMAll4f2txS5wR80Tu+wf42OaWf4ZF3F9ekHVDdDbC3FzLcrS/toZ2AZjMxe2FkU0Hf/nx30OLTm5Y5YOC77AK0COAQuBJY38huoA4cuuESBo2TaevFyAG3tDiBpCrbKfwbF1mFK0RKcCDHsQRheVvYmhtBkObXElISVVFcFkQ2gN5DBOU6MR48VPiN+Q2eg4GEda2f/Z3b39CNsHg9XjBp+6R3siR5ggd0jiwZH711sclrIxvLVuPXuxYg==",
+    "claim": "A9C7lyNnR6VsCmQF+e0OM+Lxa2PU0Rp/KOhp0bYXaTIcTMrwwopW3SkhAnVOATgg4yI7WLIYBUjbwCgPnDQXpyjWpNob6/bejTEp0yZeCXjfC8v4rpoZ7IeMtwHPAeWILsLNgxasAeoliFlgWSbqSC6JTxgJCuqPtvB1l20fpv8dpX4Tk7orUMcMkfOzljI3M5GNIexPsHE9YAPlHyrjyC+bCSkyBqbDU4rhKyhhD0L4QdwH9To8lz4gb5PQ4zqjIV2cFJjhdFdxf2GjIXnaj/CLU3Yuw7DYvhNfv9N4Dr0K9bdawcFEkCQqtrTXrDbj4tYBgKieqoz5mohVKQeOpw==",
+    "oldTail": "JcLc1ojLF/eNISD+1t8JdvOqhuD+DPGXJfZruHRdhLQDs+Z7DhzV/znUo4wozlwfHKN/mqv0Y+4FlPkFKOL02Ru0GIVYmeYS5sd1rigdbaxuD3r2JfkWxpMAB5vWSV7YGZbk0bKk4WhdJ0OWpQQb+bxzRR9vWhQYqzzbjH6NpzoA4qSytehUs85g6YLYIQn70un2Jptu+arhtOkcY6IXlSHkc4+38AHK1rPMmvXs9Rw+G2MKGcJmoRiwImLTR6/zLuq7eRFnDbyuWT/XRFjp1E1hKPgm8GzeziIYGfAtA+0HOq6YjpnUlm2UG//nD+vDUZRG65ONymVFYr3FX7sUWA==",
+    "newTail": "E4yfEHgjGrGiwAWyTNaoiNkv26BM31m2C0UYAYiiFooW+8/SRqQYnw+T2+9Q1YYaq9kuIaOeBcynVLtYGibbKAjCPMyo2lDuSa7DZr1gd5PJeEOFZmYTYsYeoJSNtibNLkwuRvb37QI/VIbifH7Oav3mHM0+QiPkmHi/1ug36sonlFJqUECmS/PMFutzzJPKoEmcWZ99hm/sT6qvlZaFwwHT+9xrwEnR8QRYrTMLYX63ELNG3etqGAIjsUblziX4G8ovitep2j+L2T1ggS4g7ZFTmoSpFy3a5yKrJbaR+gYH4v7WzpLc2+XDeKOK54BHOkeYvJKsXW6DdHMY/81Fpg=="
+  },
   "claimChunks": [
-    "0d950757b410a9071810ec6bad46317ecda8045d358e7b036521f2ea952e864e13c14f55550bd5e19de92a9ee3e8c551af7c8b65da570890f11d1c6bd04dfdf801acaaceaa0a52424ff9b5383acca088727ad7266227f5a43122992cce95b440019375c603d3e7ef352f0331c0ce59ace84844d9fc5bb37706f7aaaa21460905146f6a53c1b55f1abec8cdd05b2aba83c6151f01a3dda6082f76bf6c6c85c4fe0f3780f13cc494228b8e0fe2d97fe0be1c9a71ec1d0e3589f4690f82c667f6851c80ddebdcf30dbcb5219bd3f2a6b35de0c8a6e5d06edf9de19d88040e51980c2094cd126c7158830863d9203009623ff1a37258326f038177d771209ec47f57",
-    "12fa01238a1dbc45076f94c527c1e25cad9245279714e67ba8c841e30fbf67b119b6605323774a88415679f3d473cdfb404973d9e8254c501517b1b1cbc5a27228805e77939a5262f895df5e984f8bff19ed4acf41d239a4f2c4a52838fd6e2d201ed92b6ed7e0d68b524428e97ce8f15e8cd37aed96d3be0ff171e78e4dbc210dd72a8d7d1eb00a63c3274af62b8ecac4f28a725f897c92938cc2ec4ecd46fc21540c11b47ea7b143648e702c7d50f713dc92dc80be740e0bc7fb6c496432df14e67d96acf14fcd8c73b0dd661038f90dccdf0e10e0c3e4c916a727a989a19e01448c3d6f71a44b748a9bcd3c48ebaa26c804b66f37e344e040654d22418792"
+    "FzjwjIZeX2GaovUesyON2ooFwSrhtthmBQ28Kh5V5XoJCJKrbNvd4HceknhW8t+8nJILkaYpEa/tKmEQHb6IHiFaFF2uvgqTvQ3z4ywRxfs+Z+zpVkg4cMHEzU3EvJJGI+hbGptk1xURepbjugDAt18gpz1UFtD+aD66GLbNw+Esam6jeW0hx2tSQMMOLntGlKmiYUdFsDUI6mEcpgJiFio9rIZGqUQGRDDkeniGjMM7U8W8Vn7nUE0WkS84w3RHJs5xtICJz8GJ1IQhWFcC+3VG02+cHgDziW5fF+Uvk1gXOk0LkLEXOK65xLom7SxSqillHyjSWLAcf24E/mc6Ag==",
+    "Cwa7+kbRAiY7Sd+gUCWF8OQZ2z+dTXsAw6pyEu7qUlwnV7hkPC37Gc5MtjLvhqjt1fhWDY+kcDHm5e5JcmAJ5wjZawxESyoYEoZsRDhgD3Sn4tyjZoJBo+4CyBVNllqYENUtmqJ/c0ALvQ57QobnxB84yefyrQDIhruRUZWB2sAVFn8TB8z2YdX1evqvWk/TgFJ854PK60oWB5nGSRYCzRki6AwA9o3lE80DL90R4YfJjWcCXSiZ3SKf2RHhcOBzCH1zYmb1SLdf/2cjNTb0p2enPJ+TGBVFkHX+JftmXuoudwogzhbGiESBnGeHhqku1iqBwWIA7vm0rFE1W9aZzw=="
   ],
   "wrap": {
-    "nullifier": "9008074427009156294454486216972237327565688527363907021899289735411705628772",
-    "proof": "2edc1ef693cddafa7cf0532248e7685f55bc6f7d9bc767e929eb333e8c27c1751812279e2e06d08db1688d999a93d2b23d108697e5c20abc8765d3e4a6e77429245969970c7f703067a138489c10f0c1857e3ed0382ecfe569710f3188b6865e2c57eb4c188258e765569b66f00a250133844b01b1c49f5c6da84ca9149d6ba61c69d0ba1d3ced1fa520cdb16bdc7480bf33f7960ea5f86692e3325468dca4d70851f691d4cc7672a24d91996c8dac640c0710af61f26315b981b04f37c3aeaa0c9a795a3028cae21fb0161413bc911b48d51e88fa048b4d9260f87a6c74b9290da72b7a0ea709d796d41df4dbf9b360b70c582158c7774d899ad1f71f940ec3"
+    "nullifier": "14208674888186656022231357835393210280764646985318959751278623555749893734151",
+    "proof": "ID9tVp8UHmbkWTHjdlz1UticJVdmdr0xHZJ202+hWHgsKYFsPjFi5VV+TiBOJoYROen69As1odxTJD526sP0Twq5lzj2AkGOn2l8RhKezn8aIX0TiKGXwYdrRKmNQzU5Jn79UnEXepPq9qb/usNaDHqnI0NWW8wFbUMGJhUrFoYkBJf/7ZIPO86I7GDqVJHJI6I/JTvEi3TZBdZIufvKJw41tNrV29CfQkFD8mh/ihWO0KTYy3F2wYpakr/q406BIeHluEvT3H17qsIaSonasAPkj3f7OgoOyBFAX1PAuiUntAjDgHL6coJNS4o65tGPNGyi6k/TTJK+RspkS0n58Q=="
   },
   "vote": {
-    "nullifier": "7265867724511702588038405702009900138352865066000787935569281824326611655984",
-    "proof": "0b30b72054d224f8f679cb0a67f8387615d66457ec9f31fb0c83ac6a35a60a36133af2b5bf95781aa30ac43829732b4c8f68be4d239453cc9787a810d23dafe82c8aab02b4c56217de711233c27a264020c2745806b6795465715bccb979f4e224f7a9b06a36973675a0b4ae87dba381428157682ecabae3d47edab61de71ae00209e93de3b554fbe6cdef01bc7c75a13b260fb285bc8ce9cc936bb5c8be551d142dab1e24885d99cae8fe510aee10fedd3289fd78e199b05352106ee563565a2dfc988e2b87a1477c9f060722d68cf6dc5edf46aea0a49bf0ef74556f43811221e210d0fa5faef9e03a88faa1c889fd670a393774fda7cf3c0ebe207121c9d5"
+    "nullifier": "12361147355396446055208559096151525831827504269548817801258771875024213019301",
+    "proof": "HInRIrCKZN5OD0S72DBRr+KinuveuTtFW+KQ8HZe+EknJ+HRYu6C/PIETtNzgzLPt5e/jquE1OXjdb7u6IOXRSXiJduZjK3/mNZ3trOloNOwOQO0BKeedfGgXBP3FUBLH9gLBHK/Of4JzpK+aGi3etDlxBoa/Sbs1zw4mXdmeUQHC08BlsS/YH/fVT71yHjq0bbWDOeBDe/rNWyB0X9dZR3yUkcIovuvOcaA+1D3rXNMdKS49y55r+e5naOGYwkuIjLQB01CG+50b3SIQ++zMotYmsP0ALG4XtUog4cm4CUGewMyfTYGrL/pvSiMoXxM+czMCCdtlZoANMIEpdAq5Q=="
   },
   "competitor": {
     "inputs": [
       "990",
       "13124377761796623248619485611217964140973071684404030944861882239331079112416",
       "1421566182315866512039178183227932180377449768377293526111272021772212560754",
-      "18404073781027201600853444607275833456322826267994323697886831065309528870815",
+      "10784067647169671216676482612252452548620490350171640392197872294597037966562",
       "13309944645618809996662060256778036562008259151326544355648642869312547178679"
     ],
-    "proof": "2bd68af9a1323483122a10263822629a3336108dea8fbfaaa37e0f3ae47e32821eaba824da635c9a131c72df526d89eee742b4e518236000be3143f25706339d0bbfba5c5a14dac61db7f1b61230b14ff24dbc845dd2f85019dbdc360399e8f0166aaa4967f26dad149ca8befd5030be6cbe0ee7636130cd12bd9f08269760692d7fcb7bd7092dcf032fc1eb1499e22330fc71df8cfadec49842166f5fc0c11a0905a6c47d10655a10bac1292da4dc96b52834bd51c634e61ff7bb04dcf6b4cd2e86aad391a522f0c8c37b4d0d94359c7cb878cbbd68749e877e626c2f6849e61563cbae814baa0d5d5f45b67e3112eddd1876cb44d27570d2f862e22fe8708a",
-    "chunk": "15bdaf34e65ddbb76fea0bc682cd61597bda022ffad0fed59fa3df44bb3fafc50ca55eb7c0d1e18d0d57de1f179c317cf9546a38ac5d5287d8bf939bf15bc22b0329da352be058f22ff23a0f3999e5c97aacfbce918de7836f6b3f7a5e76dc320054da0a31570c07a74641f6cbcec5418ae98c56c94c3649bf1602cc56c8bc482c39b3182fddc3b67cbbd1ea4458a195de75ad15c77efad088ec2fd2a34a088c0e4abfea62aef48597f0e8a84decd157a61d117099ec1b216cb8a1a91b22de1e180873d61e4936ca446742e871e9e5701ac770950c16a90da6c388126d1220fd0297e9b04fd33d7e883c205248b200b6282d0d48f7f9d5b5a3535b4a922e7cff"
+    "proof": "L0CHzWvIUpSqQ/1AvL40mU4JE5tepXwh7eAL8UIRyuYm7UCI+6iy/Ct/+w9W1MpdWpHCl+vLT+bU5uTWWTWxJBFT9fmGzOU/GONDPj1p6aa3zfNcuYp/GgKxwnilA8s7Cc1SRMCfpKMrGTgEK8Qzfc7S2O7jJpHR8gsS5Hy75QwJ9jStUdWpDTCzDLReTsgUMDPA6o6Y1fwuRE7dcDL2vB6WdHBhaMJXFNuMjn5E3r1QZwfKqKHP+Do48LAEFb0tJ4Qm6bqINJ9mQ59VInBjoegxWBDvKIlA0ZGu6lSB9B4XDGpySWesS9cJniQ7hWHxE430KfR+OG0cU6/4r0YV7g==",
+    "chunk": "JO0EHGaoJo4NO1cUuIjDybdgY8nq8hj2S+NoFI59+jwaFbFatEprEJ8Cm73iBu/qu+qGssREusVcQgtibfyoKAsmsVoTyPlnPVoZdcIYOTglCmct73cE+ZhbYhTPOU2BHcuRrjTeboD1t/bNDpzxiDAfjUJhZVmu1cUOtXrr5bgezOUSNIFLYNm/GeBGWUt/drIvg4hrOSv9U36jQSTegRVjz/TYPH4Hk+6i7FvNH0s9mYUtgXgqTJMzvwyUx8AUK+rV3B2Ebp3t99rWfGfUs7mlJ4URzqKNKpiYJbzJJnwsvJfLGPjYs3zaH8cZCmyQFXiGIXTliM0Xzc6/yatTwQ=="
   }
-}"#).unwrap()
+}"#)
+    .unwrap()
 });

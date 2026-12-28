@@ -1,25 +1,57 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import * as semaphore from '@semaphore-protocol/proof';
+import * as snarkjs from 'snarkjs';
 import * as v from '../../sdk/v2/index.mjs';
 import { d, e, inputs, keys, vectors } from './fixtures.mjs';
 
 const entropy = v.wireHex(inputs.entropy);
+const skipLocalCircuits = process.env.PROXENY_SKIP_LOCAL_CIRCUITS === '1';
 const options = { entropy, deploymentId: d, epoch: e, enrollmentMembers: keys.commitmentMembers, scope: '7654321', message: '1234567' };
-for (const [field, message] of [['nullifier', 'Unexpected Semaphore nullifier'], ['merkleTreeRoot', 'Unexpected Semaphore membership root']]) {
-  test('proveSemaphoreMember checks the returned ' + field, async t => {
-    t.mock.module('@semaphore-protocol/proof', { exports: { ...semaphore,
-      generateProof: async () => ({ ...vectors.semaphore, [field]: '0' }) } });
-    const prover = await import('../../sdk/v2/prover.mjs?signal=' + field);
-    await assert.rejects(prover.proveSemaphoreMember(options), { message });
+async function memberProofOrStub(opts) {
+  if (!skipLocalCircuits) return v.proveMemberGate(opts);
+  const scope = BigInt(opts.scope);
+  const nullifier = String(v.deriveMemberNullifier(scope, BigInt(keys.secretScalar)));
+  return {
+    merkleTreeRoot: keys.commitmentRoot,
+    nullifier,
+    message: String(opts.message),
+    scope: String(opts.scope),
+    proof: vectors.memberGate.proof,
+  };
+}
+for (const [idx, label] of [[0, 'merkle_tree_root'], [1, 'nullifier'], [2, 'message'], [3, 'scope']]) {
+  test(`proveMemberGate checks public signal ${label} returned by snarkjs before emitting proof`, {
+    skip: skipLocalCircuits && 'local circuits excluded',
+  }, async t => {
+    const realFullProve = snarkjs.groth16.fullProve;
+    t.mock.module('snarkjs', {
+      exports: {
+        ...snarkjs,
+        groth16: {
+          ...snarkjs.groth16,
+          async fullProve(...args) {
+            const out = await realFullProve(...args);
+            const bad = [...out.publicSignals];
+            bad[idx] = '0';
+            return { ...out, publicSignals: bad };
+          },
+        },
+      },
+    });
+    const prover = await import('../../sdk/v2/prover.mjs?signal=' + label);
+    try {
+      await assert.rejects(prover.proveMemberGate(options), { message: 'Unexpected member_gate public signals' });
+    } finally {
+      await prover.terminateProver();
+    }
   });
 }
 test('postContent checks each proof signal against the signed statement before posting', async t => {
   let corrupt;
   const state = { deploymentId: d, epochRecord: () => ({ enrollmentMembers: keys.commitmentMembers, sealRoots: [BigInt(keys.commitmentRoot)] }) };
   t.mock.module('../../sdk/v2/prover.mjs', { exports: { proveJoinGate: v.proveJoinGate, proveClaimGate: v.proveClaimGate,
-    async proveSemaphoreMember(options) {
-      const proof = await v.proveSemaphoreMember(options);
+    async proveMemberGate(opts) {
+      const proof = await memberProofOrStub(opts);
       return corrupt === undefined ? proof : { ...proof, [corrupt]: '0' };
     } } });
   const { postContent } = await import('../../sdk/v2/client.mjs?content-signals');
@@ -45,8 +77,8 @@ test('postAnonymousContent enforces kind, target, privacy, and proof signal guar
   let corrupt;
   const state = { deploymentId: d, epochRecord: () => ({ enrollmentMembers: keys.commitmentMembers, sealRoots: [BigInt(keys.commitmentRoot)] }) };
   t.mock.module('../../sdk/v2/prover.mjs', { exports: { proveJoinGate: v.proveJoinGate, proveClaimGate: v.proveClaimGate,
-    async proveSemaphoreMember(options) {
-      const proof = await v.proveSemaphoreMember(options);
+    async proveMemberGate(opts) {
+      const proof = await memberProofOrStub(opts);
       return corrupt === undefined ? proof : { ...proof, [corrupt]: '0' };
     } } });
   const { postAnonymousContent } = await import('../../sdk/v2/client.mjs?anon-content-signals');
@@ -186,7 +218,7 @@ test('postAnonymousContent enforces kind, target, privacy, and proof signal guar
 });
 test('joinEpoch supplies a fresh proof link nonce for each enrollment', async t => {
   const nonces = [];
-  t.mock.module('../../sdk/v2/prover.mjs', { exports: { proveSemaphoreMember: v.proveSemaphoreMember, proveClaimGate: v.proveClaimGate,
+  t.mock.module('../../sdk/v2/prover.mjs', { exports: { proveMemberGate: v.proveMemberGate, proveClaimGate: v.proveClaimGate,
     async proveJoinGate({ linkNonce }) { nonces.push(linkNonce); return { link_tag_l: '1' }; } } });
   const { joinEpoch } = await import('../../sdk/v2/client.mjs?join-nonce');
   const state = { deploymentId: d, epochRecord: () => ({ admissionTreeLeaves: keys.directoryMembers, frozenBans: [] }) };
@@ -199,7 +231,7 @@ test('claimPersona derives a deterministic personaSeed by default and reuses the
   const seenAuthKeys = [];
   t.mock.module('../../sdk/v2/prover.mjs', {
     exports: {
-      proveSemaphoreMember: v.proveSemaphoreMember,
+      proveMemberGate: v.proveMemberGate,
       proveJoinGate: v.proveJoinGate,
       async proveClaimGate({ personaPkField }) {
         return {

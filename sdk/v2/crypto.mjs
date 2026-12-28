@@ -1,5 +1,4 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
-import { pow } from '@noble/curves/abstract/modular.js';
 import { bytesToNumberBE } from '@noble/curves/utils.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { hmac } from '@noble/hashes/hmac.js';
@@ -33,16 +32,12 @@ export const TAG_TERM_SK = 2n;
 export const TAG_BAN_TAG = 3n;
 export const TAG_LINK_TAG = 4n;
 export const TAG_CLAIM_NULLIFIER = 5n;
+export const TAG_EPOCH_COMM = 6n;
+export const TAG_NULLIFIER = 7n;
 export const DEPLOYMENT_PREFIX = 'proxeny-deployment-v2';
 
 const hkdfSaltBytes = sha256(utf8ToBytes('introducer/hkdf/v1'));
 export const HKDF_SALT = hkdfSaltBytes.slice();
-
-const BASE8 = [
-  5299619240641551281634865583518297030282874472190772894086521144482721001553n,
-  16950150798460657717958625567821834550301663161624707787222815936182638968203n,
-  1n,
-];
 
 // --- Digests & HKDF Key Hierarchy ---
 
@@ -226,7 +221,7 @@ export async function openPrevKeyWrap(wrapKey, wrapped, deploymentId, epochNum) 
   return new Uint8Array(await crypto.subtle.decrypt(params, key, wire.subarray(12)));
 }
 
-// --- BN254 Field Values, Poseidon & BabyJubjub ---
+// --- Field Values & Poseidon Hash-Only Identity ---
 
 export function deploymentHash(deploymentId) {
   return reduceFieldOrder(sha512(canonical([DEPLOYMENT_PREFIX, deployment(deploymentId)])));
@@ -239,56 +234,25 @@ export function banSentinel() {
   return BAN_SENTINEL;
 }
 
+export function signalScalar(value) {
+  return reduceFieldOrder(sha256(canonical(value)));
+}
+
 export function deriveDirectoryId(dHash, s) {
   return poseidon3([TAG_DIR_ID, field(dHash), field(s)]);
 }
 
 export function deriveEpochSecretScalar(dHash, s, epochNum) {
-  // Mask to low 250 bits matching Num2Bits_strict + Bits2Num(250) in Circom.
-  return poseidon4([TAG_TERM_SK, field(dHash), field(s), epoch(epochNum)]) & ((1n << 250n) - 1n);
-}
-
-function modFr(value) {
-  return ((value % BN254_R) + BN254_R) % BN254_R;
-}
-
-function addEdwardsProjective([x1, y1, z1], [x2, y2, z2]) {
-  // Complete projective twisted-Edwards addition so one field inversion suffices at the end.
-  const zz = modFr(z1 * z2);
-  const xx = modFr(x1 * x2);
-  const yy = modFr(y1 * y2);
-  const dxy = modFr(168696n * xx * yy);
-  const minus = modFr(zz * zz - dxy);
-  const plus = modFr(zz * zz + dxy);
-  return [
-    modFr(zz * minus * (x1 * y2 + y1 * x2)),
-    modFr(zz * plus * (yy - 168700n * xx)),
-    modFr(minus * plus),
-  ];
-}
-
-export function babyPbk(sk) {
-  const scalar = field(sk);
-  let point = [0n, 1n, 1n];
-  // Fixed 254-bit schedule; note JavaScript BigInt itself provides no hardware timing guarantee.
-  for (let bit = 253n; bit >= 0n; bit--) {
-    const doubled = addEdwardsProjective(point, point);
-    const incremented = addEdwardsProjective(doubled, BASE8);
-    const mask = -((scalar >> bit) & 1n);
-    point = doubled.map((coord, idx) => coord ^ ((coord ^ incremented[idx]) & mask));
-  }
-  const invZ = pow(point[2], BN254_R - 2n, BN254_R);
-  return [modFr(point[0] * invZ), modFr(point[1] * invZ)];
+  return poseidon4([TAG_TERM_SK, field(dHash), field(s), epoch(epochNum)]);
 }
 
 export function deriveEpochCommitment(dHash, s, epochNum) {
   const sk = deriveEpochSecretScalar(dHash, s, epochNum);
-  return [sk, poseidon2(babyPbk(sk))];
+  return [sk, poseidon2([TAG_EPOCH_COMM, sk])];
 }
 
-export function semaphoreScalarAdapter(dHash, s, epochNum) {
-  const [secretScalar, commitment] = deriveEpochCommitment(dHash, s, epochNum);
-  return { secretScalar, commitment };
+export function deriveMemberNullifier(scope, skE) {
+  return poseidon3([TAG_NULLIFIER, field(scope), field(skE)]);
 }
 
 export function derivePersonaTag(dHash, s, tagNonce) {
@@ -600,16 +564,12 @@ export function adminWrapBatchSigPreimage(d, e, authSeq, batchNonce, recordsDige
     digestHex(recordsDigest)];
 }
 
-function signalDecimal(value) {
-  return bytesToNumberBE(sha256(canonical(value))).toString();
+export function wrapBatchScopeScalar(d, e, batchSlot) {
+  return signalScalar([...epochInfo('proxeny-wrap-batch-v2', d, e), String(unsigned(batchSlot, 15n))]);
 }
 
-export function wrapBatchScopeDecimal(d, e, batchSlot) {
-  return signalDecimal([...epochInfo('proxeny-wrap-batch-v2', d, e), String(unsigned(batchSlot, 15n))]);
-}
-
-export function wrapBatchMessageDecimal(d, e, recordsDigest) {
-  return signalDecimal([...epochInfo('proxeny-wrap-batch-msg-v2', d, e), digestHex(recordsDigest)]);
+export function wrapBatchMessageScalar(d, e, recordsDigest) {
+  return signalScalar([...epochInfo('proxeny-wrap-batch-msg-v2', d, e), digestHex(recordsDigest)]);
 }
 
 export function keyWrapAad(d, e, claimSeq, kemPubField) {
@@ -644,7 +604,7 @@ export function migrationOriginPreimage(governanceValue, newOrigin) {
 
 export function pollVoteStatement(d, e, pollIdBytes, encryptedChoiceBytes) {
   const poll = digestHex(pollIdBytes);
-  const message = signalDecimal([...epochInfo('proxeny-vote-msg-v2', d, e), poll, encodeBase64(encryptedChoiceBytes)]);
-  const scope = signalDecimal([...epochInfo('proxeny-poll-v2', d, e), poll]);
+  const message = String(signalScalar([...epochInfo('proxeny-vote-msg-v2', d, e), poll, encodeBase64(encryptedChoiceBytes)]));
+  const scope = String(signalScalar([...epochInfo('proxeny-poll-v2', d, e), poll]));
   return [message, scope];
 }

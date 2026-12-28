@@ -70,13 +70,19 @@ impl WasmVerifyingKeys {
         join_json: &str,
         claim_json: &str,
         ban_chunk_json: &str,
+        member_json: &str,
     ) -> Result<Self, BridgeError> {
         Ok(Self {
-            inner: Arc::new(parse_vkeys_json(join_json, claim_json, ban_chunk_json)?),
+            inner: Arc::new(parse_vkeys_json(
+                join_json,
+                claim_json,
+                ban_chunk_json,
+                member_json,
+            )?),
         })
     }
 
-    /// Serializes the three canonical SHA-256 digests of the verifying keys as a JSON array.
+    /// Serializes the four canonical SHA-256 digests of the verifying keys as a JSON array.
     ///
     /// # Errors
     /// Returns a structured `BridgeError` if JSON serialization fails.
@@ -93,13 +99,19 @@ impl WasmVerifyingKeys {
 
 #[wasm_bindgen]
 impl WasmVerifyingKeys {
-    /// Parses the three snarkjs Groth16 verifying keys (`join_gate`, `claim_gate`, `ban_chunk_gate`).
+    /// Parses the four snarkjs verifying keys (`join_gate`, `claim_gate`, `ban_chunk_gate`, `member_gate`).
     ///
     /// # Errors
     /// Throws a JS Error whose message is serialized `BridgeError` JSON.
     #[wasm_bindgen(constructor)]
-    pub fn new(join_json: &str, claim_json: &str, ban_chunk_json: &str) -> Result<Self, JsError> {
-        Self::from_json_strs(join_json, claim_json, ban_chunk_json).map_err(|e| to_js_err(&e))
+    pub fn new(
+        join_json: &str,
+        claim_json: &str,
+        ban_chunk_json: &str,
+        member_json: &str,
+    ) -> Result<Self, JsError> {
+        Self::from_json_strs(join_json, claim_json, ban_chunk_json, member_json)
+            .map_err(|e| to_js_err(&e))
     }
 
     /// Returns a JSON array of the three verifying-key SHA-256 hex digests.
@@ -1375,6 +1387,7 @@ mod tests {
             &serde_json::to_string(&vectors["vkeys"]["join_gate"]).unwrap(),
             &serde_json::to_string(&vectors["vkeys"]["claim_gate"]).unwrap(),
             &serde_json::to_string(&vectors["vkeys"]["ban_chunk_gate"]).unwrap(),
+            &serde_json::to_string(&vectors["vkeys"]["member_gate"]).unwrap(),
         )
         .unwrap();
         (wire, vkeys, genesis_str)
@@ -1523,6 +1536,73 @@ mod tests {
     }
 
     #[test]
+    fn poll_seal_without_bound_vkeys_rejects_instead_of_raising_alarm() {
+        let (wire, vkeys, genesis_str) = load_wire_vectors();
+        let mut state = WasmProtocolState::from_genesis_json_str(&genesis_str, &vkeys).unwrap();
+        let steps = wire["replay"]["validSteps"].as_array().unwrap();
+        let mut before_poll = None;
+        for step in steps {
+            if step["name"] == "poll_seal" {
+                before_poll = Some(state.clone_state());
+                break;
+            }
+            let raw_leaf = hex::decode(step["leafWireHex"].as_str().unwrap()).unwrap();
+            let aux_str = if step["companions"]["aux_json"].is_null() {
+                None
+            } else {
+                Some(serde_json::to_string(&step["companions"]["aux_json"]).unwrap())
+            };
+            let blobs_str = serde_json::to_string(&step["companions"]["blobs"]).unwrap();
+            state
+                .apply_leaf_raw(&raw_leaf, aux_str.as_deref(), &blobs_str)
+                .unwrap();
+        }
+        let poll_step = steps.iter().find(|s| s["name"] == "poll_seal").unwrap();
+        let poll_leaf = hex::decode(poll_step["leafWireHex"].as_str().unwrap()).unwrap();
+        let poll_blobs = serde_json::to_string(&poll_step["companions"]["blobs"]).unwrap();
+
+        // Drop bound keys to simulate a state opened via from_genesis_only reaching a PollSeal leaf:
+        // must fail closed with Rejected (NOT a false InvalidPollSeal compromise alarm).
+        let mut unbound = before_poll.unwrap();
+        unbound.vkeys = None;
+        let err = unbound
+            .apply_leaf_raw(&poll_leaf, None, &poll_blobs)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BridgeError::bad(String::from("Missing pinned verification keys"))
+        );
+    }
+
+    #[test]
+    fn genesis_rejects_missing_and_unknown_proof_system() {
+        let (wire, _, _) = load_wire_vectors();
+        let mut bad_ps = wire["replay"]["genesis"].clone();
+        bad_ps["proof_system"] = json!("unknown-proof-system");
+        let bad_ps_err = parse_genesis_json(&serde_json::to_string(&bad_ps).unwrap())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                &bad_ps_err,
+                BridgeError::Rejected { status: 400, message, .. }
+                    if message.contains("unknown variant `unknown-proof-system`")
+                        && message.contains("expected `bn254-groth16`")
+            ),
+            "unexpected error on unknown proof_system: {bad_ps_err:?}"
+        );
+        let mut missing_ps = wire["replay"]["genesis"].clone();
+        missing_ps.as_object_mut().unwrap().remove("proof_system");
+        let missing_err = parse_genesis_json(&serde_json::to_string(&missing_ps).unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(
+            missing_err,
+            BridgeError::bad(String::from("Missing required genesis field: proof_system"))
+        );
+    }
+
+    #[test]
     fn slice_b_boundary_guards_pins_and_projections() {
         // Explicit null verifying_key_digests and empty/null aux_json must fail closed.
         let (wire, vkeys, genesis_str) = load_wire_vectors();
@@ -1661,10 +1741,10 @@ mod tests {
         for missing_key in ["recovery_root_pk", "initial_epoch", "directory", "bans"] {
             let mut stripped = wire["replay"]["genesis"].clone();
             stripped.as_object_mut().unwrap().remove(missing_key);
-            assert!(
-                parse_genesis_json(&serde_json::to_string(&stripped).unwrap()).is_err(),
-                "expected rejection when {missing_key} is omitted"
-            );
+            let err = parse_genesis_json(&serde_json::to_string(&stripped).unwrap())
+                .err()
+                .unwrap();
+            assert!(matches!(err, BridgeError::Rejected { status: 400, .. }));
         }
 
         // bind_replay_verifying_keys rejects unpinned genesis.

@@ -7,12 +7,12 @@ use ed25519_dalek::SigningKey;
 use light_poseidon::{Poseidon, PoseidonHasher as _};
 use proxeny_core::{
     crypto::{DeploymentId, canonical, digest, hash_value},
-    groth16 as semaphore,
     v2::{
         crypto as c, groth16 as g, payloads as p, pow, state, state_log as log, tlog,
         types::{
             AdmitKind, AuthSeq, AuthorityGovKind, BanEntry, Bn254Scalar, Ed25519PubKeyBytes,
-            Ed25519SigBytes, Epoch, Handle, LogSeq, ModerationKind, PersonaSlot, Sha256Digest,
+            Ed25519SigBytes, Epoch, Handle, LogSeq, ModerationKind, PersonaSlot, ProofBytes,
+            ProofSystem, Sha256Digest,
         },
     },
 };
@@ -163,7 +163,6 @@ fn hierarchy_and_board_secrets() {
     let s = c::derive_root_secret_s(&entropy, &d).unwrap();
     let dh = c::deployment_hash(&d);
     let (sk, commitment) = c::derive_epoch_commitment(dh, s, e);
-    let (x, y) = c::baby_pbk(sk);
     let dir = c::derive_directory_id(dh, s);
     let dir_members: Vec<_> = list(&k["directoryMembers"])
         .iter()
@@ -215,8 +214,6 @@ fn hierarchy_and_board_secrets() {
         (dir, &k["directoryId"]),
         (sk, &k["secretScalar"]),
         (c::derive_epoch_secret_scalar(dh, s, e), &k["secretScalar"]),
-        (x, &k["babyPbk"][0]),
-        (y, &k["babyPbk"][1]),
         (commitment, &k["commitment"]),
         (lean_imt_root(&dir_members), &k["directoryRoot"]),
         (lean_imt_root(&comm_members), &k["commitmentRoot"]),
@@ -476,10 +473,11 @@ fn expected_leaf(class: usize, header: log::LeafHeader) -> log::StateLeaf {
             nullifier: scalar(&k["nullifiers"][0]),
             link_tag_l: scalar(&k["claim0L"]),
             merkle_root_e,
-            claim_proof_digest: Sha256Digest::from_hex(&digest(&raw(
-                &FIXTURE["gates"][1]["compact"],
-            )))
-            .unwrap(),
+            claim_proof_digest: serde_json::from_value::<ProofBytes>(
+                FIXTURE["gates"][1]["compact"].clone(),
+            )
+            .unwrap()
+            .digest(),
             persona_sig: sig("claim"),
         },
         5 => StateLeaf::PersonaName {
@@ -716,41 +714,76 @@ fn checkpoints_witnesses_and_tiles() {
 }
 
 #[test]
-fn semaphore_scalar_adapter() {
-    let p = &FIXTURE["semaphore"];
-    let root = string(&FIXTURE["keys"]["commitmentRoot"]);
-    let message = "1234567";
-    let scope = "7654321";
-    assert_eq!(string(&p["merkleTreeRoot"]), root);
-    assert_eq!(string(&p["message"]), message);
-    assert_eq!(string(&p["scope"]), scope);
-    let root_fr = semaphore::scalar(root).unwrap();
-    let nullifier = semaphore::scalar(string(&p["nullifier"])).unwrap();
-    let points: [_; 8] = list(&p["points"])
-        .iter()
-        .map(|item| semaphore::coordinate(string(item)).unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap();
-    assert!(semaphore::verify(
-        root_fr, nullifier, message, scope, points
-    ));
-    assert!(!semaphore::verify(
-        Fr::from(0),
+fn member_gate_hash_only_proof() {
+    let p = &FIXTURE["memberGate"];
+    let vk = g::parse_snarkjs_vkey(&FIXTURE["vkeys"]["member_gate"]).unwrap();
+    let root = scalar(&FIXTURE["keys"]["commitmentRoot"]);
+    let message = Bn254Scalar::from_decimal("1234567").unwrap();
+    let scope = Bn254Scalar::from_decimal("7654321").unwrap();
+    let nullifier = scalar(&p["nullifier"]);
+    assert_eq!(scalar(&p["merkleTreeRoot"]), root);
+    assert_eq!(scalar(&p["message"]), message);
+    assert_eq!(scalar(&p["scope"]), scope);
+    assert_eq!(
+        nullifier,
+        Bn254Scalar::from_fr(c::derive_member_nullifier(
+            scope.to_fr(),
+            scalar(&FIXTURE["keys"]["secretScalar"]).to_fr()
+        ))
+    );
+    let proof: ProofBytes = serde_json::from_value(p["proof"].clone()).unwrap();
+    state::verify_member_proof(
+        ProofSystem::Bn254Groth16,
+        &vk,
+        root,
         nullifier,
         message,
         scope,
-        points
-    ));
-    assert!(!semaphore::verify(
-        root_fr, nullifier, "1234568", scope, points
-    ));
+        &proof,
+    )
+    .unwrap();
+    assert!(
+        state::verify_member_proof(
+            ProofSystem::Bn254Groth16,
+            &vk,
+            Bn254Scalar::ZERO,
+            nullifier,
+            message,
+            scope,
+            &proof,
+        )
+        .is_err()
+    );
+    assert!(
+        state::verify_member_proof(
+            ProofSystem::Bn254Groth16,
+            &vk,
+            root,
+            nullifier,
+            Bn254Scalar::from_decimal("1234568").unwrap(),
+            scope,
+            &proof,
+        )
+        .is_err()
+    );
+    assert!(
+        state::verify_member_proof(
+            ProofSystem::Bn254Groth16,
+            &vk,
+            root,
+            nullifier,
+            message,
+            Bn254Scalar::from_decimal("7654322").unwrap(),
+            &proof,
+        )
+        .is_err()
+    );
 }
 
 fn verify_gate_statement(
     index: usize,
     vk: &PreparedVerifyingKey<Bn254>,
-    proof: &g::V2Groth16Proof,
+    proof: &ProofBytes,
 ) -> Vec<Fr> {
     let k = &FIXTURE["keys"];
     let d_hash = scalar(&k["dHash"]);
@@ -773,8 +806,14 @@ fn verify_gate_statement(
                 packed_tag_nonce,
                 banned_tag,
             };
-            assert!(g::verify_join_gate(vk, proof, &inputs));
+            assert!(g::verify_join_gate(
+                ProofSystem::Bn254Groth16,
+                vk,
+                proof,
+                &inputs
+            ));
             assert!(!g::verify_join_gate(
+                ProofSystem::Bn254Groth16,
                 vk,
                 proof,
                 &g::JoinGatePublicInputs {
@@ -809,8 +848,14 @@ fn verify_gate_statement(
                 packed_tag_nonce,
                 banned_tag,
             };
-            assert!(g::verify_claim_gate(vk, proof, &inputs));
+            assert!(g::verify_claim_gate(
+                ProofSystem::Bn254Groth16,
+                vk,
+                proof,
+                &inputs
+            ));
             assert!(!g::verify_claim_gate(
+                ProofSystem::Bn254Groth16,
                 vk,
                 proof,
                 &g::ClaimGatePublicInputs {
@@ -827,7 +872,12 @@ fn verify_gate_statement(
                 packed_tag_nonce: tail[0].map(|p| p.tag_nonce),
                 banned_tag: tail[0].map(|p| p.banned_tag),
             };
-            assert!(g::verify_ban_chunk_gate(vk, proof, &inputs));
+            assert!(g::verify_ban_chunk_gate(
+                ProofSystem::Bn254Groth16,
+                vk,
+                proof,
+                &inputs
+            ));
             inputs.to_fr_vec()
         }
         _ => panic!("Unknown gate"),
@@ -852,18 +902,20 @@ fn gate_proofs_bind_wire_order_and_public_inputs() {
         );
         let vk = g::parse_snarkjs_vkey(&FIXTURE["vkeys"][name]).unwrap();
         let proof = g::V2Groth16Proof::from_snarkjs_json(&gate["proof"]).unwrap();
-        let mut compact = bytes(&gate["compact"]);
+        let proof_bytes: ProofBytes = serde_json::from_value(gate["compact"].clone()).unwrap();
+        let mut compact: [u8; 256] = proof_bytes.as_bytes().try_into().unwrap();
         assert_eq!(proof.to_bytes(), compact);
         assert_eq!(g::V2Groth16Proof::from_bytes(&compact).unwrap(), proof);
-        let mut signals = verify_gate_statement(j, &vk, &proof);
+        let mut signals = verify_gate_statement(j, &vk, &proof_bytes);
         let expected: Vec<_> = list(&gate["publicSignals"])
             .iter()
             .map(|s| scalar(s).to_fr())
             .collect();
         assert_eq!(signals, expected);
         // Replace C with another valid G1 point. Parsing succeeds, pairing fails.
-        let other = raw(&gates[(j + 1) % gates.len()]["compact"]);
-        compact[192..].copy_from_slice(&other[192..]);
+        let other: ProofBytes =
+            serde_json::from_value(gates[(j + 1) % gates.len()]["compact"].clone()).unwrap();
+        compact[192..].copy_from_slice(&other.as_bytes()[192..]);
         let tampered = g::V2Groth16Proof::from_bytes(&compact).unwrap();
         assert!(!g::verify_v2_proof(&vk, &tampered, &signals));
         let field = if name == "claim_gate" { 7 } else { 1 };
@@ -1042,19 +1094,42 @@ fn verified_blob<T: p::VerifiedJsonPayload + serde::Serialize>(name: &str) -> T 
 }
 
 fn check_membership_proof(
-    proof: &g::V2Groth16Proof,
+    vkey: &PreparedVerifyingKey<Bn254>,
+    proof: &ProofBytes,
     root: Bn254Scalar,
     nullifier: Bn254Scalar,
-    message: &str,
-    scope: &str,
+    message: Bn254Scalar,
+    scope: Bn254Scalar,
 ) {
-    state::verify_semaphore_proof(root, nullifier, message, scope, proof).unwrap();
-    assert!(state::verify_semaphore_proof(root, nullifier, scope, message, proof).is_err());
+    state::verify_member_proof(
+        ProofSystem::Bn254Groth16,
+        vkey,
+        root,
+        nullifier,
+        message,
+        scope,
+        proof,
+    )
+    .unwrap();
+    assert!(
+        state::verify_member_proof(
+            ProofSystem::Bn254Groth16,
+            vkey,
+            root,
+            nullifier,
+            scope,
+            message,
+            proof,
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn content_addressed_companions() {
     let blobs = &FIXTURE["blobDigests"];
+    let vk = |name: &str| g::parse_snarkjs_vkey(&FIXTURE["vkeys"][name]).unwrap();
+    let member_vk = vk("member_gate");
     let _gov: p::AuthorityGovRecord = verified_blob("authorityGovRecord");
     let _moderation: p::ModerationPayload = verified_blob("moderationPayload");
     let poll: p::PollSealBlob = verified_blob("pollSeal");
@@ -1062,11 +1137,12 @@ fn content_addressed_companions() {
     for vote in &poll.sorted_votes {
         let (message, scope) = state::poll_vote_statement(&deployment(), vote);
         check_membership_proof(
-            &vote.semaphore_proof,
+            &member_vk,
+            &vote.member_proof,
             vote.merkle_root_e_p,
             vote.nullifier,
-            &message,
-            &scope,
+            message,
+            scope,
         );
     }
     let vote = &poll.sorted_votes[0];
@@ -1083,20 +1159,21 @@ fn content_addressed_companions() {
         batch_slot,
         merkle_root_e,
         nullifier,
-        semaphore_proof,
+        member_proof,
     } = &batch.auth
     else {
         panic!("Expected member batch")
     };
-    let scope = p::wrap_batch_scope_decimal(&deployment(), epoch(), *batch_slot).unwrap();
+    let scope = p::wrap_batch_scope_scalar(&deployment(), epoch(), *batch_slot).unwrap();
     let message =
-        p::wrap_batch_message_decimal(&deployment(), epoch(), &batch.records_digest().unwrap());
+        p::wrap_batch_message_scalar(&deployment(), epoch(), &batch.records_digest().unwrap());
     check_membership_proof(
-        semaphore_proof,
+        &member_vk,
+        member_proof,
         *merkle_root_e,
         *nullifier,
-        &message,
-        &scope,
+        message,
+        scope,
     );
     assert_eq!(batch.records.len(), 1);
     assert_eq!(
@@ -1112,11 +1189,17 @@ fn content_addressed_companions() {
         .iter()
         .map(ban_entry)
         .collect();
-    let vk = |name: &str| g::parse_snarkjs_vkey(&FIXTURE["vkeys"][name]).unwrap();
     let chunk_key = vk("ban_chunk_gate");
     assert_eq!(enrollment.records().len(), 1);
     enrollment.records()[0]
-        .verify_proofs(epoch(), &deployment(), &bans, &vk("join_gate"), &chunk_key)
+        .verify_proofs(
+            ProofSystem::Bn254Groth16,
+            epoch(),
+            &deployment(),
+            &bans,
+            &vk("join_gate"),
+            &chunk_key,
+        )
         .unwrap();
     let claim: p::PersonaClaimProofBlob = verified_blob("personaClaimProof");
     let mut leaf = log::decode_state_leaf(&raw(&FIXTURE["leaves"][4]["wire"])).unwrap();
@@ -1128,7 +1211,14 @@ fn content_addressed_companions() {
     };
     *claim_proof_digest = hash(&blobs["personaClaimProof"]["digest"]);
     claim
-        .verify_claim(&deployment(), &leaf, &bans, &vk("claim_gate"), &chunk_key)
+        .verify_claim(
+            ProofSystem::Bn254Groth16,
+            &deployment(),
+            &leaf,
+            &bans,
+            &vk("claim_gate"),
+            &chunk_key,
+        )
         .unwrap();
 }
 
@@ -1184,12 +1274,12 @@ fn milestone_two_preimages() {
         pre["adminWrapBatch"]
     );
     assert_eq!(
-        p::wrap_batch_scope_decimal(&d, e, 15).unwrap(),
+        p::wrap_batch_scope_scalar(&d, e, 15).unwrap().to_decimal(),
         string(&pre["wrapBatchScope"])
     );
-    assert!(p::wrap_batch_scope_decimal(&d, e, 16).is_err());
+    assert!(p::wrap_batch_scope_scalar(&d, e, 16).is_err());
     assert_eq!(
-        p::wrap_batch_message_decimal(&d, e, &records_digest),
+        p::wrap_batch_message_scalar(&d, e, &records_digest).to_decimal(),
         string(&pre["wrapBatchMessage"])
     );
     assert_eq!(p::key_wrap_aad(&d, e, seq, kem), raw(&pre["keyWrapAad"]));
@@ -1259,9 +1349,15 @@ fn duplicate_claim_keeps_nullifier_and_changes_only_link_tag() {
     expected[9] = json!(fresh);
     assert_eq!(extra["publicSignals"], expected);
     let proof = g::V2Groth16Proof::from_snarkjs_json(&extra["proof"]).unwrap();
-    assert_eq!(proof.to_bytes(), bytes(&extra["compact"]));
+    let proof_bytes: ProofBytes = serde_json::from_value(extra["compact"].clone()).unwrap();
+    assert_eq!(proof.to_bytes().as_slice(), proof_bytes.as_bytes());
     let vk = g::parse_snarkjs_vkey(&FIXTURE["vkeys"]["claim_gate"]).unwrap();
-    assert!(g::verify_claim_gate(&vk, &proof, &inputs));
+    assert!(g::verify_claim_gate(
+        ProofSystem::Bn254Groth16,
+        &vk,
+        &proof_bytes,
+        &inputs
+    ));
     let chunks: Vec<p::BanChunkBlob> = serde_json::from_value(extra["ban_chunks"].clone()).unwrap();
     assert_eq!(chunks.len(), 1);
     let tail = &original.ban_chunks[0].entries;
@@ -1269,7 +1365,12 @@ fn duplicate_claim_keeps_nullifier_and_changes_only_link_tag() {
         .to_ban_chunk_inputs(&deployment(), fresh, 1, tail)
         .unwrap();
     let vk = g::parse_snarkjs_vkey(&FIXTURE["vkeys"]["ban_chunk_gate"]).unwrap();
-    assert!(g::verify_ban_chunk_gate(&vk, &chunks[0].proof, &inputs));
+    assert!(g::verify_ban_chunk_gate(
+        ProofSystem::Bn254Groth16,
+        &vk,
+        &chunks[0].proof,
+        &inputs
+    ));
 }
 
 #[test]
@@ -1322,16 +1423,18 @@ mod wire_vectors {
         out
     }
 
-    static TEST_VKEYS: LazyLock<[PreparedVerifyingKey<Bn254>; 3]> = LazyLock::new(|| {
-        ["join_gate", "claim_gate", "ban_chunk_gate"]
+    static TEST_VKEYS: LazyLock<[PreparedVerifyingKey<Bn254>; 4]> = LazyLock::new(|| {
+        ["join_gate", "claim_gate", "ban_chunk_gate", "member_gate"]
             .map(|name| g::parse_snarkjs_vkey(&FIXTURE["vkeys"][name]).unwrap())
     });
 
     fn verifying_keys() -> state::V2VerifyingKeys<'static> {
         state::V2VerifyingKeys {
+            proof_system: ProofSystem::Bn254Groth16,
             join_gate: &TEST_VKEYS[0],
             claim_gate: &TEST_VKEYS[1],
             ban_chunk_gate: &TEST_VKEYS[2],
+            member_gate: &TEST_VKEYS[3],
         }
     }
 
@@ -1654,6 +1757,7 @@ mod wire_vectors {
         state::GenesisConfig {
             deployment_id: string(&g["deployment_id"]).parse().unwrap(),
             origin: string(&g["origin"]).to_owned(),
+            proof_system: serde_json::from_value(g["proof_system"].clone()).unwrap(),
             coord_checkpoint_pk: serde_json::from_value(g["coord_checkpoint_pk"].clone()).unwrap(),
             admin_set: serde_json::from_value(g["admin_set"].clone()).unwrap(),
             policy: serde_json::from_value(g["policy"].clone()).unwrap(),
@@ -1859,6 +1963,7 @@ mod wire_vectors {
             &FIXTURE["vkeys"]["join_gate"],
             &FIXTURE["vkeys"]["claim_gate"],
             &FIXTURE["vkeys"]["ban_chunk_gate"],
+            &FIXTURE["vkeys"]["member_gate"],
         )
         .unwrap();
         let mut proto = state::V2ProtocolState::new(build_genesis(&rep["genesis"])).unwrap();
@@ -1961,6 +2066,7 @@ mod wire_vectors {
             &FIXTURE["vkeys"]["join_gate"],
             &FIXTURE["vkeys"]["claim_gate"],
             &FIXTURE["vkeys"]["ban_chunk_gate"],
+            &FIXTURE["vkeys"]["member_gate"],
         )
         .unwrap();
         let vk = verifying_keys();

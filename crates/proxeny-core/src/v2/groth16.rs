@@ -9,9 +9,18 @@ use serde_json::Value;
 use super::{
     payloads::canonical_json_digest,
     state::V2VerifyingKeys,
-    types::{Bn254Scalar, Sha256Digest},
+    types::{Bn254Scalar, ProofBytes, ProofSystem, Sha256Digest},
 };
-use crate::{Rejection, groth16::coordinate};
+use crate::{Rejection, crypto::decimal_less_than};
+
+const BASE_FIELD: &str =
+    "21888242871839275222246405745257275088696311157297823662689037894645226208583";
+
+pub fn coordinate(value: &str) -> Option<Fq> {
+    decimal_less_than(value, BASE_FIELD)
+        .then(|| value.parse().ok())
+        .flatten()
+}
 
 fn parse_coordinate(value: &Value) -> Result<Fq, Rejection> {
     value
@@ -79,13 +88,14 @@ fn validate_g2(point: &G2Affine) -> Result<(), Rejection> {
     Ok(())
 }
 
-/// Prepared circuit keys and content addresses in join, claim, ban-chunk order.
+/// Prepared circuit keys and content addresses in join, claim, ban-chunk, member order.
 /// Shared via `Arc` so cloning `V2ProtocolState` or binding keys onto new states does not
-/// duplicate ~175 KB of prepared BN254 pairing data.
+/// duplicate prepared pairing data.
 #[derive(Clone)]
 pub struct PreparedV2VerifyingKeys {
-    keys: Arc<[PreparedVerifyingKey<Bn254>; 3]>,
-    digests: [Sha256Digest; 3],
+    proof_system: ProofSystem,
+    keys: Arc<[PreparedVerifyingKey<Bn254>; 4]>,
+    digests: [Sha256Digest; 4],
 }
 
 impl PreparedV2VerifyingKeys {
@@ -95,37 +105,48 @@ impl PreparedV2VerifyingKeys {
         join: &Value,
         claim: &Value,
         ban_chunk: &Value,
+        member: &Value,
     ) -> Result<Self, Rejection> {
         Ok(Self {
+            proof_system: ProofSystem::Bn254Groth16,
             keys: Arc::new([
                 parse_snarkjs_vkey(join)?,
                 parse_snarkjs_vkey(claim)?,
                 parse_snarkjs_vkey(ban_chunk)?,
+                parse_snarkjs_vkey(member)?,
             ]),
             digests: [
                 canonical_json_digest(join)?,
                 canonical_json_digest(claim)?,
                 canonical_json_digest(ban_chunk)?,
+                canonical_json_digest(member)?,
             ],
         })
     }
 
     #[must_use]
+    pub const fn proof_system(&self) -> ProofSystem {
+        self.proof_system
+    }
+
+    #[must_use]
     pub fn as_v2_keys(&self) -> V2VerifyingKeys<'_> {
         V2VerifyingKeys {
+            proof_system: self.proof_system,
             join_gate: &self.keys[0],
             claim_gate: &self.keys[1],
             ban_chunk_gate: &self.keys[2],
+            member_gate: &self.keys[3],
         }
     }
 
     #[must_use]
-    pub(super) fn shared_keys(&self) -> Arc<[PreparedVerifyingKey<Bn254>; 3]> {
+    pub(super) fn shared_keys(&self) -> Arc<[PreparedVerifyingKey<Bn254>; 4]> {
         Arc::clone(&self.keys)
     }
 
     #[must_use]
-    pub const fn digests(&self) -> [Sha256Digest; 3] {
+    pub const fn digests(&self) -> [Sha256Digest; 4] {
         self.digests
     }
 }
@@ -204,6 +225,20 @@ impl V2Groth16Proof {
         let [bx0, bx1, by0, by1] = parse_g2_coordinates(&value["pi_b"])?;
         let [cx, cy] = parse_g1_coordinates(&value["pi_c"])?;
         Self::from_coordinates([ax, ay, bx0, bx1, by0, by1, cx, cy])
+    }
+
+    pub fn from_proof_bytes(proof: &ProofBytes) -> Result<Self, Rejection> {
+        let exact: &[u8; 256] = proof
+            .as_bytes()
+            .try_into()
+            .map_err(|_| Rejection::bad("Invalid BN254 Groth16 proof length"))?;
+        Self::from_bytes(exact)
+    }
+
+    #[must_use]
+    pub fn to_proof_bytes(&self) -> ProofBytes {
+        ProofBytes::from_bytes(self.to_bytes().to_vec())
+            .expect("256-byte Groth16 proof fits within wire bounds")
     }
 
     pub fn from_bytes(bytes: &[u8; 256]) -> Result<Self, Rejection> {
@@ -324,6 +359,26 @@ impl BanChunkPublicInputs {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberGatePublicInputs {
+    pub merkle_tree_root: Bn254Scalar,
+    pub nullifier: Bn254Scalar,
+    pub message: Bn254Scalar,
+    pub scope: Bn254Scalar,
+}
+
+impl MemberGatePublicInputs {
+    #[must_use]
+    pub fn to_fr_vec(&self) -> Vec<Fr> {
+        vec![
+            self.merkle_tree_root.to_fr(),
+            self.nullifier.to_fr(),
+            self.message.to_fr(),
+            self.scope.to_fr(),
+        ]
+    }
+}
+
 fn public_inputs(prefix: &[Bn254Scalar], nonces: &[Bn254Scalar], tags: &[Bn254Scalar]) -> Vec<Fr> {
     let mut inputs = Vec::with_capacity(prefix.len() + nonces.len() + tags.len());
     inputs.extend(
@@ -345,10 +400,17 @@ pub fn verify_v2_proof(
     Groth16::<Bn254>::verify_proof(vkey, &proof.as_ark_proof(), public_inputs).unwrap_or(false)
 }
 
+fn decode_proof(proof_system: ProofSystem, proof: &ProofBytes) -> Option<V2Groth16Proof> {
+    match proof_system {
+        ProofSystem::Bn254Groth16 => V2Groth16Proof::from_proof_bytes(proof).ok(),
+    }
+}
+
 #[must_use]
 pub fn verify_join_gate(
+    proof_system: ProofSystem,
     vkey: &PreparedVerifyingKey<Bn254>,
-    proof: &V2Groth16Proof,
+    proof: &ProofBytes,
     inputs: &JoinGatePublicInputs,
 ) -> bool {
     if inputs.r_e.is_zero() {
@@ -360,13 +422,17 @@ pub fn verify_join_gate(
     if inputs.link_tag_l.is_zero() {
         return false;
     }
-    verify_v2_proof(vkey, proof, &inputs.to_fr_vec())
+    let Some(decoded) = decode_proof(proof_system, proof) else {
+        return false;
+    };
+    verify_v2_proof(vkey, &decoded, &inputs.to_fr_vec())
 }
 
 #[must_use]
 pub fn verify_claim_gate(
+    proof_system: ProofSystem,
     vkey: &PreparedVerifyingKey<Bn254>,
-    proof: &V2Groth16Proof,
+    proof: &ProofBytes,
     inputs: &ClaimGatePublicInputs,
 ) -> bool {
     if inputs.merkle_root_e.is_zero() {
@@ -378,19 +444,45 @@ pub fn verify_claim_gate(
     if inputs.link_tag_l.is_zero() {
         return false;
     }
-    verify_v2_proof(vkey, proof, &inputs.to_fr_vec())
+    let Some(decoded) = decode_proof(proof_system, proof) else {
+        return false;
+    };
+    verify_v2_proof(vkey, &decoded, &inputs.to_fr_vec())
 }
 
 #[must_use]
 pub fn verify_ban_chunk_gate(
+    proof_system: ProofSystem,
     vkey: &PreparedVerifyingKey<Bn254>,
-    proof: &V2Groth16Proof,
+    proof: &ProofBytes,
     inputs: &BanChunkPublicInputs,
 ) -> bool {
     if inputs.link_tag_l.is_zero() {
         return false;
     }
-    verify_v2_proof(vkey, proof, &inputs.to_fr_vec())
+    let Some(decoded) = decode_proof(proof_system, proof) else {
+        return false;
+    };
+    verify_v2_proof(vkey, &decoded, &inputs.to_fr_vec())
+}
+
+#[must_use]
+pub fn verify_member_gate(
+    proof_system: ProofSystem,
+    vkey: &PreparedVerifyingKey<Bn254>,
+    proof: &ProofBytes,
+    inputs: &MemberGatePublicInputs,
+) -> bool {
+    if inputs.merkle_tree_root.is_zero() {
+        return false;
+    }
+    if inputs.nullifier.is_zero() {
+        return false;
+    }
+    let Some(decoded) = decode_proof(proof_system, proof) else {
+        return false;
+    };
+    verify_v2_proof(vkey, &decoded, &inputs.to_fr_vec())
 }
 
 #[cfg(test)]
@@ -401,11 +493,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        BanChunkPublicInputs, ClaimGatePublicInputs, JoinGatePublicInputs, V2Groth16Proof,
-        parse_snarkjs_vkey, verify_ban_chunk_gate, verify_claim_gate, verify_join_gate,
-        verify_v2_proof,
+        BanChunkPublicInputs, ClaimGatePublicInputs, JoinGatePublicInputs, MemberGatePublicInputs,
+        V2Groth16Proof, parse_snarkjs_vkey, verify_ban_chunk_gate, verify_claim_gate,
+        verify_join_gate, verify_member_gate, verify_v2_proof,
     };
-    use crate::v2::types::Bn254Scalar;
+    use crate::v2::types::{Bn254Scalar, ProofBytes, ProofSystem};
 
     fn g1_json(scalar: Fr) -> Value {
         let affine = (G1Affine::generator() * scalar).into_affine();
@@ -493,23 +585,30 @@ mod tests {
         let (join, _) = key_and_proof(&[]);
         let (claim, _) = key_and_proof(&[Fr::from(1)]);
         let (chunk, _) = key_and_proof(&[Fr::from(2), Fr::from(3)]);
+        let (member, _) = key_and_proof(&[Fr::from(4), Fr::from(5), Fr::from(6), Fr::from(7)]);
         let bundle =
-            super::PreparedV2VerifyingKeys::from_snarkjs_values(&join, &claim, &chunk).unwrap();
+            super::PreparedV2VerifyingKeys::from_snarkjs_values(&join, &claim, &chunk, &member)
+                .unwrap();
+        assert_eq!(bundle.proof_system(), ProofSystem::Bn254Groth16);
         assert_eq!(
             bundle.digests(),
-            [&join, &claim, &chunk].map(|k| super::canonical_json_digest(k).unwrap())
+            [&join, &claim, &chunk, &member].map(|k| super::canonical_json_digest(k).unwrap())
         );
         let view = bundle.as_v2_keys();
         for (prepared, source) in [
             (view.join_gate, &join),
             (view.claim_gate, &claim),
             (view.ban_chunk_gate, &chunk),
+            (view.member_gate, &member),
         ] {
             assert_eq!(prepared, &parse_snarkjs_vkey(source).unwrap());
         }
-        let mut bad = chunk;
+        let mut bad = member;
         bad["vk_delta_2"] = bad["vk_gamma_2"].clone();
-        assert!(super::PreparedV2VerifyingKeys::from_snarkjs_values(&join, &claim, &bad).is_err());
+        assert!(
+            super::PreparedV2VerifyingKeys::from_snarkjs_values(&join, &claim, &chunk, &bad)
+                .is_err()
+        );
     }
 
     #[test]
@@ -635,11 +734,22 @@ mod tests {
 
         let (key, proof) = key_and_proof(&join.to_fr_vec());
         let key = parse_snarkjs_vkey(&key).unwrap();
-        let proof = V2Groth16Proof::from_snarkjs_json(&proof).unwrap();
-        assert!(verify_join_gate(&key, &proof, &join));
-        assert!(!verify_claim_gate(&key, &proof, &claim));
-        assert!(!verify_ban_chunk_gate(&key, &proof, &chunk));
+        let proof = V2Groth16Proof::from_snarkjs_json(&proof)
+            .unwrap()
+            .to_proof_bytes();
+        let ps = ProofSystem::Bn254Groth16;
+        assert!(verify_join_gate(ps, &key, &proof, &join));
+        assert!(!verify_claim_gate(ps, &key, &proof, &claim));
+        assert!(!verify_ban_chunk_gate(ps, &key, &proof, &chunk));
+        // Wrong ProofBytes length (255 or 257 bytes) must fail closed in BN254 backend.
+        let short_proof = ProofBytes::from_bytes(proof.as_bytes()[..255].to_vec()).unwrap();
+        let mut long_vec = proof.as_bytes().to_vec();
+        long_vec.push(0);
+        let long_proof = ProofBytes::from_bytes(long_vec).unwrap();
+        assert!(!verify_join_gate(ps, &key, &short_proof, &join));
+        assert!(!verify_join_gate(ps, &key, &long_proof, &join));
         assert!(!verify_join_gate(
+            ps,
             &key,
             &proof,
             &JoinGatePublicInputs {
@@ -648,6 +758,7 @@ mod tests {
             }
         ));
         assert!(!verify_join_gate(
+            ps,
             &key,
             &proof,
             &JoinGatePublicInputs {
@@ -658,9 +769,12 @@ mod tests {
 
         let (key, proof) = key_and_proof(&claim.to_fr_vec());
         let key = parse_snarkjs_vkey(&key).unwrap();
-        let proof = V2Groth16Proof::from_snarkjs_json(&proof).unwrap();
-        assert!(verify_claim_gate(&key, &proof, &claim));
+        let proof = V2Groth16Proof::from_snarkjs_json(&proof)
+            .unwrap()
+            .to_proof_bytes();
+        assert!(verify_claim_gate(ps, &key, &proof, &claim));
         assert!(!verify_claim_gate(
+            ps,
             &key,
             &proof,
             &ClaimGatePublicInputs {
@@ -669,6 +783,7 @@ mod tests {
             }
         ));
         assert!(!verify_claim_gate(
+            ps,
             &key,
             &proof,
             &ClaimGatePublicInputs {
@@ -679,11 +794,14 @@ mod tests {
 
         let (key, proof) = key_and_proof(&chunk.to_fr_vec());
         let key = parse_snarkjs_vkey(&key).unwrap();
-        let proof = V2Groth16Proof::from_snarkjs_json(&proof).unwrap();
-        assert!(verify_ban_chunk_gate(&key, &proof, &chunk));
+        let proof = V2Groth16Proof::from_snarkjs_json(&proof)
+            .unwrap()
+            .to_proof_bytes();
+        assert!(verify_ban_chunk_gate(ps, &key, &proof, &chunk));
         let mut banned_tag = chunk.banned_tag;
         banned_tag.swap(0, 31);
         assert!(!verify_ban_chunk_gate(
+            ps,
             &key,
             &proof,
             &BanChunkPublicInputs {
@@ -692,6 +810,7 @@ mod tests {
             }
         ));
         assert!(!verify_ban_chunk_gate(
+            ps,
             &key,
             &proof,
             &BanChunkPublicInputs {
@@ -699,5 +818,46 @@ mod tests {
                 ..chunk
             }
         ));
+
+        let member = MemberGatePublicInputs {
+            merkle_tree_root: scalar(10),
+            nullifier: scalar(20),
+            message: scalar(30),
+            scope: scalar(40),
+        };
+        let (key, proof) = key_and_proof(&member.to_fr_vec());
+        let key = parse_snarkjs_vkey(&key).unwrap();
+        let proof = V2Groth16Proof::from_snarkjs_json(&proof)
+            .unwrap()
+            .to_proof_bytes();
+        assert!(verify_member_gate(ps, &key, &proof, &member));
+        assert!(!verify_member_gate(
+            ps,
+            &key,
+            &proof,
+            &MemberGatePublicInputs {
+                merkle_tree_root: Bn254Scalar::ZERO,
+                ..member
+            }
+        ));
+        assert!(!verify_member_gate(
+            ps,
+            &key,
+            &proof,
+            &MemberGatePublicInputs {
+                nullifier: Bn254Scalar::ZERO,
+                ..member
+            }
+        ));
+        assert!(!verify_member_gate(
+            ps,
+            &key,
+            &proof,
+            &MemberGatePublicInputs {
+                message: scalar(31),
+                ..member
+            }
+        ));
+        assert!(!verify_member_gate(ps, &key, &short_proof, &member));
     }
 }

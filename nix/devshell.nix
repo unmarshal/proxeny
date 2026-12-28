@@ -3,7 +3,6 @@ p:
 p.craneLib.devShell {
   checks = p.checks;
   CARGO_BUILD_JOBS = "8";
-  PROXENY_ZK_ARTIFACTS = "${p.zkArtifacts}";
   shellHook = ''
     export PATH="$(git rev-parse --show-toplevel 2>/dev/null || pwd)/target/debug:$PATH"
   '';

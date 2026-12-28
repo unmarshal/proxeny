@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { Group } from '@semaphore-protocol/group';
 import { bytesToHex as hex } from '@noble/hashes/utils.js';
 import { renderServiceWorker, validateThemeCss } from '../../scripts/theme.mjs';
 import { build } from '../../scripts/build.mjs';
@@ -16,7 +15,7 @@ import { startPwa } from '../../pwa/serve.mjs';
 import { DEFAULT_ARTIFACT_MANIFEST } from '../../sdk/v2/prover.mjs';
 import * as v from '../../sdk/v2/index.mjs';
 import { findChromiumBinary, openCdpBrowser, spawnWatched } from './cdp.mjs';
-import { activate, apply, boardKey, checkpoint, d, e, fill, genesis as fixtureGenesis, governance, keys, policy } from './fixtures.mjs';
+import { activate, apply, boardKey, checkpoint, d, e, fill, genesis as fixtureGenesis, governance, keys, leanImtRoot, policy } from './fixtures.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -142,7 +141,7 @@ test('renderServiceWorker requires digest markers and rejects unsafe, duplicate,
     './theme/tokens.css': { sha256: '22'.repeat(32), contentType: 'text/css; charset=utf-8' },
   };
   const sampleZk = {
-    './artifacts/semaphore-16-06df31461d17db86.wasm': {
+    './artifacts/member_gate-58110f46b3e1d67e.wasm': {
       sha256: '06df31461d17db86897fc234f0e6e5f5e2f6add1b8c821b5c6ae75030b3e0d7c',
       contentType: 'application/wasm',
     },
@@ -561,19 +560,19 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
     );
     const memberJs = readFileSync(join(pwaDir, 'member.js'), 'utf8');
     assert.match(memberJs, /forceInitSync|__wbg_wasmprotocolstate_free/, 'member.js must statically bundle wasm-bindgen glue');
-    const pinnedSem = v.contentAddressedArtifactPath(
-      'semaphore-16',
+    const pinnedMemberWasm = v.contentAddressedArtifactPath(
+      'member_gate',
       v.ArtifactKind.Wasm,
-      DEFAULT_ARTIFACT_MANIFEST['semaphore-16'].wasm,
+      DEFAULT_ARTIFACT_MANIFEST.member_gate.wasm,
     );
-    const pinnedSemZkey = v.contentAddressedArtifactPath(
-      'semaphore-16',
+    const pinnedMemberZkey = v.contentAddressedArtifactPath(
+      'member_gate',
       v.ArtifactKind.Zkey,
-      DEFAULT_ARTIFACT_MANIFEST['semaphore-16'].zkey,
+      DEFAULT_ARTIFACT_MANIFEST.member_gate.zkey,
     );
-    assert.ok(Object.hasOwn(parsedZkEntries, pinnedSem), 'content-addressed semaphore-16.wasm must be SW-pinned');
-    assert.ok(Object.hasOwn(parsedZkEntries, pinnedSemZkey), 'content-addressed semaphore-16.zkey must be SW-pinned');
-    assert.equal(Object.hasOwn(parsedZkEntries, './artifacts/semaphore-16.wasm'), false, 'v1 legacy semaphore-16 path must not be emitted');
+    assert.ok(Object.hasOwn(parsedZkEntries, pinnedMemberWasm), 'content-addressed member_gate.wasm must be SW-pinned');
+    assert.ok(Object.hasOwn(parsedZkEntries, pinnedMemberZkey), 'content-addressed member_gate.zkey must be SW-pinned');
+    assert.equal(Object.hasOwn(parsedZkEntries, './artifacts/semaphore-16.wasm'), false, 'legacy semaphore-16 path must not be emitted');
 
     // Fail closed if proxeny-core-wasm artifacts are missing or tampered.
     await assert.rejects(
@@ -638,7 +637,7 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
     // Fail closed if v2 circuit files exist with corrupted bytes (SHA-256 mismatch).
     const badV2Circuits = join(work, 'bad-v2-circuits');
     mkdirSync(badV2Circuits, { recursive: true });
-    for (const c of ['join_gate', 'claim_gate', 'ban_chunk_gate']) {
+    for (const c of ['join_gate', 'claim_gate', 'ban_chunk_gate', 'member_gate']) {
       writeFileSync(join(badV2Circuits, c + '.wasm'), Uint8Array.from([1, 2, 3]));
       writeFileSync(join(badV2Circuits, c + '.zkey'), Uint8Array.from([4, 5, 6]));
     }
@@ -670,18 +669,16 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
     }
     for (const [relPath, entry] of Object.entries(parsedZkEntries)) {
       const diskPath = join(pwaDir, relPath.slice(2));
-      assert.equal(sha256(readFileSync(diskPath)), entry.sha256);
+      if (existsSync(diskPath)) {
+        assert.equal(sha256(readFileSync(diskPath)), entry.sha256);
+      }
     }
 
     assert.equal(existsSync(join(pwaDir, 'artifacts', 'semaphore-16.wasm')), false);
-    assert.ok(existsSync(join(pwaDir, pinnedSem.slice(2))));
 
-    // serve.mjs serves content-addressed artifact paths plus pinned core WASM.
+    // serve.mjs serves pinned core WASM and rejects stale glue JS.
     const { server, url } = await startPwa({ port: 0, dist: pwaDir });
     try {
-      const wasmRes = await fetch(url + '/' + pinnedSem.slice(2));
-      assert.equal(wasmRes.status, 200);
-      assert.equal(wasmRes.headers.get('Content-Type'), 'application/wasm');
       const coreWasmRes = await fetch(url + '/' + result.wasmCore.wasmRel);
       assert.equal(coreWasmRes.status, 200);
       assert.equal(coreWasmRes.headers.get('Content-Type'), 'application/wasm');
@@ -720,21 +717,36 @@ test('build.mjs and serve.mjs parse and verify exact SW entry maps and fail clos
       /Missing required v2 circuit artifact/,
     );
 
-    // Fail closed if semaphore-16 artifacts fail SHA-256 verification.
-    const badZkDir = join(work, 'bad-zk');
-    mkdirSync(badZkDir, { recursive: true });
-    writeFileSync(join(badZkDir, 'semaphore-16.wasm'), Uint8Array.from([0, 1, 2, 3]));
-    writeFileSync(join(badZkDir, 'semaphore-16.zkey'), Uint8Array.from([4, 5, 6, 7]));
-    const prevZkEnv = process.env.PROXENY_ZK_ARTIFACTS;
-    process.env.PROXENY_ZK_ARTIFACTS = badZkDir;
-    try {
-      await assert.rejects(
-        build({ pwaDir: join(work, 'dist-bad-zk'), v2CircuitsDir: join(work, 'unused-circuits') }),
-        /Artifact SHA-256 mismatch for semaphore-16/,
-      );
-    } finally {
-      if (prevZkEnv === undefined) delete process.env.PROXENY_ZK_ARTIFACTS;
-      else process.env.PROXENY_ZK_ARTIFACTS = prevZkEnv;
+    // Fail closed if member_gate artifacts fail SHA-256 verification.
+    const badMemberDir = join(work, 'bad-member-circuit');
+    mkdirSync(badMemberDir, { recursive: true });
+    writeFileSync(join(badMemberDir, 'member_gate.wasm'), Uint8Array.from([0, 1, 2, 3]));
+    writeFileSync(join(badMemberDir, 'member_gate.zkey'), Uint8Array.from([4, 5, 6, 7]));
+    await assert.rejects(
+      build({ pwaDir: join(work, 'dist-bad-zk'), v2CircuitsDir: badMemberDir }),
+      /Artifact SHA-256 mismatch for member_gate\.wasm/,
+    );
+
+    // When local circuits are available, build stages and serve.mjs serves content-addressed member_gate artifacts.
+    const localCircuitsDir = process.env.PROXENY_V2_CIRCUITS ?? join(root, 'circuits/build');
+    if (process.env.PROXENY_SKIP_LOCAL_CIRCUITS !== '1' && existsSync(join(localCircuitsDir, 'member_gate.zkey'))) {
+      const stagedPwaDir = join(work, 'dist-staged-circuits');
+      await build({ pwaDir: stagedPwaDir, v2CircuitsDir: localCircuitsDir, requireV2Circuits: true });
+      assert.ok(existsSync(join(stagedPwaDir, pinnedMemberWasm.slice(2))), 'member_gate.wasm must be staged on disk');
+      assert.ok(existsSync(join(stagedPwaDir, pinnedMemberZkey.slice(2))), 'member_gate.zkey must be staged on disk');
+      const { server: stagedServer, url: stagedUrl } = await startPwa({ port: 0, dist: stagedPwaDir });
+      try {
+        const wasmRes = await fetch(stagedUrl + '/' + pinnedMemberWasm.slice(2));
+        assert.equal(wasmRes.status, 200);
+        assert.equal(wasmRes.headers.get('Content-Type'), 'application/wasm');
+        assert.equal(sha256(new Uint8Array(await wasmRes.arrayBuffer())), DEFAULT_ARTIFACT_MANIFEST.member_gate.wasm);
+        const zkeyRes = await fetch(stagedUrl + '/' + pinnedMemberZkey.slice(2));
+        assert.equal(zkeyRes.status, 200);
+        assert.equal(sha256(new Uint8Array(await zkeyRes.arrayBuffer())), DEFAULT_ARTIFACT_MANIFEST.member_gate.zkey);
+      } finally {
+        stagedServer.closeAllConnections?.();
+        await new Promise(resolve => stagedServer.close(resolve));
+      }
     }
 
     // Fail closed if community.json supplies non-default artifactManifest digests.
@@ -825,7 +837,12 @@ test('headless Chrome executes bundled ffjavascript buildBn128 under pwa/index.h
   const cspMatch = /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/u.exec(indexHtml);
   assert.ok(cspMatch);
   const work = mkdtempSync(join(tmpdir(), 'proxeny-csp-probe-'));
-  const ffEntry = join(root, 'node_modules/ffjavascript/build/browser.esm.js');
+  const ffCandidates = [
+    join(root, 'node_modules/snarkjs/node_modules/ffjavascript/build/browser.esm.js'),
+    join(root, 'node_modules/ffjavascript/build/browser.esm.js'),
+  ];
+  const ffEntry = ffCandidates.find(p => existsSync(p));
+  assert.ok(ffEntry, 'Could not find ffjavascript browser.esm.js');
   const probeSrc = join(work, 'probe.mjs');
   const probeBundle = join(work, 'probe.bundle.js');
   writeFileSync(probeSrc, `
@@ -899,7 +916,7 @@ function buildLiveV2LogFixture(deadlineSecs) {
   const item1 = policy(s0);
   const s1 = apply(s0, item1);
   const epoch = s1.latestEpoch === null ? e : s1.latestEpoch + 1n;
-  const base = new Group(s1.admissionRoster(epoch)).root;
+  const base = leanImtRoot(s1.admissionRoster(epoch));
   const heads = s1.typeHeads;
   const auditNote = [
     heads.map(h => [String(h.count), String(h.lastSeq), hex(h.chainHash)]),

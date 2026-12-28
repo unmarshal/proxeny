@@ -2,11 +2,12 @@ use super::*;
 
 pub(super) fn membership(
     state: &V2ProtocolState,
+    vkeys: &V2VerifyingKeys<'_>,
     epoch: Epoch,
     root: Bn254Scalar,
     nullifier: Bn254Scalar,
-    statement: &(String, String),
-    proof: &V2Groth16Proof,
+    statement: (Bn254Scalar, Bn254Scalar),
+    proof: &ProofBytes,
 ) -> Result<()> {
     if state.live_epoch() != Some(epoch) {
         return Err(invalid("Epoch is not live"));
@@ -14,17 +15,20 @@ pub(super) fn membership(
     if !state.epoch(epoch).is_some_and(|e| e.recent_root(root)) {
         return Err(invalid("Proof outside live enrollment seal window"));
     }
-    Ok(proxeny_core::v2::state::verify_semaphore_proof(
+    Ok(verify_member_proof(
+        state.proof_system(),
+        vkeys.member_gate,
         root,
         nullifier,
-        &statement.0,
-        &statement.1,
+        statement.0,
+        statement.1,
         proof,
     )?)
 }
 
 pub(super) fn verify_content(
     state: &V2ProtocolState,
+    vkeys: &V2VerifyingKeys<'_>,
     kind: ContentKind,
     s: &ContentSubmission<'_>,
 ) -> Result<()> {
@@ -61,16 +65,18 @@ pub(super) fn verify_content(
     }
     membership(
         state,
+        vkeys,
         s.epoch,
         s.merkle_root,
         s.nullifier,
-        &s.proof_statement(state.deployment_id(), kind)?,
+        s.proof_statement(state.deployment_id(), kind)?,
         s.proof,
     )
 }
 
 pub(super) fn verify_anonymous_content(
     state: &V2ProtocolState,
+    vkeys: &V2VerifyingKeys<'_>,
     kind: ContentKind,
     s: &AnonymousContentSubmission<'_>,
 ) -> Result<()> {
@@ -94,10 +100,11 @@ pub(super) fn verify_anonymous_content(
     }
     membership(
         state,
+        vkeys,
         s.epoch,
         s.merkle_root,
         s.nullifier,
-        &s.proof_statement(state.deployment_id(), kind)?,
+        s.proof_statement(state.deployment_id(), kind)?,
         s.proof,
     )
 }
