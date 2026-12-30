@@ -4,7 +4,7 @@
 
 An operator-blind private community protocol (`epoch-derived-v2`). Members use a static, Service-Worker hash-pinned PWA backed by a pure Rust WebAssembly verifier (`proxeny-core-wasm`) and a Rust Coordinator (`proxeny-coordinator serve-v2`). A twelve-word recovery phrase derives deterministic directory, epoch, persona, moderation, and hybrid post-quantum keys on the member's device.
 
-All protocol state lives in one RFC 6962 / C2SP `tlog` transparency log (`state_log`) with content-addressed proof/payload blobs, configurable witness cosigning, and non-circular per-type completeness chains (`type_heads_pre`). Groth16 circuits (`join_gate`, `claim_gate`, `ban_chunk_gate`, and `semaphore-16`) prove enrollment, non-banned standing, and anonymous activity while keeping `@handles`, board threads, replies (including optional ephemeral anonymous posts), polls, blind recruiting roles (`features.jobs`), X-Wing direct messages, two-stage escrowed mutual contact exchanges, and steward abuse reports end-to-end encrypted under keys that the Coordinator never holds.
+All protocol state lives in one RFC 6962 / C2SP `tlog` transparency log (`state_log`) with content-addressed proof/payload blobs, configurable witness cosigning, and non-circular per-type completeness chains (`type_heads_pre`). Four pure-Poseidon Groth16 circuits (`join_gate`, `claim_gate`, `ban_chunk_gate`, and `member_gate`) under a genesis-pinned `proof_system` (`"bn254-groth16"`) and length-agnostic base64 `ProofBytes` prove enrollment, non-banned standing, and anonymous activity while keeping `@handles`, board threads, replies (including optional ephemeral anonymous posts), polls, blind recruiting roles (`features.jobs`), X-Wing direct messages, two-stage escrowed mutual contact exchanges, and steward abuse reports end-to-end encrypted under keys that the Coordinator never holds.
 
 Protocol documentation: [proxeny.net](https://proxeny.net). See the [v2 specification](specs/OPERATOR_BLIND_V2.md), [architecture](docs/ARCHITECTURE.md), and [threat model](docs/THREAT_MODEL.md) for guarantees and limits.
 
@@ -15,7 +15,7 @@ Protocol documentation: [proxeny.net](https://proxeny.net). See the [v2 specific
 | [crates/proxeny-core/](crates/proxeny-core/) | Pure Rust v2 validation, cryptography, state-log engine, and Groth16 verification |
 | [crates/proxeny-core-wasm/](crates/proxeny-core-wasm/) | `wasm32-unknown-unknown` deterministic verifier core pinned per host platform in [nix/wasm-core.sha256](nix/wasm-core.sha256) |
 | [crates/proxeny-coordinator/](crates/proxeny-coordinator/) | Axum/SQLite Coordinator binary (`serve-v2`) |
-| [circuits/](circuits/) | Circom circuits (`join_gate`, `claim_gate`, `ban_chunk_gate`) |
+| [circuits/](circuits/) | Circom circuits (`join_gate`, `claim_gate`, `ban_chunk_gate`, `member_gate`) |
 | [sdk/v2/](sdk/v2/) | Shared JS v2 protocol client, WASM facade, transport, sync, and prover glue |
 | [pwa/](pwa/) | Static Member & Admin PWA (`pwa/v2/`) configured by `community.json` and `bootstrap.json` |
 | [scripts/](scripts/) | WASM & PWA bundlers, production bootstrap CLI (`bootstrap-v2.mjs`), local dev stack (`dev.mjs`), and mutation gate |
